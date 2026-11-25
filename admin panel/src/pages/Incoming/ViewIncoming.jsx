@@ -3,6 +3,7 @@ import { useParams, useNavigate } from 'react-router-dom';
 import { useDispatch, useSelector } from 'react-redux';
 import { fetchIncomingById } from '../../redux/slices/incomingSlice';
 import { V_URL } from '../../../Baseurl.js';
+import { formatDateDDMMYY } from '../../utils/dateFormatter';
 
 export default function ViewIncoming() {
   const { id } = useParams();
@@ -96,9 +97,7 @@ export default function ViewIncoming() {
                     <span className="fw-bold fs-6">
                       {incoming.deliveryNumber === 'OLD STOCK'
                         ? '-'
-                        : ((incoming.documentDate || incoming.date || incoming.createdAt) 
-                            ? new Date(incoming.documentDate || incoming.date || incoming.createdAt).toLocaleDateString('en-GB')
-                            : '-')}
+                        : formatDateDDMMYY(incoming.documentDate || incoming.date || incoming.createdAt)}
                     </span>
                   </div>
                 </div>
@@ -126,7 +125,7 @@ export default function ViewIncoming() {
                   <div className="col-md-6">
                     <div className="p-3 bg-light rounded-4 border border-light-subtle h-100">
                       <span className="text-uppercase small fw-bold text-muted d-block mb-1">PO Date</span>
-                      <span className="fw-bold fs-6">{new Date(incoming.poDate).toLocaleDateString('en-GB')}</span>
+                      <span className="fw-bold fs-6">{formatDateDDMMYY(incoming.poDate)}</span>
                     </div>
                   </div>
                 )}

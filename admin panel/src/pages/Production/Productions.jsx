@@ -1,5 +1,7 @@
+import { useFinancialYear } from '../../context/FinancialYearContext';
 import { useState, useEffect, useMemo } from 'react';
 import Select from 'react-select';
+import FinancialYearDropdown from '../../components/FinancialYearDropdown';
 import { Link, useSearchParams } from 'react-router-dom';
 import { Can } from '../../context/AbilityContext.js';
 import { useDispatch, useSelector } from 'react-redux';
@@ -56,6 +58,17 @@ const matchesDateRange = (dateStr, startIso, endIso) => {
   return (!start || prodDay >= start) && (!end || prodDay <= end);
 };
 
+
+function formatFYDisplay(fy) {
+  if (!fy || String(fy).toLowerCase() === 'all') return 'All years';
+  const match = String(fy).match(/(\d{4})/);
+  if (match) {
+    const startYear = parseInt(match[1], 10);
+    return `FY ${startYear}-${startYear + 1}`;
+  }
+  return String(fy);
+}
+
 export default function Productions() {
   const dispatch = useDispatch();
   const [searchParams, setSearchParams] =
@@ -64,7 +77,7 @@ export default function Productions() {
     loading,
     page,
     totalPages,
-    total, searchTerm } = useSelector((state) => state.productions);
+    total, searchTerm, availableFinancialYears = [] } = useSelector((state) => state.productions);
   const { brands } = useSelector((state) => state.brands);
   const { companies } = useSelector((state) => state.companies);
   const { bottleSpecs } = useSelector((state) => state.bottleSpecs);
@@ -76,6 +89,7 @@ export default function Productions() {
   const [selectedBrand, setSelectedBrand] = useState('');
   const [selectedSpec, setSelectedSpec] = useState('');
   const [selectedVariant, setSelectedVariant] = useState('');
+    const { selectedFY: financialYear, setFinancialYear } = useFinancialYear();
   const urlPage = searchParams.get('page') || '';
   const currentPage = Number(urlPage) || page || 1;
   const [limit, setLimit] = useState(10);
@@ -95,8 +109,9 @@ export default function Productions() {
       search,
       startDate,
       endDate,
+      financialYear,
     }));
-  }, [dispatch, urlPage, limit, search, startDate, endDate, selectedCompany, selectedBrand, selectedSpec, selectedVariant]);
+  }, [dispatch, urlPage, limit, search, startDate, endDate, selectedCompany, selectedBrand, selectedSpec, selectedVariant, financialYear]);
 
   useEffect(() => {
     dispatch(fetchBrands({ pagination: false }));
@@ -366,6 +381,17 @@ export default function Productions() {
       <div className="dash-card mb-4">
         <div className="dash-card-body p-3">
           <div className="row g-3 align-items-end productions-filters-panel">
+            <div className="col-12 col-sm-6 col-md-4 col-lg-3">
+              <label className="small text-muted fw-bold mb-1 d-block">Financial Year</label>
+              <FinancialYearDropdown
+                module="production"
+                value={financialYear}
+                onChange={(val) => {
+                  setFinancialYear(val);
+                  setSearchParams({ page: 1 });
+                }}
+              />
+            </div>
             <div className="col-12 col-sm-6 col-md-4 col-lg-3">
               <label className="small text-muted fw-bold mb-1 d-block">From</label>
               <input

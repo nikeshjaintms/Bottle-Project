@@ -21,12 +21,16 @@ const storage = multer.diskStorage({
 });
 
 const fileFilter = (req, file, cb) => {
-  // Allow only image types
+  const isInvoiceVision = req.baseUrl === "/api/invoice-vision";
+  const isPdf = file.mimetype === "application/pdf" || /\.pdf$/i.test(file.originalname);
   const allowedMimes = ['image/jpeg', 'image/png', 'image/webp'];
-  if (allowedMimes.includes(file.mimetype)) {
+
+  if (allowedMimes.includes(file.mimetype) || (isInvoiceVision && isPdf)) {
     cb(null, true);
   } else {
-    cb(new Error('Invalid file type. Only JPG, PNG, and WEBP are allowed.'), false);
+    cb(new Error(isInvoiceVision
+      ? 'Invalid file type. Only PDF, JPG, PNG, and WEBP are allowed.'
+      : 'Invalid file type. Only JPG, PNG, and WEBP are allowed.'), false);
   }
 };
 

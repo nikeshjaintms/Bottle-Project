@@ -59,7 +59,7 @@ export const usePrintingPlanInfiniteScroll = (filters) => {
   // Fetch paginated page with 20-second timeout
   const fetchPage = useCallback(async (pageC, requestId) => {
     const params = {
-      limit: 20,
+      limit: 50,
       date: (!fromDate && !toDate) ? selectedDate : '',
       fromDate,
       toDate,
@@ -92,7 +92,7 @@ export const usePrintingPlanInfiniteScroll = (filters) => {
         hasMore: res.data?.data?.hasMore || false
       };
     } catch (err) {
-      if (err.name === 'AbortError') {
+      if (err.name === 'AbortError' || err.name === 'CanceledError' || err.code === 'ERR_CANCELED' || err.message === 'canceled') {
         return null;
       }
       throw err;
@@ -132,7 +132,7 @@ export const usePrintingPlanInfiniteScroll = (filters) => {
           setItems(pageData.items);
           setCursor(pageData.nextCursor);
           setHasMore(pageData.hasMore);
-          pageData.items.forEach(item => loadedIdsRef.current.add(item._id));
+          pageData.items.forEach(item => loadedIdsRef.current.add(String(item._id)));
           setStatus(pageData.items.length === 0 ? 'done' : 'idle');
         } else {
           // pageData is null (stale or aborted), don't change status
@@ -140,6 +140,9 @@ export const usePrintingPlanInfiniteScroll = (filters) => {
         }
       }
     } catch (err) {
+      if (err.name === 'AbortError' || err.name === 'CanceledError' || err.code === 'ERR_CANCELED' || err.message === 'canceled') {
+        return;
+      }
       if (requestId === requestIdRef.current) {
         setError(err.message || 'Failed to load printing plans');
         setStatus('error');
@@ -148,7 +151,7 @@ export const usePrintingPlanInfiniteScroll = (filters) => {
 
     // Fetch totals independently (fire and forget)
     fetchTotals().then(totalsData => {
-      if (requestId === requestIdRef.current) {
+      if (requestId === requestIdRef.current && totalsData) {
         setTotals(totalsData);
       }
     });
@@ -177,6 +180,9 @@ export const usePrintingPlanInfiniteScroll = (filters) => {
         setStatus('idle');
       }
     } catch (err) {
+      if (err.name === 'AbortError' || err.name === 'CanceledError' || err.code === 'ERR_CANCELED' || err.message === 'canceled') {
+        return;
+      }
       if (requestId === requestIdRef.current) {
         setError(err.message || 'Failed to load more');
         setStatus('error');

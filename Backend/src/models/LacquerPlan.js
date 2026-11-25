@@ -217,15 +217,61 @@ const lacquerPlanSchema = new mongoose.Schema({
         type: mongoose.Schema.Types.ObjectId,
         ref: "Company"
       },
+      bottleId: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: "BottlePerBox"
+      },
       qty: {
         type: Number,
         default: 0
       }
     }],
+    bottleId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "BottlePerBox"
+    },
+    bottleName: {
+      type: String,
+      trim: true
+    },
     isDeleted: { type: Boolean, default: false },
     deletedAt: Date,
     deletedBy: String
   }],
+  bottleSplits: [{
+    bottleId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "BottlePerBox"
+    },
+    bottleName: {
+      type: String,
+      trim: true
+    },
+    qty: {
+      type: Number,
+      default: 0
+    },
+    bottlePerBox: {
+      type: Number,
+      default: null
+    },
+    readyBoxes: {
+      type: Number,
+      default: null
+    },
+    looseQty: {
+      type: Number,
+      default: null
+    }
+  }],
+  readyBoxes: {
+    type: Number,
+    default: 0
+  },
+  looseQty: {
+    type: Number,
+    default: 0
+  },
   orderQtyInitial: {
     type: Number,
     default: null
@@ -243,6 +289,18 @@ const lacquerPlanSchema = new mongoose.Schema({
       type: mongoose.Schema.Types.ObjectId,
       ref: "Company"
     },
+    bottleId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "BottlePerBox"
+    },
+    bottleName: {
+      type: String,
+      trim: true
+    },
+    bottlePerBox: {
+      type: Number,
+      default: null
+    },
     qty: {
       type: Number,
       default: 0
@@ -253,23 +311,38 @@ const lacquerPlanSchema = new mongoose.Schema({
       type: mongoose.Schema.Types.ObjectId,
       ref: "Company"
     },
+    bottleId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "BottlePerBox"
+    },
     qty: {
       type: Number,
       default: 0
     }
   }],
   stockSources: [{
-    type: mongoose.Schema.Types.ObjectId,
-    ref: "Company"
+    type: mongoose.Schema.Types.Mixed
   }],
   stockAllocation: [{
     companyId: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "Company"
     },
+    bottleId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "BottlePerBox"
+    },
+    bottleName: {
+      type: String,
+      trim: true
+    },
     qty: {
       type: Number,
       default: 0
+    },
+    bottlePerBox: {
+      type: Number,
+      default: null
     }
   }],
   allocationShortfall: {
@@ -371,6 +444,7 @@ lacquerPlanSchema.index({ companyId: 1, isDeleted: 1, bottleName: 1 });
 lacquerPlanSchema.index({ companyId: 1, planDate: -1, isDeleted: 1 });
 lacquerPlanSchema.index({ coatingShade: 1, isDeleted: 1 });
 lacquerPlanSchema.index({ planDate: 1, isDeleted: 1, isArchived: 1, isSoftRemoved: 1 });
+lacquerPlanSchema.index({ coatingShade: 1, companyId: 1, planDate: 1, isDeleted: 1 });
 
 
 module.exports = mongoose.model("LacquerPlan", lacquerPlanSchema);

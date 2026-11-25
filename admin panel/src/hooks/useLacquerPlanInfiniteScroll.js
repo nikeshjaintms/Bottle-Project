@@ -92,7 +92,7 @@ export const useLacquerPlanInfiniteScroll = (filters) => {
           hasMore: res.data?.data?.hasMore || false
         });
       } catch (err) {
-        if (err.name === 'AbortError' || err.code === 'ERR_CANCELED') {
+        if (err.name === 'AbortError' || err.name === 'CanceledError' || err.code === 'ERR_CANCELED' || err.message === 'canceled') {
           return resolve(null);
         }
         reject(err);
@@ -135,6 +135,9 @@ export const useLacquerPlanInfiniteScroll = (filters) => {
         }
       }
     } catch (err) {
+      if (err.name === 'AbortError' || err.name === 'CanceledError' || err.code === 'ERR_CANCELED' || err.message === 'canceled') {
+        return;
+      }
       if (requestId === requestIdRef.current) {
         setError(err.message || 'Failed to load lacquer plans');
         setStatus('error');
@@ -169,6 +172,9 @@ export const useLacquerPlanInfiniteScroll = (filters) => {
         setStatus('idle');
       }
     } catch (err) {
+      if (err.name === 'AbortError' || err.name === 'CanceledError' || err.code === 'ERR_CANCELED' || err.message === 'canceled') {
+        return;
+      }
       if (requestId === requestIdRef.current) {
         setError(err.message || 'Failed to load more plans');
         setStatus('error');
@@ -256,4 +262,3 @@ export const useLacquerPlanInfiniteScroll = (filters) => {
     removeItem
   };
 };
-

@@ -11,6 +11,22 @@ const BottlePerBox = require("../models/BottlePerBox");
 const BottleSpec = require("../models/Bottlespecs");
 const Variant = require("../models/Variant");
 const { derivePlainBottleName } = require("../utils/derivePlainBottleName");
+const {
+  getReadyPlanRowsForCompany,
+  validateChallanPlanLines,
+  getAvailableQuantityForChallanLine,
+  linkChallanItemsToPlans,
+} = require("../utils/planChallanSync");
+
+const challanMutexLocks = new Map();
+async function acquireCompanyChallanLock(companyId) {
+  const key = String(companyId);
+  while (challanMutexLocks.has(key)) {
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+  challanMutexLocks.set(key, true);
+  return () => challanMutexLocks.delete(key);
+}
 
 const normalizeBottleName = (value) => String(value || "").trim().toUpperCase().replace(/\s+/g, " ");
 const normalizeRollOnBottleName = (value) => normalizeBottleName(value).replace(/ROLL\s*ON|ROLL-ON/g, "ROLLON");
@@ -34,8 +50,11 @@ const matchesPlainBottleSpec = (specName, bottle) => {
 const validateChallanProductItems = async (companyId, items) => {
   if (!Array.isArray(items)) return "Challan items must be provided as an array.";
   if (!items.length) return null;
-  if (items.some((item) => !item?.plainBottleId)) return "Select a plain bottle for every challan item.";
-  if (items.some((item) => !item?.variantId)) return "Select a variant for every challan item.";
+  const nonPlanItems = items.filter((item) => !item?.planId);
+  if (!nonPlanItems.length) return null;
+  const itemsWithVariant = nonPlanItems.filter((item) => item?.variantId);
+  if (!itemsWithVariant.length) return null;
+  if (itemsWithVariant.some((item) => !item?.plainBottleId)) return "Select a plain bottle for every challan item.";
   if (!companyId || !mongoose.isValidObjectId(companyId)) {
     return "A valid company is required to validate the selected plain bottle and variant.";
   }
@@ -50,18 +69,18 @@ const validateChallanProductItems = async (companyId, items) => {
     BottleSpec.find({ brandId: { $in: brandIds }, isDeleted: { $ne: true } })
       .select("_id bottleName variantId isCoating")
       .lean(),
-    Promise.all(items.map((item) =>
+    Promise.all(itemsWithVariant.map((item) =>
       mongoose.isValidObjectId(item.plainBottleId)
         ? BottlePerBox.findById(item.plainBottleId).lean()
         : null
     )),
   ]);
   const bottleById = new Map();
-  items.forEach((item, index) => {
+  itemsWithVariant.forEach((item, index) => {
     if (item.plainBottleId) bottleById.set(String(item.plainBottleId), bottles[index]);
   });
 
-  for (const item of items) {
+  for (const item of itemsWithVariant) {
     const bottleId = String(item.plainBottleId || "");
     if (!mongoose.isValidObjectId(bottleId)) {
       return "The selected plain bottle is invalid. Please select it again.";
@@ -206,8 +225,48 @@ const rollbackVariantMaterialCodeUpdates = async (updates) => {
   }
 };
 
-const persistChallanAndVariantCodes = async ({ updates, saveChallan, rollbackChallan }) => {
-  if (!updates.length) return saveChallan();
+
+const planMutexes = new Map();
+async function acquirePlanLocks(planIds) {
+  const ids = [...new Set(planIds.map((id) => (id?._id || id).toString()))].sort();
+  const releaseFns = [];
+  for (const id of ids) {
+    let current = planMutexes.get(id) || Promise.resolve();
+    let release;
+    const next = new Promise((resolve) => {
+      release = resolve;
+    });
+    planMutexes.set(id, current.then(() => next));
+    await current;
+    releaseFns.push(() => {
+      release();
+      if (planMutexes.get(id) === next) planMutexes.delete(id);
+    });
+  }
+  return () => releaseFns.reverse().forEach((fn) => fn());
+}
+
+const persistChallanAndVariantCodes = async ({ updates, itemsToRecheck, excludeChallanId, saveChallan, rollbackChallan }) => {
+  const planLines = (itemsToRecheck || []).filter((it) => it && it.planId);
+  const planIds = planLines.map((it) => it.planId);
+  const unlock = planIds.length > 0 ? await acquirePlanLocks(planIds) : null;
+
+  try {
+  const recheckPlan = async () => {
+    if (itemsToRecheck && itemsToRecheck.length) {
+      const planErr = await validateChallanPlanLines(itemsToRecheck, excludeChallanId);
+      if (planErr) {
+        const error = new Error(planErr);
+        error.statusCode = 400;
+        throw error;
+      }
+    }
+  };
+
+  if (!updates.length) {
+    await recheckPlan();
+    return saveChallan();
+  }
 
   const hello = await mongoose.connection.db.admin().command({ hello: 1 });
   const transactionsSupported = Boolean(hello.setName || hello.msg === "isdbgrid");
@@ -216,6 +275,7 @@ const persistChallanAndVariantCodes = async ({ updates, saveChallan, rollbackCha
     let savedChallan;
     try {
       await session.withTransaction(async () => {
+        await recheckPlan();
         await applyVariantMaterialCodeUpdates(updates, session);
         savedChallan = await saveChallan(session);
       });
@@ -225,6 +285,7 @@ const persistChallanAndVariantCodes = async ({ updates, saveChallan, rollbackCha
     }
   }
 
+  await recheckPlan();
   if (rollbackChallan) {
     const savedChallan = await saveChallan();
     try {
@@ -243,27 +304,42 @@ const persistChallanAndVariantCodes = async ({ updates, saveChallan, rollbackCha
     await rollbackVariantMaterialCodeUpdates(updates);
     throw error;
   }
+  } finally {
+    if (unlock) unlock();
+  }
 };
 const { syncChallanToDispatch, deleteChallanDispatch } = require("../services/deliveryChallanDispatchSync.service");
 
 // Helper to calculate total boxes from an expression or string
-function parseBoxCount(boxStr) {
-  if (!boxStr) return 0;
+function parseBoxCount(boxStr, looseQty = 0) {
+  if (!boxStr) return Number(looseQty) > 0 ? 1 : 0;
   const str = String(boxStr).trim();
   // If format is like "60+(1*28)", the total boxes is 60 + 1 = 61 boxes
   const match = str.match(/^(\d+)\s*\+\s*\((\d+)\s*\*\s*(\d+)\)$/);
   if (match) {
     return parseInt(match[1]) + parseInt(match[2]);
   }
+  const looseOnlyMatch = str.match(/^\((\d+)\s*\*\s*(\d+)\)$/);
+  if (looseOnlyMatch) {
+    return parseInt(looseOnlyMatch[1]);
+  }
+  const plusMatch = str.match(/^(\d+)\s*\+\s*(\d+)$/);
+  if (plusMatch) {
+    return parseInt(plusMatch[1]) + 1;
+  }
   // If simple integer
   const num = parseInt(str);
-  return isNaN(num) ? 0 : num;
+  const baseNum = isNaN(num) ? 0 : num;
+  if (Number(looseQty) > 0 && !str.includes('+') && !str.includes('*')) {
+    return baseNum + 1;
+  }
+  return baseNum;
 }
 
 // ✅ CREATE CHALLAN
 exports.createChallan = async (req, res) => {
   try {
-    const {
+    let {
       challanType = "shayoona",
       poMode = "without_po",
       taxInvoiceNo = "",
@@ -314,15 +390,31 @@ exports.createChallan = async (req, res) => {
       return res.status(400).json({ success: false, message: "Company is required" });
     }
 
-    // Lookup company name
-    let companyName = "";
-    const comp = await Company.findById(targetCompanyId);
-    if (!comp || comp.isDeleted) {
-      return res.status(400).json({ success: false, message: "Selected company could not be found." });
-    }
-    if (comp) companyName = comp.name;
+    const releaseCompanyLock = await acquireCompanyChallanLock(targetCompanyId);
+    try {
+      // Lookup company name
+      let companyName = "";
+      const comp = await Company.findById(targetCompanyId);
+      if (!comp || comp.isDeleted) {
+        return res.status(400).json({ success: false, message: "Selected company could not be found." });
+      }
+      if (comp) companyName = comp.name;
 
-    const productValidationError = await validateChallanProductItems(targetCompanyId, items);
+      let itemsToProcess = items;
+      try {
+        const linkRes = await linkChallanItemsToPlans(items, targetCompanyId, null, challanDate);
+        itemsToProcess = linkRes.items;
+        items = linkRes.items;
+      } catch (err) {
+        return res.status(400).json({ success: false, message: err.message });
+      }
+
+    const planValidationError = await validateChallanPlanLines(itemsToProcess);
+    if (planValidationError) {
+      return res.status(400).json({ success: false, message: planValidationError });
+    }
+
+    const productValidationError = await validateChallanProductItems(targetCompanyId, itemsToProcess);
     if (productValidationError) {
       return res.status(400).json({ success: false, message: productValidationError });
     }
@@ -399,17 +491,30 @@ exports.createChallan = async (req, res) => {
     let totalQuantity = 0;
 
     const formattedItems = (items || []).map((it) => {
-      const bCount = it.boxCount !== undefined && it.boxCount !== null ? Number(it.boxCount) : parseBoxCount(it.box);
+      const looseQty = Number(it.loose) || 0;
+      const fullBoxes = Number(it.boxes) || 0;
+      let bCount = parseBoxCount(it.box, looseQty);
+      if (!bCount) {
+        bCount = it.boxCount !== undefined && it.boxCount !== null ? Number(it.boxCount) : (fullBoxes + (looseQty > 0 ? 1 : 0));
+      }
+      if (looseQty > 0 && bCount <= fullBoxes) {
+        bCount = fullBoxes + 1;
+      }
       totalBoxes += bCount;
       const itTotal = Number(it.total) || (Number(it.unit) * bCount) || 0;
       totalQuantity += itTotal;
 
       return {
-        title: it.title || "",
-        plainBottleId: it.plainBottleId || null,
+        title: it.title || it.bottleName || "",
+        plainBottleId: it.plainBottleId || it.bottleId || null,
         variantId: it.variantId || null,
         description: it.description || "",
-        box: String(it.box || ""),
+        box: String(
+          it.box ||
+          (it.boxes !== undefined && it.boxes !== null
+            ? (it.loose ? `${it.boxes}+(1*${it.loose})` : `${it.boxes}`)
+            : (it.boxCount !== undefined && it.boxCount !== null ? `${it.boxCount}` : "0"))
+        ),
         boxCount: bCount,
         unit: Number(it.unit) || 1,
         total: itTotal,
@@ -420,6 +525,12 @@ exports.createChallan = async (req, res) => {
         jobWorkRate: Number(it.jobWorkRate) || 0,
         jobWorkTaxableValue: Number(it.jobWorkTaxableValue) || 0,
         remarks: it.remarks || "",
+        planId: it.planId || null,
+        planType: it.planType || null,
+        bottleId: it.bottleId || null,
+        bottleName: it.bottleName || "",
+        boxes: Number(it.boxes) || 0,
+        loose: Number(it.loose) || 0,
       };
     });
 
@@ -467,6 +578,7 @@ exports.createChallan = async (req, res) => {
 
     await persistChallanAndVariantCodes({
       updates,
+      itemsToRecheck: items,
       saveChallan: (session) => challan.save(session ? { session } : {}),
       rollbackChallan: (saved) => DeliveryChallan.deleteOne({ _id: saved._id }),
     });
@@ -479,9 +591,13 @@ exports.createChallan = async (req, res) => {
       message: "Delivery Challan created successfully",
       data: populated,
     });
+    } finally {
+      releaseCompanyLock();
+    }
   } catch (err) {
     console.error("CREATE DELIVERY CHALLAN ERROR:", err);
-    res.status(500).json({ success: false, message: err.message });
+    const status = err.statusCode || 500;
+    res.status(status).json({ success: false, message: err.message });
   }
 };
 
@@ -647,44 +763,41 @@ exports.updateChallan = async (req, res) => {
     }
 
     const targetCompanyId = body.companyId || currentChallan.companyId;
-    if (body.items !== undefined && !Array.isArray(body.items)) {
-      return res.status(400).json({
-        success: false,
-        message: "Challan items must be provided as an array.",
-      });
-    }
-    const submittedItems = body.items || currentChallan.items;
-    const companyUnchanged = String(targetCompanyId) === String(currentChallan.companyId);
-    const matchedLegacyItemIndexes = new Set();
-    const itemsToValidate = [];
-    for (const item of submittedItems) {
-      if (item?.plainBottleId && item?.variantId) {
-        itemsToValidate.push(item);
-        continue;
-      }
-
-      const legacyIndex = companyUnchanged
-        ? currentChallan.items.findIndex((savedItem, index) =>
-          !matchedLegacyItemIndexes.has(index) &&
-          String(savedItem.plainBottleId || "") === String(item?.plainBottleId || "") &&
-          String(savedItem.variantId || "") === String(item?.variantId || "") &&
-          String(savedItem.title || "") === String(item?.title || "") &&
-          String(savedItem.description || "") === String(item?.description || "")
-        )
-        : -1;
-      if (legacyIndex < 0) {
+    const releaseCompanyLock = await acquireCompanyChallanLock(targetCompanyId);
+    try {
+      if (body.items !== undefined && !Array.isArray(body.items)) {
         return res.status(400).json({
           success: false,
-          message: "Select a plain bottle and variant for every changed challan item.",
+          message: "Challan items must be provided as an array.",
         });
       }
-      matchedLegacyItemIndexes.add(legacyIndex);
-    }
+      const submittedItems = body.items || currentChallan.items;
+      let itemsToProcess = submittedItems;
+      try {
+        const linkRes = await linkChallanItemsToPlans(
+          submittedItems,
+          targetCompanyId,
+          req.params.id,
+          body.challanDate || currentChallan.challanDate
+        );
+        itemsToProcess = linkRes.items;
+        body.items = linkRes.items;
+      } catch (err) {
+        return res.status(400).json({ success: false, message: err.message });
+      }
 
-    const productValidationError = await validateChallanProductItems(targetCompanyId, itemsToValidate);
-    if (productValidationError) {
-      return res.status(400).json({ success: false, message: productValidationError });
-    }
+      const planValidationError = await validateChallanPlanLines(itemsToProcess, req.params.id);
+      if (planValidationError) {
+        return res.status(400).json({ success: false, message: planValidationError });
+      }
+
+      const itemsToValidate = (itemsToProcess || []).filter((item) => !item?.planId && item?.plainBottleId && item?.variantId);
+      if (itemsToValidate.length > 0) {
+        const productValidationError = await validateChallanProductItems(targetCompanyId, itemsToValidate);
+        if (productValidationError) {
+          return res.status(400).json({ success: false, message: productValidationError });
+        }
+      }
 
     const preservedItemIndexes = new Set();
     (body.items || []).forEach((item, itemIndex) => {
@@ -726,20 +839,39 @@ exports.updateChallan = async (req, res) => {
       if (comp) body.companyName = comp.name;
     }
 
+    if (body.billedToAddressId === "") body.billedToAddressId = null;
+    if (body.shippedToAddressId === "") body.shippedToAddressId = null;
+    if (body.companyId === "") body.companyId = null;
+    if (body.driverId === "") body.driverId = null;
+    if (body.vehicleId === "") body.vehicleId = null;
+
     if (body.items) {
       let totalBoxes = 0;
       let totalQuantity = 0;
       body.items = body.items.map((it) => {
-        const bCount = it.boxCount !== undefined && it.boxCount !== null ? Number(it.boxCount) : parseBoxCount(it.box);
+        const looseQty = Number(it.loose) || 0;
+        const fullBoxes = Number(it.boxes) || 0;
+        let bCount = parseBoxCount(it.box, looseQty);
+        if (!bCount) {
+          bCount = it.boxCount !== undefined && it.boxCount !== null ? Number(it.boxCount) : (fullBoxes + (looseQty > 0 ? 1 : 0));
+        }
+        if (looseQty > 0 && bCount <= fullBoxes) {
+          bCount = fullBoxes + 1;
+        }
         totalBoxes += bCount;
         const itTotal = Number(it.total) || (Number(it.unit) * bCount) || 0;
         totalQuantity += itTotal;
         return {
-          title: it.title || "",
-          plainBottleId: it.plainBottleId || null,
+          title: it.title || it.bottleName || "",
+          plainBottleId: it.plainBottleId || it.bottleId || null,
           variantId: it.variantId || null,
           description: it.description || "",
-          box: String(it.box || ""),
+          box: String(
+            it.box ||
+            (it.boxes !== undefined && it.boxes !== null
+              ? (it.loose ? `${it.boxes}+(1*${it.loose})` : `${it.boxes}`)
+              : (it.boxCount !== undefined && it.boxCount !== null ? `${it.boxCount}` : "0"))
+          ),
           boxCount: bCount,
           unit: Number(it.unit) || 1,
           total: itTotal,
@@ -750,6 +882,12 @@ exports.updateChallan = async (req, res) => {
           jobWorkRate: Number(it.jobWorkRate) || 0,
           jobWorkTaxableValue: Number(it.jobWorkTaxableValue) || 0,
           remarks: it.remarks || "",
+          planId: it.planId || null,
+          planType: it.planType || null,
+          bottleId: it.bottleId || null,
+          bottleName: it.bottleName || "",
+          boxes: Number(it.boxes) || 0,
+          loose: Number(it.loose) || 0,
         };
       });
       body.totalBoxes = totalBoxes;
@@ -760,6 +898,8 @@ exports.updateChallan = async (req, res) => {
     try {
       updated = await persistChallanAndVariantCodes({
         updates: variantCodeUpdates,
+        itemsToRecheck: body.items,
+        excludeChallanId: req.params.id,
         saveChallan: async (session) => {
           const options = { returnDocument: "after" };
           if (session) options.session = session;
@@ -792,6 +932,9 @@ exports.updateChallan = async (req, res) => {
       message: "Delivery Challan updated successfully",
       data: updated,
     });
+    } finally {
+      releaseCompanyLock();
+    }
   } catch (err) {
     console.error("UPDATE CHALLAN ERROR:", err);
     res.status(500).json({ success: false, message: err.message });
@@ -908,5 +1051,51 @@ exports.deleteChallan = async (req, res) => {
   } catch (err) {
     console.error("DELETE CHALLAN ERROR:", err);
     res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+// ✅ GET READY PLAN OPTIONS FOR ITEM PICKER
+exports.getReadyPlanOptions = async (req, res) => {
+  try {
+    const { companyId, challanId } = req.query;
+    if (!companyId) {
+      return res.status(400).json({ success: false, message: "Company ID is required" });
+    }
+    const options = await getReadyPlanRowsForCompany(companyId, challanId);
+    res.json({ success: true, data: options });
+  } catch (err) {
+    console.error("GET READY PLAN OPTIONS ERROR:", err);
+    res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+// ✅ GET AVAILABLE QUANTITY FOR A CHALLAN LINE
+exports.getLineAvailableQuantity = async (req, res) => {
+  try {
+    let { companyId, plainBottleId, bottleName, variantId, description, excludeChallanId, challanDate, challanType } = req.query;
+    if (!companyId && challanType === 'mcnore') {
+      const comp = await Company.findOne({ name: { $regex: /mcn/i }, isDeleted: { $ne: true } });
+      if (comp) companyId = comp._id.toString();
+    }
+    if (!companyId && (challanType === 'sherno' || challanType === 'shreno')) {
+      const comp = await Company.findOne({ name: { $regex: /shreno|sherno/i }, isDeleted: { $ne: true } });
+      if (comp) companyId = comp._id.toString();
+    }
+    if (!companyId) {
+      return res.status(200).json({ success: true, data: null });
+    }
+    const info = await getAvailableQuantityForChallanLine({
+      companyId,
+      plainBottleId,
+      bottleName,
+      variantId,
+      description,
+      excludeChallanId,
+      challanDate,
+    });
+    return res.status(200).json({ success: true, data: info });
+  } catch (err) {
+    console.error("GET LINE AVAILABLE QUANTITY ERROR:", err);
+    return res.status(400).json({ success: false, message: err.message });
   }
 };

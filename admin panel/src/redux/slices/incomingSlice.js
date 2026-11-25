@@ -43,7 +43,7 @@ export const fetchIncomingPlainBottleOptions = createAsyncThunk(
   }
 );
 
-export const fetchIncoming = createAsyncThunk('incoming/fetchIncoming', async ({ page = 1, limit = 10, search = '', status = '', companyId = '', fromDate = '', toDate = '', bottleName = '', pagination }, { rejectWithValue }) => {
+export const fetchIncoming = createAsyncThunk('incoming/fetchIncoming', async ({ page = 1, limit = 10, search = '', status = '', companyId = '', fromDate = '', toDate = '', bottleName = '', financialYear = '', pagination }, { rejectWithValue }) => {
   try {
     const params = new URLSearchParams();
     if (page) params.append('page', page);
@@ -54,6 +54,7 @@ export const fetchIncoming = createAsyncThunk('incoming/fetchIncoming', async ({
     if (fromDate) params.append('fromDate', fromDate);
     if (toDate) params.append('toDate', toDate);
     if (bottleName) params.append('bottleName', bottleName);
+    if (financialYear) params.append('financialYear', financialYear);
     if (pagination !== undefined) params.append('pagination', pagination);
     
     const res = await API.get(`/incoming?${params.toString()}`);
@@ -103,10 +104,13 @@ const incomingSlice = createSlice({
   name: 'incoming',
   initialState: {
     data: [],
+    oldStockRows: [],
     total: 0,
     page: 1,
     totalPages: 1,
     currentIncoming: null,
+    financialYear: '',
+    availableFinancialYears: [],
     loading: false,
     error: null,
     plainBottleOptionsByCompany: {},
@@ -120,6 +124,9 @@ const incomingSlice = createSlice({
       .addCase(fetchIncoming.fulfilled, (state, action) => {
         state.loading = false;
         state.data = action.payload.data;
+        state.oldStockRows = action.payload.oldStockRows || [];
+        state.financialYear = action.payload.financialYear || '';
+        state.availableFinancialYears = action.payload.availableFinancialYears || [];
         state.total = action.payload.total;
         state.page = action.payload.page;
         state.totalPages = action.payload.totalPages;

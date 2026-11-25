@@ -10,11 +10,14 @@ const multer = require("multer");
 const memoryUpload = multer({ storage: multer.memoryStorage() });
 
 router.get("/", auth, checkAbility("read", "dispatch"), dispatchController.getAllDispatch);
+router.get("/financial-years", auth, checkAbility("read", "dispatch"), dispatchController.getFinancialYears);
 router.get("/bottle-options", auth, checkAbility("read", "dispatch"), dispatchController.getBottleOptions);
 router.get("/bottles/:companyId", auth, checkAbility("read", "dispatch"), dispatchController.getDispatchBottles);
 router.get("/:id", auth, checkAbility("read", "dispatch"), dispatchController.getDispatchById);
 router.post("/", auth, checkAbility("create", "dispatch"), dispatchController.createDispatch);
+router.put("/:id/items/:itemId/remark", auth, checkAbility("edit", "dispatch"), dispatchController.updateDispatchItemRemark);
 router.put("/:id", auth, checkAbility("edit", "dispatch"), dispatchController.updateDispatch);
+router.delete("/:id/items/:itemId", auth, checkAbility("delete", "dispatch"), dispatchController.deleteDispatchItem);
 router.delete("/:id", auth, checkAbility("delete", "dispatch"), dispatchController.deleteDispatch);
 
 // Import routes (using unified importer for all companies)

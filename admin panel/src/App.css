@@ -22,6 +22,11 @@
   max-width: min(340px, calc(100vw - 2rem)) !important;
 }
 
+.lacquer-multiline-quantity-dialog {
+  width: min(620px, calc(100vw - 2rem)) !important;
+  max-width: min(620px, calc(100vw - 2rem)) !important;
+}
+
 .lacquer-order-plan-summary {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1224,6 +1229,51 @@
   max-height: 600px;
 }
 
+.summary-stock-position {
+  width: 100%;
+  max-width: 520px;
+  min-width: 0;
+  margin-top: 1.25rem;
+  color: var(--bs-body-color, #212529);
+}
+
+.summary-stock-position-title {
+  margin: 0 0 0.65rem;
+  color: inherit;
+}
+
+.summary-stock-position-table {
+  width: 100%;
+  max-width: 100%;
+  table-layout: fixed;
+  border-collapse: collapse;
+  color: inherit;
+  background-color: var(--bs-body-bg, #ffffff);
+}
+
+.summary-stock-position-table th,
+.summary-stock-position-table td {
+  border: 1px solid currentColor;
+  padding: 0.4rem 0.6rem;
+  vertical-align: middle;
+  overflow-wrap: anywhere;
+}
+
+.summary-stock-position-table th {
+  width: 68%;
+  text-align: left;
+  font-size: 0.8rem;
+  font-weight: 700;
+  text-transform: uppercase;
+}
+
+.summary-stock-position-table td {
+  width: 32%;
+  text-align: right;
+  font-size: 0.95rem;
+  font-weight: 700;
+}
+
 .summary-block-card .block-header {
   padding: 0.85rem 1.25rem;
   display: flex;
@@ -1611,6 +1661,15 @@
 
   .summary-table {
     font-size: 0.75rem;
+  }
+
+  .summary-stock-position-table th,
+  .summary-stock-position-table td {
+    padding: 0.4rem 0.55rem;
+  }
+
+  .summary-stock-position-table td {
+    font-size: 0.9rem;
   }
 
   .summary-table thead th {
@@ -2631,6 +2690,68 @@
 
   .printing-plan-zoom-wrapper > .d-flex > span {
     min-width: 36px !important;
+  }
+}
+
+/* Stock Position table editable styles */
+.stock-position-value-cell {
+  position: relative;
+  transition: background-color 0.2s ease;
+}
+
+.stock-position-value-cell:not(.saving):hover {
+  background-color: #f0f9ff;
+  cursor: pointer;
+}
+
+.stock-position-value-cell.editing {
+  background-color: #eff6ff;
+  padding: 0;
+}
+
+.stock-position-value-cell.editing input {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  padding: 0.5rem 0.75rem;
+  border: 2px solid #3b82f6;
+  border-radius: 6px;
+  font-size: 0.95rem;
+  font-weight: 500;
+  font-family: inherit;
+  outline: none;
+}
+
+.stock-position-value-cell.editing input:focus {
+  border-color: #0284c7;
+  box-shadow: 0 0 0 3px rgba(2, 132, 199, 0.15);
+}
+
+.stock-position-value-cell.editing input:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.stock-position-text {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.5rem 0.75rem;
+  min-height: 36px;
+  user-select: none;
+}
+
+@keyframes spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media screen and (max-width: 480px) {
+  .printing-plan-zoom-wrapper > .d-flex > span {
     margin-right: 0.15rem !important;
   }
 

@@ -59,6 +59,7 @@ const navItems = [
         ]
       },
       { to: '/company-addresses', icon: 'bi-geo-alt-fill', label: 'Company Addresses', action: 'sidebar', subject: 'company-address' },
+      { to: '/connections', icon: 'bi-link-45deg', label: 'Connections', action: 'sidebar', subject: 'bottle-connection' },
       {
         icon: 'bi-box-arrow-in-down-right',
         label: 'Incoming',

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { fetchLacquerPlans, deleteLacquerPlan } from '../../redux/slices/lacquerPlanSlice';
@@ -56,7 +56,8 @@ const DoubleScrollContainer = ({ children }) => {
 
     const updateWidth = () => {
       if (bottomScrollRef.current) {
-        setContentWidth(bottomScrollRef.current.scrollWidth);
+        const sw = bottomScrollRef.current.scrollWidth;
+        setContentWidth(prev => (prev !== sw ? sw : prev));
       }
     };
 
@@ -159,6 +160,7 @@ export default function LacquerPlan() {
   const [showOrderQtyModal, setShowOrderQtyModal] = useState(false);
   const [showCoatingQtyModal, setShowCoatingQtyModal] = useState(false);
   const [selectedPlan, setSelectedPlan] = useState(null);
+  const [sendingPlanId, setSendingPlanId] = useState(null);
 
   useEffect(() => {
     localStorage.setItem('lacquerPlanZoom', zoom.toString());
@@ -184,21 +186,8 @@ export default function LacquerPlan() {
   };
 
   useEffect(() => {
-    let isMounted = true;
-    API.get('/company?pagination=false')
-      .then(res => {
-        if (isMounted && res.data?.data) {
-          const sorted = [...res.data.data].sort((a, b) =>
-            (a.name || '').localeCompare(b.name || '', undefined, { numeric: true, sensitivity: 'base' })
-          );
-          setAllCompaniesList(sorted);
-        }
-      })
-      .catch(err => console.error('Failed to load all companies:', err));
-
     dispatch(fetchCompanies({ pagination: 'false' }));
     dispatch(fetchBrands({ pagination: 'false' }));
-    return () => { isMounted = false; };
   }, [dispatch]);
 
   // Initial load on mount
@@ -229,21 +218,18 @@ export default function LacquerPlan() {
     };
   }, [infiniteScroll.hasMore, infiniteScroll.status, infiniteScroll.error]);
 
+  const isFirstMount = useRef(true);
+
   // Keep API sync with debounced reset on filter changes
   useEffect(() => {
+    if (isFirstMount.current) {
+      isFirstMount.current = false;
+      return;
+    }
     const delayDebounceFn = setTimeout(() => {
       infiniteScroll.resetAndLoad();
     }, 500);
     return () => clearTimeout(delayDebounceFn);
-  }, [selectedDate, fromDate, toDate, search, selectedCompanyId, selectedBrandId]);
-
-  // Refetch when tab/window receives focus
-  useEffect(() => {
-    const handleFocus = () => {
-      infiniteScroll.resetAndLoad();
-    };
-    window.addEventListener('focus', handleFocus);
-    return () => window.removeEventListener('focus', handleFocus);
   }, [selectedDate, fromDate, toDate, search, selectedCompanyId, selectedBrandId]);
 
   const handleCompanyChange = (companyId) => {
@@ -321,6 +307,7 @@ export default function LacquerPlan() {
 
   const handleSendToReadyToDispatch = async (plan) => {
     if (!ability.can('send', 'lacquerplan')) return;
+    if (sendingPlanId) return;
 
     try {
       const process = (plan.process || '').trim().toUpperCase();
@@ -337,40 +324,15 @@ export default function LacquerPlan() {
         return;
       }
 
-      if (plan.isClosed || plan.productionStatus === 'CLOSED') {
-        Swal.fire({
-          icon: 'info',
-          title: 'Order Closed',
-          text: 'This production row is already closed.',
-          toast: true,
-          position: 'top-end',
-          timer: 3000,
-          showConfirmButton: false
-        });
-        return;
-      }
-
-      const orderQty = Number(plan.orderQty || 0);
       const coated = Number(plan.coatingCompletedQty ?? plan.coatedQty ?? 0);
       const alreadySent = Number(plan.sentToReadyQty || 0);
-      const sendable = Math.max(0, coated - alreadySent);
-      const balanceToMake = getBalanceToMake(orderQty, coated);
+      const sendQty = Math.max(0, coated - alreadySent);
 
-      if (coated <= 0) {
+      if (sendQty <= 0) {
         Swal.fire({
           icon: 'info',
-          title: 'No Coating Done Yet',
-          text: 'No coating done yet, nothing to send.',
-          confirmButtonText: 'OK'
-        });
-        return;
-      }
-
-      if (sendable <= 0) {
-        Swal.fire({
-          icon: 'info',
-          title: 'Nothing to Send',
-          text: 'All coated quantity for this row has already been sent to Ready To Dispatch.',
+          title: 'Nothing new to send',
+          text: 'Nothing new to send to Ready To Dispatch.',
           toast: true,
           position: 'top-end',
           timer: 3000,
@@ -379,417 +341,60 @@ export default function LacquerPlan() {
         return;
       }
 
-      const remainingUncoated = Math.max(0, orderQty - coated);
+      const rowLabel = `${plan.plainBottle || plan.plainBottleName || plan.bottleName || '-'}${plan.variantId?.variantName || plan.variantName ? ' - ' + (plan.variantId?.variantName || plan.variantName) : ''}${plan.coatingShade || plan.colour ? ' (' + (plan.coatingShade || plan.colour) + ')' : ''}`;
 
-      let selectedOption = null;
-      let selectedQty = sendable;
-      let remainingOrderAfterDispatch = remainingUncoated;
-      let remainingCoatedAfterDispatch = 0;
-      let balanceAfterDispatch = getBalanceToMake(remainingUncoated, 0);
-
-      if (remainingUncoated > 0) {
-        // Partial production: order > coated. Present both production options!
-        const dialogResult = await Swal.fire({
-          title: 'Production Actions & Dispatch',
-          width: 650,
-          html: `
-          <div class="text-start py-1">
-            <div class="p-3 mb-3 rounded-3" style="background: rgba(0, 174, 239, 0.08); border: 1px solid rgba(0, 174, 239, 0.25);">
-              <div class="fw-bold mb-2 text-dark" style="font-size: 15px;">
-                ${plan.bottleName} ${plan.variantId?.variantName || plan.variantName ? ' - ' + (plan.variantId?.variantName || plan.variantName) : ''}
-              </div>
-              <div class="row g-2 text-center" style="font-size: 12px;">
-                <div class="col-4">
-                  <div class="text-muted text-uppercase" style="font-size: 10px; font-weight: 600;">Order Qty</div>
-                  <div class="fw-bold text-dark fs-6">${orderQty}</div>
-                </div>
-                <div class="col-4">
-                  <div class="text-muted text-uppercase" style="font-size: 10px; font-weight: 600;">Coated Qty</div>
-                  <div class="fw-bold text-primary fs-6">${coated}</div>
-                </div>
-                <div class="col-4">
-                  <div class="text-muted text-uppercase" style="font-size: 10px; font-weight: 600;">Balance To Make</div>
-                  <div class="fw-bold ${balanceToMake <= 0 ? 'text-success' : 'text-danger'} fs-6">${balanceToMake}</div>
-                </div>
-                <div class="col-6 mt-2">
-                  <div class="text-muted text-uppercase" style="font-size: 10px; font-weight: 600;">Already Dispatched</div>
-                  <div class="fw-bold text-secondary">${alreadySent}</div>
-                </div>
-                <div class="col-6 mt-2">
-                  <div class="text-muted text-uppercase" style="font-size: 10px; font-weight: 600;">Available To Dispatch</div>
-                  <div class="fw-bold text-success">${sendable}</div>
-                </div>
-              </div>
-            </div>
-
-            <div class="mb-3">
-              <label class="form-label fw-bold small text-muted text-uppercase mb-2" style="font-size: 11px;">Select Production Decision</label>
-              <div class="d-flex flex-column gap-2">
-                <label class="d-flex align-items-start p-3 rounded-3 border cursor-pointer" id="card-option-1" style="background: #fff; border-color: #dee2e6; cursor: pointer;">
-                  <input type="radio" name="swal-prod-option" id="choice-close-order" value="CLOSE_ENTIRE_ORDER" class="form-check-input me-3 mt-1">
-                  <div>
-                    <div class="fw-bold text-dark" style="font-size: 13px;">${language === 'gu' ? 'વિકલ્પ A: મોકલીને આખો ઓર્ડર બંધ કરો' : 'Option A: Send & Close Entire Order'}</div>
-                    <div class="text-muted small mt-1" style="font-size: 11.5px; line-height: 1.4;">
-                      ${language === 'gu'
-                        ? 'પસંદ કરેલો જથ્થો રેડી ટુ ડિસ્પેચમાં મોકલીને બાકીનો ઓર્ડર રદ કરશે અને મૂળ પ્લાન બંધ કરશે.'
-                        : 'Sends the selected quantity to Ready To Dispatch and cancels the unsent remainder of the order. The original row will be closed from active production.'}
-                    </div>
-                  </div>
-                </label>
-
-                <label class="d-flex align-items-start p-3 rounded-3 border cursor-pointer" id="card-option-2" style="background: #fff; border-color: #dee2e6; cursor: pointer;">
-                  <input type="radio" name="swal-prod-option" id="choice-split-order" value="SPLIT_REMAINING_ORDER" class="form-check-input me-3 mt-1">
-                  <div>
-                    <div class="fw-bold text-dark" style="font-size: 13px;">${language === 'gu' ? 'વિકલ્પ B: મોકલીને બાકીનો ઓર્ડર ચાલુ રાખો' : 'Option B: Send & Continue Remaining Order'}</div>
-                    <div class="text-muted small mt-1" style="font-size: 11.5px; line-height: 1.4;">
-                      ${language === 'gu'
-                        ? 'પસંદ કરેલો જથ્થો રેડી ટુ ડિસ્પેચમાં મોકલશે અને બાકીનો ઓર્ડર તથા મોકલ્યા વગરનો કોટિંગ થયેલ જથ્થો સક્રિય લેકર પ્લાનમાં ચાલુ રાખશે.'
-                        : 'Sends the selected quantity to Ready To Dispatch and keeps the remaining order and any coated quantity not yet dispatched active in the Lacquer Plan.'}
-                    </div>
-                  </div>
-                </label>
-              </div>
-            </div>
-
-            <div class="mb-3">
-              <label class="form-label fw-bold small text-muted text-uppercase mb-2" style="font-size: 11px;">Dispatch Quantity</label>
-              <div class="d-flex gap-3">
-                <label id="choice-qty-whole-label" class="d-flex align-items-center p-2 px-3 rounded border cursor-pointer" style="background: #f8fafc; cursor: pointer;">
-                  <input type="radio" name="swal-qty-choice" id="choice-qty-whole" value="whole" checked class="form-check-input me-2 mt-0">
-                  <span class="small">All available (<strong>${sendable}</strong> units)</span>
-                </label>
-                <label id="choice-qty-partial-label" class="d-flex align-items-center p-2 px-3 rounded border cursor-pointer" style="background: #f8fafc; cursor: pointer;">
-                  <input type="radio" name="swal-qty-choice" id="choice-qty-partial" value="partial" class="form-check-input me-2 mt-0">
-                  <span class="small">Custom Partial Quantity</span>
-                </label>
-              </div>
-            </div>
-
-            <div id="swal-partial-container" class="mb-2" style="display: none;">
-              <label class="form-label small fw-bold text-muted mb-1" for="swal-partial-qty">Quantity to Dispatch (1 - ${sendable})</label>
-              <input type="number" id="swal-partial-qty" class="form-control shadow-none" placeholder="Enter quantity" min="1" max="${sendable}" step="1" inputmode="numeric" value="${sendable}">
-              <div id="swal-partial-error" class="text-danger small mt-1" style="display: none;"></div>
-            </div>
+      const confirmResult = await Swal.fire({
+        title: 'Send to Ready To Dispatch',
+        html: `
+          <div class="text-start py-2">
+            <p class="mb-2"><strong>Row:</strong> ${rowLabel}</p>
+            <p class="mb-2"><strong>Quantity to send:</strong> <span class="text-primary fw-bold fs-5">${sendQty}</span></p>
+            <p class="mb-0 text-muted">Sent to Ready To Dispatch: ${alreadySent}</p>
           </div>
         `,
-          didOpen: () => {
-            const wholeRadio = document.getElementById('choice-qty-whole');
-            const partialRadio = document.getElementById('choice-qty-partial');
-            const partialContainer = document.getElementById('swal-partial-container');
-            const partialInput = document.getElementById('swal-partial-qty');
-            const errorDiv = document.getElementById('swal-partial-error');
+        icon: 'question',
+        showCancelButton: true,
+        confirmButtonText: 'Confirm',
+        cancelButtonText: 'Cancel',
+        confirmButtonColor: '#00aeef',
+      });
 
-            const opt1Radio = document.getElementById('choice-close-order');
-            const opt2Radio = document.getElementById('choice-split-order');
-            const card1 = document.getElementById('card-option-1');
-            const card2 = document.getElementById('card-option-2');
+      if (!confirmResult.isConfirmed) return;
 
-            const updateCardStyles = () => {
-              [card1, card2].forEach(c => {
-                if (c) {
-                  c.style.borderColor = '#dee2e6';
-                  c.style.background = '#fff';
-                }
-              });
-              if (opt1Radio && opt1Radio.checked && card1) {
-                card1.style.borderColor = '#00aeef';
-                card1.style.background = 'rgba(0, 174, 239, 0.05)';
-              } else if (opt2Radio && opt2Radio.checked && card2) {
-                card2.style.borderColor = '#00aeef';
-                card2.style.background = 'rgba(0, 174, 239, 0.05)';
-              }
-            };
-            updateCardStyles();
-            opt1Radio?.addEventListener('change', updateCardStyles);
-            opt2Radio?.addEventListener('change', updateCardStyles);
+      setSendingPlanId(plan._id);
 
-            const setQuantityMode = (mode) => {
-              const isPartial = mode === 'partial';
-              partialRadio.checked = isPartial;
-              wholeRadio.checked = !isPartial;
-              partialContainer.hidden = !isPartial;
-              partialContainer.style.display = isPartial ? 'block' : 'none';
-              if (isPartial) {
-                requestAnimationFrame(() => {
-                  partialInput.focus();
-                  partialInput.select();
-                });
-              } else {
-                if (errorDiv) {
-                  errorDiv.style.display = 'none';
-                  errorDiv.innerText = '';
-                }
-              }
-            };
-
-            const togglePartial = () => setQuantityMode(partialRadio.checked ? 'partial' : 'whole');
-            wholeRadio.addEventListener('change', togglePartial);
-            partialRadio.addEventListener('change', togglePartial);
-            document.getElementById('choice-qty-whole-label').addEventListener('click', () => setQuantityMode('whole'));
-            document.getElementById('choice-qty-partial-label').addEventListener('click', () => setQuantityMode('partial'));
-            setQuantityMode('whole');
-
-            const enforceAvailableMaximum = () => {
-              const enteredQty = partialInput.valueAsNumber;
-              if (Number.isFinite(enteredQty) && enteredQty > sendable) {
-                partialInput.value = String(sendable);
-              }
-              if (errorDiv) {
-                errorDiv.style.display = 'none';
-                errorDiv.innerText = '';
-              }
-            };
-            partialInput.addEventListener('input', enforceAvailableMaximum);
-            partialInput.addEventListener('change', enforceAvailableMaximum);
-            partialInput.addEventListener('blur', enforceAvailableMaximum);
-          },
-          preConfirm: () => {
-            const optRadio = document.querySelector('input[name="swal-prod-option"]:checked');
-            const partialRadio = document.getElementById('choice-qty-partial');
-            const partialInput = document.getElementById('swal-partial-qty');
-            const errorDiv = document.getElementById('swal-partial-error');
-
-            if (!optRadio) {
-              Swal.showValidationMessage(language === 'gu' ? 'કૃપા કરીને ઉત્પાદન નિર્ણય પસંદ કરો.' : 'Please select a production decision.');
-              return false;
-            }
-
-            const showError = (msg) => {
-              if (errorDiv) {
-                errorDiv.innerText = msg;
-                errorDiv.style.display = 'block';
-              }
-              return false;
-            };
-
-            const option = optRadio.value;
-            let qty = sendable;
-
-            if (partialRadio && partialRadio.checked) {
-              const rawVal = partialInput ? partialInput.value.trim() : '';
-              if (!rawVal) return showError('Please enter a quantity.');
-              if (rawVal.includes('.')) return showError('Decimals are not allowed.');
-              const num = Number(rawVal);
-              if (isNaN(num) || !Number.isInteger(num)) return showError('Please enter a valid whole number.');
-              if (num <= 0) return showError('Quantity must be greater than zero.');
-              if (num > sendable) return showError(`Quantity cannot exceed available sendable quantity (${sendable}).`);
-              qty = num;
-            }
-
-            return { option, qty };
-          },
-          showCancelButton: true,
-          confirmButtonText: 'Next <i class="bi bi-arrow-right ms-1"></i>',
-          cancelButtonText: 'Cancel',
-          customClass: {
-            confirmButton: 'btn btn-primary px-4 py-2 me-2',
-            cancelButton: 'btn btn-light px-4 py-2'
-          },
-          buttonsStyling: false
-        });
-
-        if (!dialogResult.isConfirmed || !dialogResult.value) return;
-        selectedOption = dialogResult.value.option;
-        selectedQty = dialogResult.value.qty;
-        const totalDispatchedAfterAction = alreadySent + selectedQty;
-        remainingOrderAfterDispatch = Math.max(0, orderQty - totalDispatchedAfterAction);
-        remainingCoatedAfterDispatch = Math.max(0, coated - totalDispatchedAfterAction);
-        balanceAfterDispatch = getBalanceToMake(remainingOrderAfterDispatch, remainingCoatedAfterDispatch);
-
-        // Show confirmation dialog with exact dispatch and cancellation/remaining quantities (Section 4.1.6)
-        const isOption1 = selectedOption === 'CLOSE_ENTIRE_ORDER';
-
-        let confirmHtml = '';
-        let confirmTitle = '';
-        let confirmBtnText = 'Yes, Proceed';
-        let confirmBtnClass = 'btn btn-primary px-4 py-2 me-2';
-
-        if (isOption1) {
-          confirmTitle = 'Confirm Close Entire Order';
-          confirmBtnText = 'Yes, Close & Dispatch';
-          confirmBtnClass = 'btn btn-danger px-4 py-2 me-2';
-          confirmHtml = `
-          <div class="text-start py-2">
-            <p class="mb-3 text-dark">Please confirm closing the order and dispatching:</p>
-            <div class="p-3 rounded border bg-light mb-3" style="font-size: 13px;">
-              <div class="d-flex justify-content-between mb-1">
-                <span>Dispatch to Ready To Dispatch:</span>
-                <strong class="text-success">${selectedQty} units</strong>
-              </div>
-              <div class="d-flex justify-content-between mb-1">
-                <span>Cancel Remaining Order Quantity:</span>
-                <strong class="text-danger">${remainingOrderAfterDispatch} units</strong>
-              </div>
-              <div class="d-flex justify-content-between">
-                <span>Original Order:</span>
-                <strong>${orderQty} units</strong>
-              </div>
-            </div>
-            <div class="alert alert-warning py-2 px-3 small mb-0">
-              <i class="bi bi-exclamation-triangle-fill me-1"></i>
-              This row will be <strong>closed</strong> from active production.
-            </div>
-          </div>
-        `;
-        } else {
-          confirmTitle = 'Confirm Split Order';
-          confirmBtnText = 'Yes, Split & Dispatch';
-          confirmHtml = `
-          <div class="text-start py-2">
-            <p class="mb-3 text-dark">Please confirm splitting the order and dispatching:</p>
-            <div class="p-3 rounded border bg-light mb-3" style="font-size: 13px;">
-              <div class="d-flex justify-content-between mb-1">
-                <span>Dispatch to Ready To Dispatch:</span>
-                <strong class="text-success">${selectedQty} units</strong>
-              </div>
-              <div class="d-flex justify-content-between mb-1">
-                <span>Carry Forward Remaining Order:</span>
-                <strong class="text-primary">${remainingOrderAfterDispatch} units</strong>
-              </div>
-              <div class="d-flex justify-content-between">
-                <span>New Active Balance To Make:</span>
-                <strong class="${balanceAfterDispatch <= 0 ? 'text-success' : 'text-danger'}">${balanceAfterDispatch} units</strong>
-              </div>
-            </div>
-            <div class="alert alert-info py-2 px-3 small mb-0">
-              <i class="bi bi-info-circle-fill me-1"></i>
-              The remaining order (<strong>${remainingOrderAfterDispatch}</strong> units) and undispatched coated quantity (<strong>${remainingCoatedAfterDispatch}</strong> units) will remain active in Lacquer Plan.
-            </div>
-          </div>
-        `;
-        }
-
-        const confirmResult = await Swal.fire({
-          title: confirmTitle,
-          html: confirmHtml,
-          icon: 'question',
-          showCancelButton: true,
-          confirmButtonText: confirmBtnText,
-          cancelButtonText: 'Back',
-          customClass: {
-            confirmButton: confirmBtnClass,
-            cancelButton: 'btn btn-light px-4 py-2'
-          },
-          buttonsStyling: false
-        });
-
-        if (!confirmResult.isConfirmed) return;
-      } else {
-        // Row is already completed (coated >= order)
-        // Calculate ready boxes and loose qty for sendable amount
-        const bottlePerBox = Number(plan.boxQty) || 0;
-        const sendableReadyBoxes = bottlePerBox > 0 ? Math.floor(sendable / bottlePerBox) : 0;
-        const sendableLooseQty = bottlePerBox > 0 ? sendable - (sendableReadyBoxes * bottlePerBox) : sendable;
-
-        const confirmResult = await Swal.fire({
-          title: 'Send to Ready To Dispatch',
-          html: `
-          <div class="text-start py-2">
-            <p class="mb-2">Send <strong>${sendable}</strong> units of <strong>${plan.bottleName}</strong> to Ready To Dispatch?</p>
-            <div class="d-flex justify-content-between p-2 rounded bg-light border" style="font-size: 13px;">
-              <span>Order: <strong>${orderQty}</strong></span>
-              <span>Coated: <strong>${coated}</strong></span>
-              <span>Already Sent: <strong>${alreadySent}</strong></span>
-              <span class="text-success">Sending: <strong>${sendable}</strong></span>
-            </div>
-            <div class="d-flex justify-content-between p-2 rounded bg-light border mt-2" style="font-size: 13px;">
-              <span>Ready Boxes: <strong>${sendableReadyBoxes}</strong></span>
-              <span>Loose: <strong>${sendableLooseQty}</strong></span>
-            </div>
-          </div>
-        `,
-          icon: 'question',
-          showCancelButton: true,
-          confirmButtonText: 'Yes, Send',
-          cancelButtonText: 'Cancel',
-          customClass: {
-            confirmButton: 'btn btn-primary px-4 py-2 me-2',
-            cancelButton: 'btn btn-light px-4 py-2'
-          },
-          buttonsStyling: false
-        });
-
-        if (!confirmResult.isConfirmed) return;
-        selectedOption = null;
-        selectedQty = sendable;
-      }
-
-      // Send to API with selected option and qty
-      const requestData = {
+      const response = await API.post('/ready-to-dispatch/from-plan', {
         source: 'lacquer',
         planId: plan._id,
-        qty: selectedQty
-      };
-      if (selectedOption) requestData.action = selectedOption;
-      const response = await API.post('/ready-to-dispatch/from-plan', requestData);
+        expectedOldSent: alreadySent
+      });
 
       if (response.data.success) {
-        const { sheetId, lineId, isExisting, warnings = [] } = response.data.data;
-
-        // Refetch plans so active/closed changes reflect immediately
-        fetchPlans();
-
         Swal.fire({
           icon: 'success',
-          title: selectedOption === 'SPLIT_REMAINING_ORDER' ? 'Order Split & Dispatched' : (isExisting ? 'Added to Ready To Dispatch' : 'Sent to Ready To Dispatch'),
-          text: selectedOption === 'SPLIT_REMAINING_ORDER'
-            ? `Dispatched ${selectedQty} units. Remaining order ${remainingOrderAfterDispatch}, including ${remainingCoatedAfterDispatch} coated units, retained in active plan.`
-            : (selectedOption === 'CLOSE_ENTIRE_ORDER' && remainingOrderAfterDispatch > 0
-              ? `Dispatched ${selectedQty} units. Remaining ${remainingOrderAfterDispatch} units cancelled and row closed.`
-              : 'Sent to Ready To Dispatch successfully.'),
+          title: 'Sent to Ready To Dispatch',
+          text: `${sendQty} units sent successfully.`,
           toast: true,
           position: 'top-end',
-          timer: 4000,
+          timer: 3000,
           showConfirmButton: false
         });
-
-        if (warnings && warnings.length > 0) {
-          setTimeout(() => {
-            warnings.forEach((warning, idx) => {
-              setTimeout(() => {
-                Swal.fire({
-                  icon: 'warning',
-                  title: 'Warning',
-                  text: warning,
-                  toast: true,
-                  position: 'top-end',
-                  timer: 5000,
-                  showConfirmButton: false
-                });
-              }, idx * 1200);
-            });
-          }, 800);
-        }
-
-        // Stay on Lacquer Plan page so the user sees updated/removed row, but offer navigation
-        Swal.fire({
-          icon: 'success',
-          title: selectedOption === 'SPLIT_REMAINING_ORDER' ? 'Order Split & Dispatched' : 'Order Dispatched & Closed',
-          text: selectedOption === 'SPLIT_REMAINING_ORDER'
-            ? `Dispatched ${selectedQty} units. Remaining order ${remainingOrderAfterDispatch}, including ${remainingCoatedAfterDispatch} coated units, retained in active plan.`
-            : `Dispatched ${selectedQty} units. Remaining ${remainingOrderAfterDispatch} units cancelled and row closed.`,
-          showConfirmButton: true,
-          confirmButtonText: 'View in Ready To Dispatch',
-          showCancelButton: true,
-          cancelButtonText: 'Stay on Plan'
-        }).then((result) => {
-          if (result.isConfirmed && sheetId) {
-            const focusQuery = lineId ? `?focus=${lineId}${!isExisting ? '&new=true' : ''}` : '';
-            navigate(`/ready-to-dispatch/view/${sheetId}${focusQuery}`);
-          }
-        });
+        fetchPlans();
       }
     } catch (error) {
       console.error('Error sending to Ready To Dispatch:', error);
+      const errMsg = error.response?.data?.message
+        || error.response?.data?.msg
+        || (typeof error.response?.data === 'string' ? error.response.data : null)
+        || error.message
+        || 'Failed to send to Ready To Dispatch';
       Swal.fire({
         icon: 'error',
         title: 'Error',
-        text: error.response?.data?.message || 'Failed to send to Ready To Dispatch',
-        toast: true,
-        position: 'top-end',
-        timer: 4000,
-        showConfirmButton: false
+        text: errMsg
       });
+    } finally {
+      setSendingPlanId(null);
     }
   };
 
@@ -952,6 +557,35 @@ export default function LacquerPlan() {
     });
   };
 
+
+  const renderBottleQtyCell = (breakdown, totalPieces) => {
+    if (totalPieces === null || totalPieces === undefined) {
+      return '-';
+    }
+    if (!breakdown || breakdown.length === 0) {
+      return totalPieces === 0 ? 0 : totalPieces;
+    }
+    if (totalPieces === 0 && breakdown.length <= 1) {
+      return 0;
+    }
+    return (
+      <>
+        {breakdown.map((item, idx) => (
+          <div key={idx} className="mb-1 text-center">
+            <div className="small fw-semibold">{item.boxes}</div>
+            <div className="small text-muted">Loose: {item.loose}</div>
+            {item.bottleName && (
+              <div className="small text-muted text-nowrap" style={{ fontSize: '0.65rem', lineHeight: 1.1 }}>
+                ({item.bottleName})
+              </div>
+            )}
+            <div className="small text-muted" style={{ fontSize: '0.65rem' }}>{item.pieces} pcs</div>
+          </div>
+        ))}
+      </>
+    );
+  };
+
   const renderDailyTable = (planList, showDate = false, startSrNo = 0) => {
     const contiguousPlanList = planList;
 
@@ -963,7 +597,7 @@ export default function LacquerPlan() {
             <th className="py-3 text-uppercase fw-bolder text-center" style={{ fontSize: '15px', backgroundColor: 'var(--accent)', color: 'white' }}>{labels.sr}</th>
             {showDate && <th className="py-3 text-uppercase fw-bolder text-center" style={{ fontSize: '15px', backgroundColor: 'var(--accent)', color: 'white' }}>{labels.date}</th>}
             <th className="py-3 text-uppercase fw-bolder text-center" style={{ fontSize: '15px', backgroundColor: 'var(--accent)', color: 'white' }}>{labels.bottleName}</th>
-            <th className="py-3 text-uppercase fw-bolder text-center" style={{ fontSize: '15px', backgroundColor: 'var(--accent)', color: 'white' }}>{labels.variant}</th>
+            <th className="py-3 text-uppercase fw-bolder text-center" style={{ fontSize: '15px', backgroundColor: 'var(--accent)', color: 'white', minWidth: '220px' }}>{labels.variant}</th>
             <th className="py-3 text-uppercase fw-bolder text-center" style={{ fontSize: '15px', backgroundColor: 'var(--accent)', color: 'white' }}>{labels.coatingShade}</th>
             <th className="py-3 text-uppercase fw-bolder text-center" style={{ fontSize: '15px', backgroundColor: 'var(--accent)', color: 'white' }}>{labels.brand}</th>
             <th className="py-3 text-uppercase fw-bolder text-center" style={{ fontSize: '15px', backgroundColor: 'var(--accent)', color: 'white' }}>{labels.process}</th>
@@ -1064,13 +698,17 @@ export default function LacquerPlan() {
                   <td className="py-3 text-center fw-600 text-dark align-middle" style={{ fontSize: 13 }} rowSpan={bottleVisualRowSpan}>{plan.bottleName || '*'}</td>
                 )}
 
-                <td className="py-3 text-center">
-                  <span className="badge bg-soft-primary text-primary px-2 py-1" style={{ fontSize: 11 }}>{plan.variantId?.variantName || plan.variantName || '-'}</span>
+                <td className="py-3 text-center align-middle" style={{ minWidth: '220px' }}>
+                  {(plan.variantId?.variantName || plan.variantName) ? (
+                    <span className="badge bg-soft-primary text-primary px-3 py-1.5 variant-badge" style={{ fontSize: 14, fontWeight: 600, display: 'inline-block', whiteSpace: 'nowrap', lineHeight: '1.3' }}>
+                      {plan.variantId?.variantName || plan.variantName}
+                    </span>
+                  ) : '-'}
                 </td>
                 {renderShadeGroupCell && (
                   <td className="py-3 text-center align-middle" rowSpan={shadeRowSpan}>
                     {(plan.coatingShade || plan.colour) ? (
-                      <span className="badge bg-soft-warning text-warning-accent px-2 py-1" style={{ fontSize: 10 }}>{plan.coatingShade || plan.colour}</span>
+                      <span className="badge bg-soft-warning text-warning-accent px-3 py-1.5 text-wrap shade-badge" style={{ fontSize: 14, fontWeight: 600, maxWidth: '280px', display: 'inline-block', whiteSpace: 'normal', wordBreak: 'break-word', lineHeight: '1.3' }}>{plan.coatingShade || plan.colour}</span>
                     ) : '-'}
                   </td>
                 )}
@@ -1096,18 +734,28 @@ export default function LacquerPlan() {
                         <td className={`py-3 text-center align-middle ${isBlockExceeding ? 'bg-warning text-dark' : ''}`} rowSpan={bottleVisualRowSpan} title={groupTooltip}>
                           <div className="fw-bold">{plan.plainStock !== null && plan.plainStock !== undefined ? plan.plainStock : (plan.isExcelViewOnly ? '-' : 0)}</div>
                           {(() => {
-                            const sourceBreakdown = Array.isArray(plan.sourceStockBreakdown) ? plan.sourceStockBreakdown : [];
+                            if (plan.badgeText) {
+                              return (
+                                <div className="mt-1" title={groupTooltip}>
+                                  <span className="badge bg-info text-dark" style={{ fontSize: '10px', cursor: 'help' }}>
+                                    {plan.badgeText}
+                                  </span>
+                                </div>
+                              );
+                            }
+                            const sourceBreakdown = (Array.isArray(plan.sourceStockBreakdown) ? plan.sourceStockBreakdown : [])
+                              .filter(source => (Number(source.openingStock) > 0 || Number(source.plainStock) > 0));
                             const suppliers = (companies || []).filter(c => c.isStockSupplier).map(c => c._id.toString());
                             const sourceSupplier = sourceBreakdown.some(source => suppliers.includes(String(source.companyId)));
                             if (sourceBreakdown.length > 1 || sourceSupplier) {
-                              const names = sourceBreakdown.map(source => source.companyName).filter(Boolean);
+                              const names = Array.from(new Set(sourceBreakdown.map(source => source.companyName).filter(Boolean)));
                               const tooltip = sourceBreakdown
                                 .map(source => `${source.companyName}: ${source.openingStock}`)
                                 .join(' | ');
                               return (
                                 <div className="mt-1" title={tooltip}>
                                   <span className="badge bg-info text-dark" style={{ fontSize: '10px', cursor: 'help' }}>
-                                    {Array.from(new Set(names)).join(' + ')}
+                                    {names.join(' + ')}
                                   </span>
                                 </div>
                               );
@@ -1115,10 +763,10 @@ export default function LacquerPlan() {
                             const allocs = Array.isArray(plan.stockAllocation) ? plan.stockAllocation : [];
                             const hasSupplier = allocs.some(a => suppliers.includes((a.companyId?._id || a.companyId)?.toString()));
                             if (allocs.length > 1 || hasSupplier) {
-                              const names = allocs.map(a => {
+                              const names = Array.from(new Set(allocs.map(a => {
                                 const cId = (a.companyId?._id || a.companyId)?.toString();
                                 return a.companyName || a.companyId?.name || (companies || []).find(c => c._id === cId)?.name || 'Company';
-                              });
+                              }).filter(Boolean)));
                               const tooltip = allocs.map(a => {
                                 const cId = (a.companyId?._id || a.companyId)?.toString();
                                 const name = a.companyName || a.companyId?.name || (companies || []).find(c => c._id === cId)?.name || 'Company';
@@ -1127,7 +775,7 @@ export default function LacquerPlan() {
                               return (
                                 <div className="mt-1" title={tooltip}>
                                   <span className="badge bg-info text-dark" style={{ fontSize: '10px', cursor: 'help' }}>
-                                    {Array.from(new Set(names)).join(' + ')}
+                                    {names.join(' + ')}
                                   </span>
                                 </div>
                               );
@@ -1154,7 +802,7 @@ export default function LacquerPlan() {
                   )}
                   {!plan.isExcelViewOnly && (() => {
                     if (!Array.isArray(plan.usedFrom) || plan.usedFrom.length === 0) return null;
-                    const splitLine = plan.usedFrom.map(u => `${u.companyName} ${u.qty}`).join(' · ');
+                    const splitLine = plan.usedFrom.map(u => `${u.label || u.companyName} ${u.qty}`).join(' · ');
                     return (
                       <div className="small text-muted text-wrap font-monospace mt-1" style={{ fontSize: '11px', lineHeight: '1.2' }} title={plan.usedFromTooltip}>
                         {splitLine}
@@ -1171,19 +819,56 @@ export default function LacquerPlan() {
                   ) : null}
                 </td>
                 {isFirstInBottleVisualGroup && (
-                  <td className="py-3 text-center align-middle" rowSpan={bottleVisualRowSpan}>                  {plan.isExcelViewOnly
-                    ? (plan.boxQty !== null && plan.boxQty !== undefined ? plan.boxQty : '-')
-                    : (plan.boxQty !== null && plan.boxQty !== undefined && plan.boxQty > 0 ? plan.boxQty : '-')}</td>
+                  <td className="py-3 text-center align-middle" rowSpan={bottleVisualRowSpan}>
+                    {plan.bottlePerBoxLines && (plan.bottlePerBoxLines.length > 1 || plan.bottleBreakdown?.some(line => !line.bottlePerBox)) ? (
+                      plan.bottleBreakdown?.length > 0
+                        ? plan.bottleBreakdown.map((line, idx) => (
+                          <div key={idx} className="mb-1">
+                            {line.bottlePerBox
+                              ? <>
+                                <div className="small fw-semibold">{line.bottlePerBox}</div>
+                                <div className="small text-muted text-nowrap" style={{ fontSize: '0.65rem', lineHeight: 1.1 }}>({line.bottleName})</div>
+                              </>
+                              : <div className="small text-danger">Missing Bottle Per Box master ({line.bottleName})</div>}
+                          </div>
+                        ))
+                        : plan.bottlePerBoxLines.map((line, idx) => (
+                          <div key={idx} className="small text-nowrap fw-semibold">{line}</div>
+                        ))
+                    ) : (
+                      plan.isExcelViewOnly
+                        ? (plan.boxQty !== null && plan.boxQty !== undefined ? plan.boxQty : '-')
+                        : (plan.boxQty !== null && plan.boxQty !== undefined && plan.boxQty > 0 ? plan.boxQty : (plan.bottleBreakdown?.[0]?.bottlePerBox || '-'))
+                    )}
+                  </td>
                 )}
-                <td className="py-3 text-center">{plan.noOfBoxes !== null && plan.noOfBoxes !== undefined ? plan.noOfBoxes : '-'}</td>
+                <td className="py-3 text-center">{plan.noOfBoxes ? plan.noOfBoxes : (plan.boxQty > 0 && plan.orderQty > 0 ? Math.ceil(plan.orderQty / plan.boxQty) : (plan.noOfBoxes ?? '-'))}</td>
                 <td className="py-3 text-center">
-                  {plan.readyBoxes !== null && plan.readyBoxes !== undefined ? plan.readyBoxes : '—'}
-                  {plan.showLooseQty && plan.looseQty !== null && plan.looseQty !== undefined && (
-                    <div className="small text-muted">Loose: {plan.looseQty}</div>
+                  {plan.bottleBreakdown && (plan.bottleBreakdown.length > 1 || plan.bottleBreakdown.some(line => !line.bottlePerBox)) ? (
+                    <>
+                      {plan.bottleBreakdown.map((line, idx) => (
+                        <div key={idx} className="mb-1">
+                          {line.readyBoxes === null
+                            ? <div className="small text-danger">Missing Bottle Per Box master ({line.bottleName})</div>
+                            : <>
+                              <div className="small fw-semibold">{line.readyBoxes}</div>
+                              <div className="small text-muted">Loose: {line.looseQty}</div>
+                              <div className="small text-muted text-nowrap" style={{ fontSize: '0.65rem', lineHeight: 1.1 }}>({line.bottleName})</div>
+                            </>}
+                        </div>
+                      ))}
+                    </>
+                  ) : (
+                    <>
+                      {plan.readyBoxes !== null && plan.readyBoxes !== undefined ? plan.readyBoxes : '—'}
+                      {plan.showLooseQty && plan.looseQty !== null && plan.looseQty !== undefined && (
+                        <div className="small text-muted">Loose: {plan.looseQty}</div>
+                      )}
+                    </>
                   )}
                 </td>
-                <td className="py-3 text-center">{plan.dispatchPendingQty !== null && plan.dispatchPendingQty !== undefined ? plan.dispatchPendingQty : (plan.isExcelViewOnly ? '-' : (plan.dispatchBalance || 0))}</td>
-                <td className="py-3 text-center">{plan.soldQty !== null && plan.soldQty !== undefined ? plan.soldQty : (plan.isExcelViewOnly ? '-' : 0)}</td>
+                <td className="py-3 text-center">{plan.isExcelViewOnly ? '-' : renderBottleQtyCell(plan.pendingBreakdown, plan.dispatchPendingQty)}</td>
+                <td className="py-3 text-center">{plan.isExcelViewOnly ? '-' : renderBottleQtyCell(plan.soldBreakdown, plan.soldQty)}</td>
                 <td className="py-3 text-center small text-muted">{plan.remarks || '-'}</td>
                 <td className="py-3 text-center text-nowrap" style={{ minWidth: 220 }}>
                   <div className="d-flex align-items-center gap-2 justify-content-center">
@@ -1215,29 +900,16 @@ export default function LacquerPlan() {
                       const actions = plan.readyActions;
                       if (!actions || !actions.visible) return null;
 
-                      const sentQty = Number(actions.sentQty || 0);
-                      const coated = Number(actions.coatedQty || 0);
-
                       return (
-                        <>
-                          {sentQty > 0 && (
-                            <span
-                              className="badge bg-info bg-opacity-10 text-info border border-info border-opacity-25 px-2 py-1 align-self-center"
-                              style={{ fontSize: 10, whiteSpace: 'nowrap' }}
-                              title={`Sent ${sentQty} / ${coated}`}
-                            >
-                              Sent {sentQty} / {coated}
-                            </span>
-                          )}
-                          <button
-                            type="button"
-                            onClick={() => handleSendToReadyToDispatch(plan)}
-                            className="btn btn-sm btn-outline-success border-0 rounded-3 shadow-none p-2"
-                            title="Process C Production Actions"
-                          >
-                            <i className="bi bi-send fs-6"></i>
-                          </button>
-                        </>
+                        <button
+                          type="button"
+                          onClick={() => handleSendToReadyToDispatch(plan)}
+                          disabled={sendingPlanId === plan._id}
+                          className="btn btn-sm btn-outline-success border-0 rounded-3 shadow-none p-2"
+                          title="Send to Ready To Dispatch"
+                        >
+                          <i className="bi bi-send fs-6"></i>
+                        </button>
                       );
                     })()}
                     {!plan.isExcelViewOnly && (
@@ -1255,6 +927,62 @@ export default function LacquerPlan() {
             </tr>
           )}
         </tbody>
+        <tfoot>
+          {(() => {
+            const totalOrderQty = contiguousPlanList.reduce((sum, p) => sum + (Number(p.orderQty) || 0), 0);
+            const totalNoOfBoxes = contiguousPlanList.reduce((sum, p) => sum + (Number(p.noOfBoxes) || 0), 0);
+            const totalReadyBoxes = contiguousPlanList.reduce((sum, p) => {
+              if (Array.isArray(p.bottleBreakdown) && (p.bottleBreakdown.length > 1 || p.bottleBreakdown.some(line => !line.bottlePerBox))) {
+                return sum + p.bottleBreakdown.reduce((bSum, line) => bSum + (Number(line.readyBoxes) || 0), 0);
+              }
+              return sum + (Number(p.readyBoxes) || 0);
+            }, 0);
+            const totalLooseQty = contiguousPlanList.reduce((sum, p) => {
+              if (Array.isArray(p.bottleBreakdown) && (p.bottleBreakdown.length > 1 || p.bottleBreakdown.some(line => !line.bottlePerBox))) {
+                return sum + p.bottleBreakdown.reduce((bSum, line) => bSum + (Number(line.looseQty) || 0), 0);
+              }
+              return sum + (p.showLooseQty && p.looseQty !== null && p.looseQty !== undefined ? (Number(p.looseQty) || 0) : 0);
+            }, 0);
+            const totalDispatchPending = contiguousPlanList.reduce((sum, p) => {
+              if (p.soldQty !== null && p.soldQty !== undefined && Number(p.soldQty) > 0) {
+                return sum + (Number(p.dispatchPendingQty) || 0);
+              }
+              return sum;
+            }, 0);
+            const totalSoldQty = contiguousPlanList.reduce((sum, p) => {
+              if (p.soldQty !== null && p.soldQty !== undefined && Number(p.soldQty) > 0) {
+                return sum + (Number(p.soldQty) || 0);
+              }
+              return sum;
+            }, 0);
+
+            return (
+              <tr style={{ background: '#f8f9fa', fontWeight: 'bold' }}>
+                <td colSpan={showDate ? 8 : 7} className="text-end py-2 px-3 fw-bold">Total:</td>
+                <td className="text-center py-2 fw-bold">
+                  {totalOrderQty}
+                </td>
+                <td colSpan={3}></td>
+                <td className="text-center py-2 fw-bold">
+                  {totalNoOfBoxes}
+                </td>
+                <td className="text-center py-2 fw-bold">
+                  <div>{totalReadyBoxes}</div>
+                  {totalLooseQty > 0 && (
+                    <div className="small text-muted fw-normal" style={{ fontSize: '0.75rem' }}>Loose: {totalLooseQty}</div>
+                  )}
+                </td>
+                <td className="text-center py-2 fw-bold">
+                  {totalDispatchPending}
+                </td>
+                <td className="text-center py-2 fw-bold">
+                  {totalSoldQty}
+                </td>
+                <td colSpan={2}></td>
+              </tr>
+            );
+          })()}
+        </tfoot>
       </table>
     );
   };
@@ -1295,6 +1023,17 @@ export default function LacquerPlan() {
         .zoomable-workspace .badge {
           font-size: calc(11px * var(--z)) !important;
           padding: calc(0.25rem * var(--z)) calc(0.5rem * var(--z)) !important;
+        }
+        .zoomable-workspace .variant-badge {
+          font-size: calc(14px * var(--z)) !important;
+          padding: calc(0.35rem * var(--z)) calc(0.65rem * var(--z)) !important;
+          font-weight: 600 !important;
+          white-space: nowrap !important;
+        }
+        .zoomable-workspace .shade-badge {
+          font-size: calc(14px * var(--z)) !important;
+          padding: calc(0.35rem * var(--z)) calc(0.65rem * var(--z)) !important;
+          font-weight: 600 !important;
         }
         .zoomable-workspace .btn {
           font-size: calc(14px * var(--z)) !important;

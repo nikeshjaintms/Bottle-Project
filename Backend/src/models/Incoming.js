@@ -90,6 +90,7 @@ const incomingSchema = new mongoose.Schema(
 );
 
 // Indexes for incoming queries with common filters
+incomingSchema.index({ isDeleted: 1, documentDate: -1 });
 incomingSchema.index({ billToId: 1, isDeleted: 1, documentDate: -1 });
 incomingSchema.index({ billToId: 1, isDeleted: 1, isImported: 1, documentDate: -1 });
 incomingSchema.index({ 'items.bottleId': 1, isDeleted: 1, isImported: 1 });

@@ -1,4 +1,5 @@
-import React, { useEffect, useState } from 'react';
+import { useFinancialYear } from '../../context/FinancialYearContext';
+import React, { useEffect, useState, useMemo } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 import { Link, useSearchParams } from 'react-router-dom';
 import { fetchShrenoIncoming, deleteShrenoIncoming } from '../../redux/slices/shrenoIncomingSlice';
@@ -7,10 +8,22 @@ import Swal from 'sweetalert2';
 import api from '../../services/api';
 import Select from 'react-select';
 import ShrenoIncomingImportModal from './ShrenoIncomingImportModal';
+import { formatDateDDMMYY } from '../../utils/dateFormatter';
+import FinancialYearDropdown from '../../components/FinancialYearDropdown';
+
+function formatFYDisplay(fy) {
+  if (!fy || String(fy).toLowerCase() === 'all') return 'All years';
+  const match = String(fy).match(/(\d{4})/);
+  if (match) {
+    const startYear = parseInt(match[1], 10);
+    return `FY ${startYear}-${startYear + 1}`;
+  }
+  return String(fy);
+}
 
 export default function ShrenoIncomingList() {
   const dispatch = useDispatch();
-  const { data: incomings, loading, totalPages, total, page } = useSelector(state => state.shrenoIncoming);
+  const { data: incomings, oldStockRows = [], loading, totalPages, total, page, availableFinancialYears = [] } = useSelector(state => state.shrenoIncoming);
 
   const [searchTerm, setSearchTerm] = useState('');
   const [selectedBottleId, setSelectedBottleId] = useState('');
@@ -18,6 +31,7 @@ export default function ShrenoIncomingList() {
   const [showImportModal, setShowImportModal] = useState(false);
   const [bottleOptions, setBottleOptions] = useState([]);
   const [initializedDefaultBottle, setInitializedDefaultBottle] = useState(false);
+    const { selectedFY: financialYear, setFinancialYear } = useFinancialYear();
   
   const [searchParams, setSearchParams] = useSearchParams();
   const urlPage = searchParams.get("page") || '';
@@ -77,33 +91,40 @@ export default function ShrenoIncomingList() {
     }
   }, [initializedDefaultBottle, bottleOptions]);
 
-  // Fetch incoming records (without bottle filter - will filter client-side)
+  // Fetch incoming records (with bottle filter handled by backend)
   useEffect(() => {
     const params = {
       page: currentPage,
       limit: itemsPerPage,
-      search: searchTerm
+      search: searchTerm,
+      bottleId: selectedBottleId || undefined,
+      financialYear
     };
     dispatch(fetchShrenoIncoming(params));
-  }, [dispatch, currentPage, itemsPerPage, searchTerm]);
+  }, [dispatch, currentPage, itemsPerPage, searchTerm, selectedBottleId, financialYear]);
 
-  // Filter the incoming records by selected bottle on the client side
-  const filteredIncomings = React.useMemo(() => {
-    if (!selectedBottleId || !incomings) return incomings;
+  // Backend handles connected bottle filtering
+  const sortedIncomings = useMemo(() => {
+    if (!Array.isArray(incomings) || incomings.length === 0) return incomings || [];
+    const isOldStock = (inc) => {
+      const num = String(inc?.challanNo || inc?.deliveryNumber || '').trim().toUpperCase();
+      return num === 'OLD STOCK' || inc?.isOpeningBalance || inc?.isOldStock;
+    };
+    const oldStock = [];
+    const regular = [];
+    for (const inc of incomings) {
+      if (isOldStock(inc)) {
+        oldStock.push(inc);
+      } else {
+        regular.push(inc);
+      }
+    }
+    return [...oldStock, ...regular];
+  }, [incomings]);
 
-    // Filter records that have at least one item with the selected bottle
-    return incomings.filter(inc => {
-      if (!inc.items || inc.items.length === 0) return false;
-      return inc.items.some(item => {
-        const itemBottleId = typeof item.plainBottle === 'object' 
-          ? item.plainBottle?._id 
-          : item.plainBottle;
-        return itemBottleId === selectedBottleId;
-      });
-    });
-  }, [incomings, selectedBottleId]);
+  const filteredIncomings = sortedIncomings;
 
-  // Calculate pagination based on filtered results (not backend totalPages)
+  // Calculate pagination
   const filteredTotalPages = Math.ceil((filteredIncomings?.length || 0) / itemsPerPage);
   
   const handlePageChange = (newPage) => {
@@ -123,6 +144,7 @@ export default function ShrenoIncomingList() {
         dispatch(deleteShrenoIncoming(id)).then(res => {
           if (!res.error) {
             Swal.fire('Deleted!', 'Record removed.', 'success');
+            window.dispatchEvent(new CustomEvent('financialYearsRefresh'));
             dispatch(fetchShrenoIncoming({ page: currentPage, limit: itemsPerPage, search: searchTerm }));
           } else {
             Swal.fire('Error!', res.payload || 'Failed to delete.', 'error');
@@ -224,6 +246,17 @@ export default function ShrenoIncomingList() {
           </div>
 
           <div className="d-flex align-items-center gap-3">
+            <div style={{ minWidth: 150 }}>
+              <FinancialYearDropdown
+                module="shreno-incoming"
+                value={financialYear}
+                onChange={(val) => {
+                  setFinancialYear(val);
+                  setSearchParams({ page: 1 });
+                }}
+              />
+            </div>
+
             <div style={{ minWidth: 250 }}>
               <Select
                 isClearable
@@ -298,12 +331,37 @@ export default function ShrenoIncomingList() {
                   </tr>
                 </thead>
                 <tbody>
+                  {/* Automatic Calculated OLD STOCK Row (Prompt BX: Page 1 only) */}
+                  {currentPage === 1 && oldStockRows && oldStockRows.map((osRow, osIdx) => (
+                    <tr key={`old-stock-${osIdx}`} className="align-middle border-bottom" style={{ backgroundColor: '#f8fafc' }}>
+                      <td className="py-3 ps-4 text-muted fw-bold border-bottom">—</td>
+                      <td className="fw-500 border-bottom">{formatDateDDMMYY(osRow.date)}</td>
+                      <td className="fw-bold text-muted border-bottom">—</td>
+                      <td className="text-muted border-bottom">—</td>
+                      <td className="py-3 border-bottom align-middle">
+                        <div className="d-flex align-items-center gap-2">
+                          <span className="fw-bold text-dark">{osRow.bottleName}</span>
+                          <span className="badge bg-primary-subtle text-primary border border-primary-subtle px-2 py-0.5" style={{ fontSize: '10px', fontWeight: 600 }}>
+                            OLD STOCK
+                          </span>
+                        </div>
+                      </td>
+                      <td className="py-3 border-bottom text-muted">—</td>
+                      <td className="py-3 border-bottom text-muted">—</td>
+                      <td className={`py-3 text-center border-bottom fw-bold ${osRow.oldStock < 0 ? 'text-danger' : 'text-success'}`}>
+                        {osRow.oldStock?.toLocaleString()}
+                      </td>
+                      <td className="text-center py-3 border-bottom pe-4">
+                        {/* Calculated display-only row: no action buttons */}
+                      </td>
+                    </tr>
+                  ))}
                   {filteredIncomings?.map((inc, index) => {
                     if (!inc.items || inc.items.length === 0) {
                       return (
                         <tr key={inc._id} className="align-middle border-bottom transition-all hover-bg-light">
                           <td className="ps-4 text-muted fw-bold">{(currentPage - 1) * itemsPerPage + index + 1}</td>
-                          <td><div className="fw-600">{new Date(inc.date).toLocaleDateString('en-GB')}</div></td>
+                          <td><div className="fw-600">{formatDateDDMMYY(inc.date)}</div></td>
                           <td>
                       <div className="fw-bold text-primary">
                         {inc.challanNo}
@@ -367,7 +425,7 @@ export default function ShrenoIncomingList() {
                               <>
                                 <td rowSpan={inc.items.length} className="py-3 ps-4 text-muted fw-bold border-bottom">{(currentPage - 1) * itemsPerPage + index + 1}</td>
                                 <td rowSpan={inc.items.length} className="fw-500 border-bottom">
-                                  {new Date(inc.date).toLocaleDateString('en-GB')}
+                                  {formatDateDDMMYY(inc.date)}
                                 </td>
                                 <td rowSpan={inc.items.length} className="fw-bold text-primary border-bottom">
                                   {inc.challanNo}

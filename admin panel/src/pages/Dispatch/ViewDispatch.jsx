@@ -2,6 +2,7 @@ import React, { useEffect } from 'react';
 import { useParams, useNavigate, Link } from 'react-router-dom';
 import { useDispatch, useSelector } from 'react-redux';
 import { fetchDispatchById, clearCurrentDispatch } from '../../redux/slices/dispatchSlice';
+import { formatDateDDMMYY } from '../../utils/dateFormatter';
 
 export default function ViewDispatch() {
   const { id } = useParams();
@@ -56,7 +57,7 @@ export default function ViewDispatch() {
               <div className="row g-4">
                 <div className="col-md-3">
                   <div className="text-muted small mb-1">Dispatch Date</div>
-                  <div className="fw-500">{new Date(dispatchData.dispatchDate).toLocaleDateString('en-GB')}</div>
+                  <div className="fw-500">{formatDateDDMMYY(dispatchData.dispatchDate)}</div>
                 </div>
                 <div className="col-md-3">
                   <div className="text-muted small mb-1">G. Pass No.</div>

@@ -9,7 +9,12 @@ import { fetchCompanies } from '../../../redux/slices/companySlice';
 import API from '../../../services/api';
 import Swal from 'sweetalert2';
 import ChallanProductSelector from '../ChallanProductSelector';
-import { setChallanVariantLine, withTrailingEmptyVariantLine } from '../challanVariantLines';
+import {
+  setChallanVariantLine,
+  withTrailingEmptyVariantLine,
+  getEffectiveLineAvailability,
+  capChallanLineQuantity,
+} from '../challanVariantLines';
 
 async function submitChallanWithMaterialCodeConfirmation({ payload, submit, onReject }) {
   let response = await submit(payload);
@@ -284,6 +289,57 @@ export default function AddMcnoreChallan() {
   };
 
   // Handle Spec / Plain Bottle Group Changes
+    // Fetch line available qty
+  const fetchLineAvailability = async (grpIdx, lineIdx, plainBottleId, bottleName, variantId, description) => {
+    if (!companyId) return;
+    if (!plainBottleId && !bottleName) return;
+    if (!variantId && !description) return;
+    try {
+      const q = new URLSearchParams({
+        companyId,
+        plainBottleId: plainBottleId || '',
+        bottleName: bottleName || '',
+        variantId: variantId || '',
+        description: description || '',
+        challanDate: challanDate || ''
+      });
+      const res = await API.get(`/delivery-challan/line-available-qty?${q.toString()}`);
+      if (res.data?.success && res.data?.data) {
+        const d = res.data.data;
+        setSpecGroups((prev) => {
+          const next = [...prev];
+          if (!next[grpIdx]?.variantLines?.[lineIdx]) return prev;
+          const nextLines = [...next[grpIdx].variantLines];
+          const targetLine = { ...nextLines[lineIdx] };
+          targetLine.availablePieces = d.availablePieces;
+          targetLine.availableBoxes = d.availableBoxes;
+          targetLine.availableLoose = d.availableLoose;
+          targetLine.bottleName = d.bottleName;
+          if (d.bottlePerBox && (!targetLine.unit || targetLine.unit === 1)) {
+            targetLine.unit = d.bottlePerBox;
+          }
+          nextLines[lineIdx] = targetLine;
+          next[grpIdx] = { ...next[grpIdx], variantLines: nextLines };
+          return next;
+        });
+      }
+    } catch (e) {
+      // ignore
+    }
+  };
+
+  useEffect(() => {
+    specGroups.forEach((grp, gIdx) => {
+      const pBottleId = grp.plainBottleId;
+      const bName = grp.plainBottle || grp.title;
+      (grp.variantLines || []).forEach((vl, lIdx) => {
+        if (vl.variantId || vl.description) {
+          fetchLineAvailability(gIdx, lIdx, pBottleId, bName, vl.variantId, vl.description);
+        }
+      });
+    });
+  }, [companyId, challanDate]);
+
   const handleGroupBottleChange = (grpIdx, selectedBottle) => {
     const newGroups = [...specGroups];
     const grp = newGroups[grpIdx];
@@ -383,7 +439,15 @@ export default function AddMcnoreChallan() {
   const handleVariantLineChange = (grpIdx, lineIdx, field, value, selectedVariant) => {
     const newGroups = [...specGroups];
     const line = newGroups[grpIdx].variantLines[lineIdx];
-    line[field] = value;
+
+    if (field === 'fullBox' || field === 'looseQty') {
+      const effAvail = getEffectiveLineAvailability(newGroups, grpIdx, lineIdx);
+      const { value: cappedValue, capped, message } = capChallanLineQuantity(field, value, effAvail);
+      line[field] = cappedValue;
+      line.cappedMessage = capped ? message : null;
+    } else {
+      line[field] = value;
+    }
 
     if (field === 'variantId' && selectedVariant !== undefined) {
       line.variantId = selectedVariant?.variantId || '';
@@ -418,16 +482,24 @@ export default function AddMcnoreChallan() {
   const handleGroupVariantSelection = (grpIdx, lineIdx, selectedVariant) => {
     const newGroups = [...specGroups];
     const group = newGroups[grpIdx];
-    group.variantLines = setChallanVariantLine(group.variantLines, lineIdx, selectedVariant, (line, variant) => {
-      const updatedLine = {
-        ...line,
-        variantId: variant?.variantId || '',
-        materialCode: variant?.materialCode || '',
-        description: variant?.name || '',
-      };
-      return updatedLine;
-    });
+    const vDesc = selectedVariant?.label || selectedVariant?.name || selectedVariant?.variantName || '';
+    group.variantLines = setChallanVariantLine(group.variantLines, lineIdx, selectedVariant, (line, variant) => ({
+      ...line,
+      variantId: variant?.variantId || '',
+      materialCode: variant?.materialCode || '',
+      description: vDesc || variant?.name || '',
+    }));
     setSpecGroups(newGroups);
+    if (group.plainBottleId || group.plainBottle || group.title) {
+      fetchLineAvailability(
+        grpIdx,
+        lineIdx,
+        group.plainBottleId,
+        group.plainBottle || group.title,
+        selectedVariant?.variantId,
+        vDesc
+      );
+    }
   };
 
   const handleGroupUnitChange = (grpIdx, unit) => {
@@ -581,6 +653,8 @@ export default function AddMcnoreChallan() {
             variantId: vl.variantId || null,
             description: vl.description,
             box: vl.box || (vl.fullBox ? String(vl.fullBox) : '0'),
+            boxes: Number(vl.fullBox) || 0,
+            loose: Number(vl.looseQty) || 0,
             boxCount: Number(vl.boxCount) || 0,
             unit: Number(vl.unit) || 1,
             total: Number(vl.total) || 0,
@@ -672,6 +746,15 @@ export default function AddMcnoreChallan() {
       }
     }
   };
+
+  const hasLineAvailabilityError = specGroups.some((g) =>
+    (g.variantLines || []).some((line) => {
+      if (line.availableBoxes === undefined || line.availableBoxes === null) return false;
+      const reqBoxes = Number(line.fullBox || 0);
+      const reqLoose = Number(line.looseQty || 0);
+      return reqBoxes > Number(line.availableBoxes) || reqLoose > Number(line.availableLoose);
+    })
+  );
 
   return (
     <div className="page-content delivery-challan-form-page">
@@ -1344,6 +1427,26 @@ export default function AddMcnoreChallan() {
                                   />
                                 </div>
                                 {vl.box && <div className="small text-muted mt-1">{vl.box}</div>}
+                                {(() => {
+                                  const effAvail = getEffectiveLineAvailability(specGroups, grpIdx, lineIdx);
+                                  const showCappedMessage = vl.cappedMessage || (effAvail && (Number(vl.fullBox || 0) > effAvail.availableBoxes || Number(vl.looseQty || 0) > effAvail.availableLoose) ? `Only ${effAvail.availableBoxes} boxes + ${effAvail.availableLoose} available for ${effAvail.bottleName}` : null);
+
+                                  return (
+                                    <>
+                                      {effAvail && (
+                                        <div className="small text-muted text-center" style={{ fontSize: 11 }}>
+                                          Available: {effAvail.availableBoxes} boxes + {effAvail.availableLoose} loose ({Number(effAvail.availablePieces).toLocaleString()} pcs)
+                                        </div>
+                                      )}
+                                      {showCappedMessage && (
+                                        <div className="badge bg-danger-subtle text-danger border border-danger text-wrap text-start mt-1 p-1 d-block" style={{ fontSize: 11, whiteSpace: 'normal' }}>
+                                          <i className="bi bi-exclamation-triangle-fill me-1" />
+                                          {showCappedMessage}
+                                        </div>
+                                      )}
+                                    </>
+                                  );
+                                })()}
                               </td>
                               {lineIdx === 0 && (
                                 <td data-label="BottlePerBox" rowSpan={variantLines.length}>
@@ -1599,7 +1702,7 @@ export default function AddMcnoreChallan() {
 
         {/* Actions Bar */}
         <div className="d-flex gap-2 mt-4 user-form-actions border-top pt-4 mb-5">
-          <button type="submit" className="btn-accent px-5 py-3 flex-grow-1" disabled={loading}>
+          <button type="submit" className="btn-accent px-5 py-3 flex-grow-1" disabled={loading || hasLineAvailabilityError}>
             {loading ? (
               <>
                 <span className="spinner-border spinner-border-sm me-2" />

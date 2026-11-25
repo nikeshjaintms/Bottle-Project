@@ -9,10 +9,12 @@ const {
   getSingleProduction,
   updateProduction,
   deleteProduction,
+  getFinancialYears,
 } = require("../controllers/coatingProduction.controller");
 
 router.post("/", auth, checkAbility('create', 'coatingproduction'), addProduction);
 router.get("/", auth, checkAbility('read', 'coatingproduction'), getAllProduction);
+router.get("/financial-years", auth, checkAbility('read', 'coatingproduction'), getFinancialYears);
 router.get("/:id", auth, checkAbility('read', 'coatingproductiondetail'), getSingleProduction);
 router.put("/:id", auth, checkAbility('edit', 'coatingproduction'), updateProduction);
 router.patch("/:id", auth, checkAbility('edit', 'coatingproduction'), updateProduction);

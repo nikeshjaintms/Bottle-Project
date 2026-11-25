@@ -1335,69 +1335,54 @@ exports.createFromPlan = async (req, res) => {
     }
 
     // Calculate sendable quantity
-    let sendQty = null;
-    let coated = 0;
+    let readyNow = 0;
     let alreadySent = 0;
-    let sendable = 0;
 
     if (source === "lacquer") {
-      coated = Number(planRow.coatingCompletedQty ?? planRow.coatedQty ?? 0);
+      readyNow = Number(planRow.coatingCompletedQty ?? planRow.coatedQty ?? 0);
       alreadySent = Number(planRow.sentToReadyQty || 0);
-      sendable = Math.max(0, coated - alreadySent);
-
-      if (sendable <= 0) {
-        return res.status(400).json({
-          success: false,
-          message: "No sendable quantity remaining",
-        });
-      }
-
-      if (qty !== undefined && qty !== null && qty !== "") {
-        const parsedQty = Number(qty);
-        if (isNaN(parsedQty) || !Number.isInteger(parsedQty) || parsedQty <= 0) {
-          return res.status(400).json({
-            success: false,
-            message: "Invalid quantity. Must be a positive integer.",
-          });
-        }
-        if (parsedQty > sendable) {
-          return res.status(400).json({
-            success: false,
-            message: `Quantity (${parsedQty}) cannot exceed sendable quantity (${sendable})`,
-          });
-        }
-        sendQty = parsedQty;
-      } else {
-        sendQty = sendable;
-      }
     } else {
-      sendable = Math.max(0, Number(planRow.producedQty || planRow.printedQty || 0));
+      readyNow = Number(planRow.producedQty ?? planRow.printedQty ?? 0);
+      alreadySent = Number(planRow.sentToReadyQty || 0);
+    }
 
-      if (sendable <= 0) {
-        return res.status(400).json({
-          success: false,
-          message: "No printed quantity available to send",
-        });
-      }
+    const sendQty = Math.max(0, readyNow - alreadySent);
 
-      if (qty !== undefined && qty !== null && qty !== "") {
-        const parsedQty = Number(qty);
-        if (isNaN(parsedQty) || !Number.isInteger(parsedQty) || parsedQty <= 0) {
-          return res.status(400).json({
-            success: false,
-            message: "Invalid quantity. Must be a positive integer.",
-          });
-        }
-        if (parsedQty > sendable) {
-          return res.status(400).json({
-            success: false,
-            message: `Quantity (${parsedQty}) cannot exceed printed quantity (${sendable})`,
-          });
-        }
-        sendQty = parsedQty;
-      } else {
-        sendQty = sendable;
-      }
+    if (sendQty <= 0) {
+      return res.status(400).json({
+        success: false,
+        message: "Nothing new to send",
+      });
+    }
+
+    const expectedOldSent = req.body.expectedOldSent !== undefined ? Number(req.body.expectedOldSent) : alreadySent;
+    const newSentQty = expectedOldSent + sendQty;
+
+    // Concurrency protection: conditional update with expected old value
+    const condition = {
+      _id: planId,
+      isDeleted: false
+    };
+    if (expectedOldSent === 0) {
+      condition.$or = [
+        { sentToReadyQty: 0 },
+        { sentToReadyQty: { $exists: false } },
+        { sentToReadyQty: null }
+      ];
+    } else {
+      condition.sentToReadyQty = expectedOldSent;
+    }
+
+    const counterUpdateResult = await Model.updateOne(condition, {
+      $set: { sentToReadyQty: newSentQty }
+    });
+
+    if (!counterUpdateResult || counterUpdateResult.matchedCount === 0) {
+      // Counter update failed: create nothing!
+      return res.status(409).json({
+        success: false,
+        message: "Concurrent send detected or sent quantity changed. Nothing was sent.",
+      });
     }
 
     // Normalized plain bottle name
@@ -1430,7 +1415,6 @@ exports.createFromPlan = async (req, res) => {
           ? variantDoc.detectedTextColor
           : "";
     } else {
-      // Printing row: printingVariant, textColor, printingToBeDone
       vName = planRow.printingVariant || planRow.variantName || planRow.printingToBeDone || "";
       textColor = planRow.textColor && planRow.textColor !== "Not Detected" ? planRow.textColor : "";
     }
@@ -1442,572 +1426,57 @@ exports.createFromPlan = async (req, res) => {
       variantDescription = shade;
     }
 
-    // IDEMPOTENT GUARD for printing source:
-    if (source === "printing") {
-      if (planRow.readyToDispatch && planRow.readyToDispatch.sheetId) {
-        const { sheetId, lineId } = planRow.readyToDispatch;
-        if (mongoose.isValidObjectId(sheetId)) {
-          const sheet = await ReadyToDispatch.findOne({
-            _id: sheetId,
-            isDeleted: false,
-          });
-
-          if (sheet) {
-            let existingLine = null;
-            for (const grp of sheet.groups) {
-              for (const line of grp.variantLines) {
-                if (
-                  (lineId && line._id?.toString() === lineId.toString()) ||
-                  (line.sourcePlanId?.toString() === planId.toString() && line.sourcePlanType === source)
-                ) {
-                  existingLine = line;
-                  break;
-                }
-              }
-              if (existingLine) break;
-            }
-
-            if (existingLine) {
-              const printedQty = Math.max(0, Number(planRow.producedQty || planRow.printedQty || 0));
-              const existingProducedQty = Number(existingLine.producedQty) || 0;
-              if (printedQty > 0 && existingProducedQty > printedQty) {
-                const bottleMaster = await getBottlePerBoxData(plainBottleName);
-                const unit = bottleMaster.unit || 0;
-                const correctedBoxes = unit > 0
-                  ? Math.ceil(printedQty / unit)
-                  : Number(planRow.readyBoxes || planRow.noOfBoxes || 0);
-
-                existingLine.producedQty = printedQty;
-                existingLine.noOfBoxes = correctedBoxes;
-                existingLine.readyBoxes = correctedBoxes;
-                if (bottleMaster.weight !== null && bottleMaster.weight > 0 && correctedBoxes > 0) {
-                  existingLine.weight = bottleMaster.weight;
-                  existingLine.totalWeight = unit > 0
-                    ? parseFloat(((printedQty / unit) * bottleMaster.weight).toFixed(3))
-                    : parseFloat((correctedBoxes * bottleMaster.weight).toFixed(3));
-                }
-
-                const { summary } = computeGroupsAndSummary(sheet.groups);
-                sheet.summary = summary;
-                await sheet.save();
-              }
-
-              return res.json({
-                success: true,
-                message: "Already sent",
-                data: {
-                  sheetId,
-                  lineId: existingLine._id,
-                  isExisting: true,
-                  bottleName: plainBottleName,
-                  variantName: existingLine.description || variantDescription,
-                  brandName: existingLine.brandName || brandName || "N/A",
-                },
-              });
-            }
-          }
-        }
-        await exports.clearPlanRowMark(source, planId);
-      }
-    }
-
-    // Lookup unit and weight from BottlePerBox master
+    // Lookup unit and weight from plan row first, then fallback to BottlePerBox master
     const bottleMaster = await getBottlePerBoxData(plainBottleName);
-    const unit = bottleMaster.unit || 0;
+    const planBoxQty = Number(planRow.boxQty) || 0;
+    const unit = planBoxQty > 0 ? planBoxQty : (bottleMaster.unit || 0);
     const boxWeight = bottleMaster.weight; // null if no weight
 
     let noOfBoxes = 0;
-    let producedQtyCalc = 0;
+    let producedQtyCalc = sendQty;
     let hasZeroBoxWarning = false;
 
-    if (source === "lacquer") {
-      if (unit > 0) {
-        noOfBoxes = Math.ceil(sendQty / unit);
-        producedQtyCalc = sendQty;
-      } else {
-        noOfBoxes = planRow.noOfBoxes !== null && planRow.noOfBoxes !== undefined ? Number(planRow.noOfBoxes) : 0;
-        producedQtyCalc = sendQty;
-        if (noOfBoxes === 0) hasZeroBoxWarning = true;
-      }
+    if (unit > 0) {
+      noOfBoxes = Math.ceil(sendQty / unit);
     } else {
-      if (unit > 0) {
-        noOfBoxes = Math.ceil(sendQty / unit);
-      } else {
-        noOfBoxes = Number(planRow.readyBoxes || planRow.noOfBoxes || 0);
-        if (noOfBoxes === 0) hasZeroBoxWarning = true;
-      }
-      producedQtyCalc = sendQty;
+      noOfBoxes = Number(planRow.readyBoxes || planRow.noOfBoxes || 0);
+      if (noOfBoxes === 0) hasZeroBoxWarning = true;
     }
 
     const totalWeightCalc =
       boxWeight !== null && boxWeight > 0 && noOfBoxes > 0
-        ? parseFloat(((source === "lacquer" && unit > 0 ? producedQtyCalc / unit : noOfBoxes) * boxWeight).toFixed(3))
+        ? parseFloat(((unit > 0 ? producedQtyCalc / unit : noOfBoxes) * boxWeight).toFixed(3))
         : null;
 
-    // Warnings
     const warnings = [];
     if (hasZeroBoxWarning) {
       warnings.push("Boxes could not be determined, please edit");
     }
-    if (bottleMaster.notFound) {
-      warnings.push(`Bottle ${plainBottleName} has no BottlePerBox master record`);
+    if (unit === 0 && bottleMaster.notFound) {
+      warnings.push(`Bottle ${plainBottleName} has no BottlePerBox master record and no box quantity specified`);
     }
     if (boxWeight === null) {
       warnings.push(`Weight missing for ${plainBottleName}`);
     }
 
-    const companyId = planRow.companyId;
-    const dispatchDate = planRow.planDate;
-
-    let sheet = await ReadyToDispatch.findOne({
-      companyId,
-      dispatchDate,
-      isDeleted: false,
-    });
-
-    if (!sheet) {
-      const company = await Company.findById(companyId);
-      const defaultTitle = `${company?.shortName || company?.name || "TPP"} - ready to dispatch material`;
-
-      sheet = new ReadyToDispatch({
-        companyId,
-        dispatchDate,
-        sheetTitle: defaultTitle,
-        remarks: "",
-        groups: [],
-        summary: { totalBoxes: 0, totalProducedQty: 0, totalWeight: null },
-      });
-
-      await sheet.save();
-    }
-
-    // Check if a line already exists for this sourcePlanId in this sheet
-    let existingLine = null;
-    let targetGroup = null;
-
-    for (const grp of sheet.groups) {
-      for (const line of grp.variantLines) {
-        if (line.sourcePlanId?.toString() === planId.toString() && line.sourcePlanType === source && !line.isDeleted) {
-          existingLine = line;
-          targetGroup = grp;
-          break;
-        }
-      }
-      if (existingLine) break;
-    }
-
-    let variantLineId = null;
+    let sheet;
+    let variantLineId;
     let isExisting = false;
 
-    if (existingLine && source === "lacquer") {
-      // Add to existing line
-      existingLine.producedQty = (existingLine.producedQty || 0) + producedQtyCalc;
-      existingLine.noOfBoxes = unit > 0
-        ? Math.ceil(existingLine.producedQty / unit)
-        : (existingLine.noOfBoxes || 0) + noOfBoxes;
-      existingLine.totalWeight =
-        boxWeight !== null && boxWeight > 0 && existingLine.noOfBoxes > 0
-          ? parseFloat(((unit > 0 ? existingLine.producedQty / unit : existingLine.noOfBoxes) * boxWeight).toFixed(3))
-          : null;
-      variantLineId = existingLine._id;
-      isExisting = true;
-    } else {
-      // Find or create group for plain bottle
-      let group = sheet.groups.find(
-        (g) => g.plainBottleName.trim().toLowerCase() === plainBottleName.toLowerCase()
-      );
+    try {
+      const companyId = planRow.companyId;
+      const dispatchDate = planRow.planDate;
 
-      if (!group) {
-        sheet.groups.push({
-          _id: new mongoose.Types.ObjectId(),
-          plainBottleName,
-          bottleSpecId: null,
-          unit: unit > 0 ? unit : 0,
-          variantLines: [],
-        });
-        group = sheet.groups[sheet.groups.length - 1];
-      } else if (unit > 0 && (!group.unit || group.unit === 0)) {
-        group.unit = unit;
-      }
+      sheet = await ReadyToDispatch.findOne({
+        companyId,
+        dispatchDate,
+        isDeleted: false,
+      });
 
-      variantLineId = new mongoose.Types.ObjectId();
-      const newLine = {
-        _id: variantLineId,
-        sourcePlanType: source,
-        sourcePlanId: planRow._id,
-        variantId: variantId,
-        brandId: brandId,
-        brandName: brandName,
-        description: variantDescription,
-        noOfBoxes: noOfBoxes,
-        readyBoxes: noOfBoxes,
-        producedQty: producedQtyCalc,
-        weight: boxWeight,
-        totalWeight: totalWeightCalc,
-      };
-
-      group.variantLines.push(newLine);
-    }
-
-    // Recalculate summary
-    const { summary } = computeGroupsAndSummary(sheet.groups);
-    sheet.summary = summary;
-
-    await sheet.save();
-
-    // Update plan row mark and handle production decisions
-    const newAlreadySent = alreadySent + sendQty;
-    const originalOrder = Number(planRow.orderQty) || 0;
-    const totalCoated = Number(planRow.coatingCompletedQty ?? planRow.coatedQty ?? 0);
-    let remainingOrderQty = 0;
-    let cancelledQty = 0;
-
-    if (source === "lacquer") {
-      const performedBy = req.user?.username || req.user?.name || req.user?.email || "User";
-      const performedByUserId = req.user?._id || null;
-
-      if (action === "CLOSE_ENTIRE_ORDER") {
-        cancelledQty = Math.max(0, originalOrder - newAlreadySent);
-        planRow.readyToDispatch = {
-          sheetId: sheet._id,
-          lineId: variantLineId,
-          sentAt: new Date(),
-        };
-        planRow.sentToReadyQty = newAlreadySent;
-        planRow.productionStatus = "CLOSED";
-        planRow.isClosed = true;
-        planRow.isSoftRemoved = true;
-        planRow.softRemovedAt = new Date();
-        planRow.softRemovedBy = performedBy;
-        planRow.closedAt = new Date();
-        planRow.closedBy = performedBy;
-        planRow.cancelledQty = cancelledQty;
-
-        const auditNote = cancelledQty > 0
-          ? `Sent ${sendQty} to Ready To Dispatch; cancelled remaining ${cancelledQty}`
-          : `Sent ${sendQty} to Ready To Dispatch; order completed.`;
-
-        planRow.orderHistory = planRow.orderHistory || [];
-        planRow.orderHistory.push({
-          date: new Date(),
-          originalOrder: originalOrder,
-          updatedOrder: newAlreadySent,
-          totalOrder: newAlreadySent,
-          notes: auditNote
-        });
-
-        planRow.qtyEntries = planRow.qtyEntries || [];
-        planRow.qtyEntries.push({
-          type: 'orderQty',
-          subType: 'order',
-          qty: newAlreadySent - originalOrder,
-          runningTotal: newAlreadySent,
-          note: auditNote,
-          at: new Date(),
-          by: performedBy
-        });
-
-        planRow.productionAudit = planRow.productionAudit || [];
-        planRow.productionAudit.push({
-          action: "CLOSE_ENTIRE_ORDER",
-          originalOrderQty: originalOrder,
-          quantityCoated: totalCoated,
-          quantitySentToReady: sendQty,
-          quantityCancelledOrClosed: cancelledQty,
-          quantityRemainingAfterSplit: 0,
-          sourcePlanId: planRow._id,
-          sheetId: sheet._id,
-          lineId: variantLineId,
-          performedAt: new Date(),
-          performedBy,
-          performedByUserId,
-          notes: auditNote
-        });
-
-        await planRow.save();
-      } else if (action === "SPLIT_REMAINING_ORDER") {
-        const totalDispatchedQty = Math.min(totalCoated, newAlreadySent);
-        const remainingCoatedQty = Math.max(0, totalCoated - totalDispatchedQty);
-        remainingOrderQty = Math.max(0, originalOrder - totalDispatchedQty);
-
-        if (remainingOrderQty <= 0) {
-          // No remaining quantity to split, close the order
-          planRow.readyToDispatch = {
-            sheetId: sheet._id,
-            lineId: variantLineId,
-            sentAt: new Date(),
-          };
-          planRow.sentToReadyQty = newAlreadySent;
-          planRow.productionStatus = "CLOSED";
-          planRow.isClosed = true;
-          planRow.isSoftRemoved = true;
-          planRow.softRemovedAt = new Date();
-          planRow.softRemovedBy = performedBy;
-          planRow.closedAt = new Date();
-          planRow.closedBy = performedBy;
-          planRow.cancelledQty = 0;
-          planRow.productionAudit = planRow.productionAudit || [];
-          planRow.productionAudit.push({
-            action: "SPLIT_REMAINING_ORDER",
-            originalOrderQty: originalOrder,
-            quantityCoated: totalCoated,
-            quantitySentToReady: sendQty,
-            quantityCancelledOrClosed: 0,
-            quantityRemainingAfterSplit: 0,
-            sourcePlanId: planRow._id,
-            sheetId: sheet._id,
-            lineId: variantLineId,
-            performedAt: new Date(),
-            performedBy,
-            performedByUserId,
-            notes: `Sent ${sendQty} to Ready To Dispatch; order completed.`
-          });
-          await planRow.save();
-        } else {
-          const splitNote = `Sent ${sendQty} to Ready To Dispatch; ${totalDispatchedQty} dispatched in total; remaining order ${remainingOrderQty}, coated ${remainingCoatedQty} kept`;
-          const { dispatched: dispatchedStockAllocation, remaining: remainingStockAllocation } =
-            splitStockAllocation(planRow.stockAllocation, totalDispatchedQty, totalCoated, planRow.companyId);
-
-          // 1. Archive the dispatched portion and keep undispatched production on the active row.
-          const planObj = planRow.toObject();
-          delete planObj._id;
-          delete planObj.createdAt;
-          delete planObj.updatedAt;
-
-          const dispatchedDoc = new LacquerPlan({
-            ...planObj,
-            _id: new mongoose.Types.ObjectId(),
-            orderQty: totalDispatchedQty,
-            orderQtyInitial: totalDispatchedQty,
-            coatingCompletedQty: totalDispatchedQty,
-            coatedQty: totalDispatchedQty,
-            coatedQtyInitial: totalDispatchedQty,
-            balanceToMake: 0,
-            sentToReadyQty: totalDispatchedQty,
-            readyToDispatch: {
-              sheetId: sheet._id,
-              lineId: variantLineId,
-              sentAt: new Date(),
-            },
-            isClosed: true,
-            productionStatus: "CLOSED",
-            isArchived: true,
-            isSibling: true,
-            siblingOf: planRow._id,
-            appliedStockDeduction: totalDispatchedQty,
-            stockAllocation: dispatchedStockAllocation,
-            stockAllocationInitial: dispatchedStockAllocation,
-            carriedFromCoatedQty: 0,
-            carriedStockAllocation: [],
-            productionAudit: [{
-              action: "SPLIT_REMAINING_ORDER",
-              originalOrderQty: originalOrder,
-              quantityCoated: totalCoated,
-              quantitySentToReady: sendQty,
-              quantityCancelledOrClosed: 0,
-              quantityRemainingAfterSplit: remainingOrderQty,
-              sourcePlanId: planRow._id,
-              sheetId: sheet._id,
-              lineId: variantLineId,
-              performedAt: new Date(),
-              performedBy,
-              performedByUserId,
-              notes: splitNote
-            }]
-          });
-          await dispatchedDoc.save();
-
-          // Link ReadyToDispatch line to the dispatched historical doc
-          for (const grp of sheet.groups) {
-            for (const line of grp.variantLines) {
-              if (line._id.toString() === variantLineId.toString()) {
-                line.sourcePlanId = dispatchedDoc._id;
-                break;
-              }
-            }
-          }
-          await sheet.save();
-
-          // 2. Keep the unshipped order and coated quantity active.
-          const boxQty = Number(planRow.boxQty) || 0;
-          const recalculatedNoOfBoxes = boxQty > 0 ? Math.ceil(remainingOrderQty / boxQty) : planRow.noOfBoxes;
-
-          planRow.orderQty = remainingOrderQty;
-          planRow.orderQtyInitial = remainingOrderQty;
-          planRow.coatingCompletedQty = remainingCoatedQty;
-          planRow.coatedQty = remainingCoatedQty;
-          planRow.coatedQtyInitial = remainingCoatedQty;
-          planRow.balanceToMake = calculateBalanceToMake(remainingOrderQty, remainingCoatedQty);
-          planRow.noOfBoxes = recalculatedNoOfBoxes;
-          planRow.sentToReadyQty = 0;
-          planRow.readyToDispatch = null;
-          planRow.appliedStockDeduction = remainingCoatedQty;
-          planRow.stockAllocation = remainingStockAllocation;
-          planRow.stockAllocationInitial = remainingStockAllocation;
-          planRow.qtyEntries = [];
-          planRow.carriedFromCoatedQty = 0;
-          planRow.carriedStockAllocation = [];
-          planRow.productionStatus = "ACTIVE";
-          planRow.isClosed = false;
-          planRow.isArchived = false;
-          planRow.isSoftRemoved = false;
-
-          planRow.orderHistory = planRow.orderHistory || [];
-          planRow.orderHistory.push({
-            date: new Date(),
-            originalOrder: originalOrder,
-            updatedOrder: remainingOrderQty,
-            totalOrder: remainingOrderQty,
-            notes: splitNote
-          });
-
-          planRow.qtyEntries = planRow.qtyEntries || [];
-          planRow.qtyEntries.push({
-            type: 'orderQty',
-            subType: 'order',
-            qty: remainingOrderQty,
-            runningTotal: remainingOrderQty,
-            note: splitNote,
-            at: new Date(),
-            by: performedBy
-          });
-
-          planRow.productionAudit = planRow.productionAudit || [];
-          planRow.productionAudit.push({
-            action: "SPLIT_REMAINING_ORDER",
-            originalOrderQty: originalOrder,
-            quantityCoated: totalCoated,
-            quantitySentToReady: sendQty,
-            quantityCancelledOrClosed: 0,
-            quantityRemainingAfterSplit: remainingOrderQty,
-            sourcePlanId: planRow._id,
-            dispatchedPlanId: dispatchedDoc._id,
-            sheetId: sheet._id,
-            lineId: variantLineId,
-            performedAt: new Date(),
-            performedBy,
-            performedByUserId,
-            notes: splitNote
-          });
-
-          await planRow.save();
-
-          if (planRow.bottleName) {
-            await recomputePlainStock(planRow.bottleName, planRow.canonicalCompanyId || planRow.companyId, req.user?._id);
-          }
-        }
-      } else {
-        // Default / no explicit action
-        planRow.readyToDispatch = {
-          sheetId: sheet._id,
-          lineId: variantLineId,
-          sentAt: new Date(),
-        };
-        planRow.sentToReadyQty = newAlreadySent;
-        if (originalOrder > 0 && totalCoated >= originalOrder) {
-          planRow.productionStatus = "COMPLETED";
-        }
-        await planRow.save();
-      }
-    } else {
-      // Printing source
-      const updateFields = {
-        readyToDispatch: {
-          sheetId: sheet._id,
-          lineId: variantLineId,
-          sentAt: new Date(),
-        },
-      };
-      await Model.findByIdAndUpdate(planId, updateFields);
-    }
-
-    res.json({
-      success: true,
-      message: isExisting
-        ? "Quantity added to Ready To Dispatch successfully"
-        : "Row sent to Ready To Dispatch successfully",
-      data: {
-        sheetId: sheet._id,
-        lineId: variantLineId,
-        isExisting: false,
-        bottleName: plainBottleName,
-        variantName: variantDescription,
-        brandName: brandName || "N/A",
-        sentQty: source === "lacquer" ? sendQty : producedQtyCalc,
-        totalSentQty: source === "lacquer" ? newAlreadySent : producedQtyCalc,
-        warnings: warnings.length > 0 ? warnings : undefined,
-        actionApplied: action || null,
-        remainingOrderQty: remainingOrderQty,
-        cancelledQty: cancelledQty
-      },
-    });
-  } catch (err) {
-    console.error("Error in createFromPlan:", err);
-    res.status(500).json({ success: false, message: err.message });
-  } finally {
-    inFlightPlanSends.delete(lockKey);
-  }
-};
-
-// Sync lacquer plan to Ready To Dispatch (auto-send on completed & update on coated changes)
-exports.syncLacquerPlanReadyToDispatch = async (planDocOrId) => {
-  try {
-    const planId = (typeof planDocOrId === 'object' && planDocOrId?._id) ? planDocOrId._id : planDocOrId;
-    if (!planId) return;
-    const plan = await LacquerPlan.findById(planId).populate('brandId').populate('variantId');
-    if (!plan || plan.isDeleted) return;
-
-    const process = (plan.process || '').trim().toUpperCase();
-    if (process !== 'C') return;
-
-    const orderQty = Number(plan.orderQty || 0);
-    const coated = Number(plan.coatingCompletedQty ?? plan.coatedQty ?? 0);
-    const isCompleted = orderQty > 0 && coated >= orderQty;
-    const currentSent = Number(plan.sentToReadyQty || 0);
-
-    // If completed and sendable balance remains, auto-send
-    if (isCompleted && coated > currentSent) {
-      const diffToSend = coated - currentSent;
-
-      const plainBottleName = (plan.plainBottle || plan.plainBottleName || plan.bottleName || "").trim().replace(/\s+/g, " ");
-      let brandId = plan.brandId?._id || plan.brandId || null;
-      let brandName = plan.brandName || plan.brandId?.name || null;
-      if (!brandName && brandId) {
-        const bDoc = await Brand.findById(brandId).lean();
-        if (bDoc) brandName = bDoc.name;
-      }
-
-      let variantId = null;
-      let vName = "";
-      let textColor = "";
-      let variantDoc = plan.variantId;
-      if (variantDoc && typeof variantDoc === "object" && variantDoc._id) {
-        variantId = variantDoc._id;
-      } else if (variantDoc && mongoose.isValidObjectId(variantDoc)) {
-        variantId = variantDoc;
-        variantDoc = await Variant.findById(variantDoc).lean();
-      }
-      vName = plan.variantName || (variantDoc ? (variantDoc.variantName || variantDoc.name) : "") || "";
-      textColor = variantDoc && variantDoc.detectedTextColor && variantDoc.detectedTextColor !== "Not Detected" ? variantDoc.detectedTextColor : "";
-      const shade = plan.coatingShade || plan.colour || "";
-      const descParts = [shade, vName, textColor].map((s) => String(s || "").trim()).filter(Boolean);
-      let variantDescription = descParts.join(" - ") || shade;
-
-      const bottleMaster = await getBottlePerBoxData(plainBottleName);
-      const unit = bottleMaster.unit || 0;
-      const boxWeight = bottleMaster.weight;
-
-      const addedBoxes = unit > 0 ? Math.ceil(diffToSend / unit) : (Number(plan.noOfBoxes) || 0);
-      const addedProduced = unit > 0 ? addedBoxes * unit : diffToSend;
-      const addedWeight = (boxWeight !== null && boxWeight > 0 && addedBoxes > 0) ? parseFloat((addedBoxes * boxWeight).toFixed(3)) : null;
-
-      const companyId = plan.companyId;
-      const dispatchDate = plan.planDate;
-
-      let sheet = await ReadyToDispatch.findOne({ companyId, dispatchDate, isDeleted: false });
       if (!sheet) {
         const company = await Company.findById(companyId);
         const defaultTitle = `${company?.shortName || company?.name || "TPP"} - ready to dispatch material`;
+
         sheet = new ReadyToDispatch({
           companyId,
           dispatchDate,
@@ -2016,13 +1485,15 @@ exports.syncLacquerPlanReadyToDispatch = async (planDocOrId) => {
           groups: [],
           summary: { totalBoxes: 0, totalProducedQty: 0, totalWeight: null },
         });
+
         await sheet.save();
       }
 
+      // Check if a line already exists for this sourcePlanId in this sheet
       let existingLine = null;
       for (const grp of sheet.groups) {
         for (const line of grp.variantLines) {
-          if (line.sourcePlanId?.toString() === plan._id.toString() && line.sourcePlanType === 'lacquer' && !line.isDeleted) {
+          if (line.sourcePlanId?.toString() === planId.toString() && line.sourcePlanType === source && !line.isDeleted) {
             existingLine = line;
             break;
           }
@@ -2030,23 +1501,30 @@ exports.syncLacquerPlanReadyToDispatch = async (planDocOrId) => {
         if (existingLine) break;
       }
 
-      let variantLineId = null;
       if (existingLine) {
-        existingLine.noOfBoxes = (existingLine.noOfBoxes || 0) + addedBoxes;
-        existingLine.producedQty = (existingLine.producedQty || 0) + addedProduced;
-        existingLine.totalWeight = (boxWeight !== null && boxWeight > 0 && existingLine.noOfBoxes > 0)
-          ? parseFloat((existingLine.noOfBoxes * boxWeight).toFixed(3))
-          : null;
-        existingLine.readyBoxes = (existingLine.readyBoxes || 0) + addedBoxes;
+        // Add to existing line
+        existingLine.producedQty = (existingLine.producedQty || 0) + producedQtyCalc;
+        existingLine.noOfBoxes = unit > 0
+          ? Math.ceil(existingLine.producedQty / unit)
+          : (existingLine.noOfBoxes || 0) + noOfBoxes;
+        existingLine.readyBoxes = existingLine.noOfBoxes;
+        existingLine.totalWeight =
+          boxWeight !== null && boxWeight > 0 && existingLine.noOfBoxes > 0
+            ? parseFloat(((unit > 0 ? existingLine.producedQty / unit : existingLine.noOfBoxes) * boxWeight).toFixed(3))
+            : null;
         variantLineId = existingLine._id;
+        isExisting = true;
       } else {
+        // Find or create group for plain bottle
+        const resolvedBottleName = (plainBottleName || planRow.plainBottle || planRow.bottleName || "UNKNOWN").trim();
         let group = sheet.groups.find(
-          (g) => g.plainBottleName.trim().toLowerCase() === plainBottleName.toLowerCase()
+          (g) => (g.plainBottleName || "").trim().toLowerCase() === resolvedBottleName.toLowerCase()
         );
+
         if (!group) {
           sheet.groups.push({
             _id: new mongoose.Types.ObjectId(),
-            plainBottleName,
+            plainBottleName: resolvedBottleName,
             bottleSpecId: null,
             unit: unit > 0 ? unit : 0,
             variantLines: [],
@@ -2057,77 +1535,74 @@ exports.syncLacquerPlanReadyToDispatch = async (planDocOrId) => {
         }
 
         variantLineId = new mongoose.Types.ObjectId();
-        group.variantLines.push({
+        const newLine = {
           _id: variantLineId,
-          sourcePlanType: 'lacquer',
-          sourcePlanId: plan._id,
-          variantId,
-          brandId,
-          brandName,
+          sourcePlanType: source,
+          sourcePlanId: planRow._id,
+          variantId: variantId,
+          brandId: brandId,
+          brandName: brandName,
           description: variantDescription,
-          noOfBoxes: addedBoxes,
-          producedQty: addedProduced,
+          noOfBoxes: noOfBoxes,
+          readyBoxes: noOfBoxes,
+          producedQty: producedQtyCalc,
           weight: boxWeight,
-          totalWeight: addedWeight,
-          readyBoxes: addedBoxes,
-        });
+          totalWeight: totalWeightCalc,
+        };
+
+        group.variantLines.push(newLine);
       }
 
+      // Recalculate summary
       const { summary } = computeGroupsAndSummary(sheet.groups);
       sheet.summary = summary;
+
       await sheet.save();
 
-      await LacquerPlan.findByIdAndUpdate(plan._id, {
-        sentToReadyQty: currentSent + diffToSend,
-        readyToDispatch: {
-          sheetId: sheet._id,
-          lineId: variantLineId,
-          sentAt: new Date(),
-        },
-      });
-    } else if (currentSent > coated) {
-      // Coated was lowered below what was sent
-      const diffToReduce = currentSent - coated;
-
-      if (plan.readyToDispatch?.sheetId) {
-        const sheet = await ReadyToDispatch.findOne({ _id: plan.readyToDispatch.sheetId, isDeleted: false });
-        if (sheet) {
-          let foundLine = null;
-          for (const grp of sheet.groups) {
-            for (const line of grp.variantLines) {
-              if (line.sourcePlanId?.toString() === plan._id.toString() && line.sourcePlanType === 'lacquer' && !line.isDeleted) {
-                foundLine = line;
-                break;
-              }
+      // Update source row link to readyToDispatch
+      await Model.updateOne(
+        { _id: planId },
+        {
+          $set: {
+            readyToDispatch: {
+              sheetId: sheet._id,
+              lineId: variantLineId,
+              sentAt: new Date(),
             }
-            if (foundLine) break;
-          }
-
-          if (foundLine) {
-            const plainBottleName = (plan.plainBottle || plan.plainBottleName || plan.bottleName || "").trim().replace(/\s+/g, " ");
-            const bottleMaster = await getBottlePerBoxData(plainBottleName);
-            const unit = bottleMaster.unit || 0;
-            const boxWeight = bottleMaster.weight;
-
-            const reductionQty = Math.min(foundLine.producedQty, diffToReduce);
-            foundLine.producedQty = Math.max(0, foundLine.producedQty - reductionQty);
-            foundLine.noOfBoxes = unit > 0 ? Math.ceil(foundLine.producedQty / unit) : 0;
-            foundLine.totalWeight = (boxWeight !== null && boxWeight > 0 && foundLine.noOfBoxes > 0)
-              ? parseFloat((foundLine.noOfBoxes * boxWeight).toFixed(3))
-              : null;
-
-            const { summary } = computeGroupsAndSummary(sheet.groups);
-            sheet.summary = summary;
-            await sheet.save();
           }
         }
-      }
-
-      await LacquerPlan.findByIdAndUpdate(plan._id, {
-        sentToReadyQty: Math.max(0, coated),
-      });
+      );
+    } catch (rtdErr) {
+      // Compensation: restore counter since Ready To Dispatch creation failed
+      console.error("Failed to create Ready To Dispatch entry, compensating counter:", rtdErr);
+      await Model.updateOne(
+        { _id: planId },
+        { $set: { sentToReadyQty: expectedOldSent } }
+      );
+      throw rtdErr;
     }
+
+    res.json({
+      success: true,
+      message: isExisting
+        ? "Quantity added to Ready To Dispatch successfully"
+        : "Row sent to Ready To Dispatch successfully",
+      data: {
+        sheetId: sheet._id,
+        lineId: variantLineId,
+        isExisting,
+        bottleName: plainBottleName,
+        variantName: variantDescription,
+        brandName: brandName || "N/A",
+        sentQty: sendQty,
+        totalSentQty: newSentQty,
+        warnings: warnings.length > 0 ? warnings : undefined,
+      },
+    });
   } catch (err) {
-    console.error("Error in syncLacquerPlanReadyToDispatch:", err);
+    console.error("Error in createFromPlan:", err);
+    res.status(500).json({ success: false, message: err.message });
+  } finally {
+    inFlightPlanSends.delete(lockKey);
   }
 };

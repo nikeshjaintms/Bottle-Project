@@ -1,6 +1,7 @@
 import React, { useMemo } from 'react';
 import { Link } from 'react-router-dom';
 import { Can } from '../../context/AbilityContext';
+import { formatDateDDMMYY } from '../../utils/dateFormatter';
 
 export default function ShrenoIncomingTable({ incomings, handleDelete, bottleFilter }) {
   // Process and group the data
@@ -107,7 +108,7 @@ export default function ShrenoIncomingTable({ incomings, handleDelete, bottleFil
                       {group.srNo}
                     </td>
                     <td className="py-3 text-center" rowSpan={group.challanRows.length}>
-                      {group.poDate ? new Date(group.poDate).toLocaleDateString('en-GB') : '-'}
+                      {group.poDate ? formatDateDDMMYY(group.poDate) : '-'}
                     </td>
                     <td className="py-3 text-center fw-bold text-primary" rowSpan={group.challanRows.length}>
                       {group.poNo || '-'}
@@ -125,7 +126,7 @@ export default function ShrenoIncomingTable({ incomings, handleDelete, bottleFil
                 <td className="py-3 text-muted">
                   {row.deliveryNumber === 'OLD STOCK' 
                     ? '-' 
-                    : (row.date ? new Date(row.date).toLocaleDateString('en-GB') : '-')}
+                    : formatDateDDMMYY(row.date)}
                 </td>
                 <td className="py-3">
                   <span className="fw-500">{row.deliveryNumber}</span>

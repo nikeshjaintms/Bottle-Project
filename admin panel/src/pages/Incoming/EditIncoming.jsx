@@ -9,6 +9,7 @@ import { PO_REQUIRED_COMPANY } from '../../config/incomingConfig';
 import Swal from 'sweetalert2';
 import Select from 'react-select';
 import CreatableSelect from 'react-select/creatable';
+import { formatDateDDMMYY } from '../../utils/dateFormatter';
 
 // Simple debounce utility
 const debounce = (fn, wait) => {
@@ -512,16 +513,29 @@ export default function EditIncoming() {
 
     dispatch(updateIncoming({ id, data: payload })).then(res => {
       if (!res.error) {
-        // Show success SweetAlert modal (centered, not toast)
-        Swal.fire({
-          position: 'center',
-          icon: 'success',
-          title: 'Success!',
-          text: 'Incoming recorded and stock updated successfully',
-          confirmButtonText: 'OK'
-        }).then(() => {
-          navigate(-1);
-        });
+        const notice = res.payload?.notice || res.data?.notice;
+        if (notice) {
+          Swal.fire({
+            position: 'center',
+            icon: 'info',
+            title: 'Notice',
+            text: notice,
+            confirmButtonText: 'OK'
+          }).then(() => {
+            navigate(-1);
+          });
+        } else {
+          // Show success SweetAlert modal (centered, not toast)
+          Swal.fire({
+            position: 'center',
+            icon: 'success',
+            title: 'Success!',
+            text: 'Incoming recorded and stock updated successfully',
+            confirmButtonText: 'OK'
+          }).then(() => {
+            navigate(-1);
+          });
+        }
       } else {
         Swal.fire('Error', res.payload || 'Failed to save', 'error');
       }

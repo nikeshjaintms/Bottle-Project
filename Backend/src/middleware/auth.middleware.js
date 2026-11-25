@@ -6,7 +6,7 @@ exports.auth = async (req, res, next) => {
     const token = req.cookies.token || (req.headers.authorization ? req.headers.authorization.split(" ")[1] : null);
 
     if (!token) {
-      return res.status(401).json({ msg: "No token, authorization denied" });
+      return res.status(401).json({ success: false, message: "No token, authorization denied", msg: "No token, authorization denied" });
     }
 
     const decoded = jwt.verify(token, "SECRET_KEY");
@@ -21,11 +21,11 @@ exports.auth = async (req, res, next) => {
     });
 
     if (!user) {
-      return res.status(401).json({ msg: "User no longer exists" });
+      return res.status(401).json({ success: false, message: "User no longer exists", msg: "User no longer exists" });
     }
 
     if (user.status === "inactive") {
-      return res.status(403).json({ msg: "Account deactivated" });
+      return res.status(403).json({ success: false, message: "Account deactivated", msg: "Account deactivated" });
     }
 
     req.user = user;
@@ -33,7 +33,7 @@ exports.auth = async (req, res, next) => {
 
   } catch (err) {
     console.log("AUTH ERROR:", err.message);
-    res.status(401).json({ msg: "Invalid token" });
+    res.status(401).json({ success: false, message: "Invalid token", msg: "Invalid token" });
   }
 };
 

@@ -9,7 +9,12 @@ import { fetchCompanies } from '../../../redux/slices/companySlice';
 import API from '../../../services/api';
 import Swal from 'sweetalert2';
 import ChallanProductSelector from '../ChallanProductSelector';
-import { setChallanVariantLine, withTrailingEmptyVariantLine } from '../challanVariantLines';
+import {
+  setChallanVariantLine,
+  withTrailingEmptyVariantLine,
+  getEffectiveLineAvailability,
+  capChallanLineQuantity,
+} from '../challanVariantLines';
 
 async function submitChallanWithMaterialCodeConfirmation({ payload, submit, onReject }) {
   let response = await submit(payload);
@@ -329,6 +334,57 @@ export default function AddShernoChallan() {
   };
 
   // When a Plain Bottle is selected for a group
+    const fetchLineAvailability = async (gIdx, lIdx, plainBottleId, bottleName, variantId, description) => {
+    if (!companyId) return;
+    if (!plainBottleId && !bottleName) return;
+    if (!variantId && !description) return;
+    try {
+      const q = new URLSearchParams({
+        companyId,
+        plainBottleId: plainBottleId || '',
+        bottleName: bottleName || '',
+        variantId: variantId || '',
+        description: description || '',
+        challanDate: challanDate || ''
+      });
+      const res = await API.get(`/delivery-challan/line-available-qty?${q.toString()}`);
+      if (res.data?.success && res.data?.data) {
+        const d = res.data.data;
+        setSpecGroups((prev) => {
+          const next = [...prev];
+          if (!next[gIdx]?.variantLines?.[lIdx]) return prev;
+          const nextLines = [...next[gIdx].variantLines];
+          const targetLine = { ...nextLines[lIdx] };
+          targetLine.availablePieces = d.availablePieces;
+          targetLine.availableBoxes = d.availableBoxes;
+          targetLine.availableLoose = d.availableLoose;
+          targetLine.bottleName = d.bottleName;
+          if (d.bottlePerBox && (!targetLine.unit || targetLine.unit === 1)) {
+            targetLine.unit = d.bottlePerBox;
+          }
+          nextLines[lIdx] = targetLine;
+          next[gIdx] = { ...next[gIdx], variantLines: nextLines };
+          return next;
+        });
+      }
+    } catch (e) {
+      // ignore
+    }
+  };
+  useEffect(() => {
+    specGroups.forEach((grp, gIdx) => {
+      const pBottleId = grp.plainBottleId;
+      const bName = grp.plainBottle || grp.title;
+      (grp.variantLines || []).forEach((vl, lIdx) => {
+        if ((pBottleId || bName) && (vl.variantId || vl.description)) {
+          fetchLineAvailability(gIdx, lIdx, pBottleId, bName, vl.variantId, vl.description);
+        }
+      });
+    });
+  }, [companyId, challanDate]);
+
+
+
   const handleBottleSelect = (gIdx, selectedBottle) => {
     const updated = [...specGroups];
     const cleanName = selectedBottle?.name || '';
@@ -380,6 +436,14 @@ export default function AddShernoChallan() {
       description: variant ? (variant.variantName || variant.name || '') : '',
     }));
     setSpecGroups(updated);
+    if (selectedVariant?.variantId || group.plainBottleId) {
+      const shade = (selectedVariant?.coatingShade || '').trim();
+      const name = (selectedVariant?.variantName || '').trim();
+      const dtColor = selectedVariant?.textColor || selectedVariant?.detectedTextColor;
+      const col = dtColor && !['Not Detected', 'Analysis Failed', 'Detection Failed'].includes(dtColor) ? dtColor.trim() : '';
+      const vDesc = [shade, name, col].filter(Boolean).join('-');
+      fetchLineAvailability(gIdx, lineIdx, group.plainBottleId, group.plainBottle || group.title, selectedVariant?.variantId, vDesc);
+    }
   };
 
   const handleGroupUnitChange = (gIdx, unit) => {
@@ -393,19 +457,32 @@ export default function AddShernoChallan() {
 
   const handleVariantLineChange = (gIdx, lineIdx, field, value) => {
     const updated = [...specGroups];
-    const line = updated[gIdx].variantLines[lineIdx];
-    line[field] = value;
-    if (field === 'materialCode') line.materialCodeDirty = true;
+    const group = updated[gIdx];
+    const line = group.variantLines[lineIdx];
 
-    if (field === 'fullBox' || field === 'looseQty' || field === 'looseBox' || field === 'unit') {
+    if (field === 'fullBox' || field === 'looseQty') {
+      const effAvail = getEffectiveLineAvailability(updated, gIdx, lineIdx);
+      const { value: cappedValue, capped, message } = capChallanLineQuantity(field, value, effAvail);
+      line[field] = cappedValue;
+      line.cappedMessage = capped ? message : null;
       const { total, box, boxCount } = calculateItemTotal(line);
       line.total = total;
       line.box = box;
       line.boxCount = boxCount;
-    } else if (field === 'box') {
-      const { total, boxCount } = calculateItemTotal(line);
-      line.total = total;
-      line.boxCount = boxCount;
+    } else {
+      line[field] = value;
+      if (field === 'materialCode') line.materialCodeDirty = true;
+
+      if (field === 'looseBox' || field === 'unit') {
+        const { total, box, boxCount } = calculateItemTotal(line);
+        line.total = total;
+        line.box = box;
+        line.boxCount = boxCount;
+      } else if (field === 'box') {
+        const { total, boxCount } = calculateItemTotal(line);
+        line.total = total;
+        line.boxCount = boxCount;
+      }
     }
 
     setSpecGroups(updated);
@@ -521,6 +598,8 @@ export default function AddShernoChallan() {
             materialCode: String(vl.materialCode || '').trim(),
             description: vl.description,
             box: vl.box || (vl.fullBox ? String(vl.fullBox) : '0'),
+            boxes: Number(vl.fullBox) || 0,
+            loose: Number(vl.looseQty) || 0,
             boxCount: Number(vl.boxCount) || 0,
             unit: Number(vl.unit) || 1,
             total: Number(vl.total) || 0,
@@ -598,6 +677,15 @@ export default function AddShernoChallan() {
       }
     }
   };
+
+  const hasLineAvailabilityError = specGroups.some((g) =>
+    (g.variantLines || []).some((line) => {
+      if (line.availableBoxes === undefined || line.availableBoxes === null) return false;
+      const reqBoxes = Number(line.fullBox || 0);
+      const reqLoose = Number(line.looseQty || 0);
+      return reqBoxes > Number(line.availableBoxes) || reqLoose > Number(line.availableLoose);
+    })
+  );
 
   return (
     <div className="page-content delivery-challan-form-page">
@@ -1103,6 +1191,26 @@ export default function AddShernoChallan() {
                                 style={{ width: '50%', height: 38, fontSize: 13, borderRadius: 8 }}
                               />
                             </div>
+                            {(() => {
+                              const effAvail = getEffectiveLineAvailability(specGroups, gIdx, lIdx);
+                              const showCappedMessage = line.cappedMessage || (effAvail && (Number(line.fullBox || 0) > effAvail.availableBoxes || Number(line.looseQty || 0) > effAvail.availableLoose) ? `Only ${effAvail.availableBoxes} boxes + ${effAvail.availableLoose} available for ${effAvail.bottleName}` : null);
+
+                              return (
+                                <>
+                                  {effAvail && (
+                                    <div className="small text-muted text-center" style={{ fontSize: 11 }}>
+                                      Available: {effAvail.availableBoxes} boxes + {effAvail.availableLoose} loose ({Number(effAvail.availablePieces).toLocaleString()} pcs)
+                                    </div>
+                                  )}
+                                  {showCappedMessage && (
+                                    <div className="badge bg-danger-subtle text-danger border border-danger text-wrap text-start mt-1 p-1 d-block" style={{ fontSize: 11, whiteSpace: 'normal' }}>
+                                      <i className="bi bi-exclamation-triangle-fill me-1" />
+                                      {showCappedMessage}
+                                    </div>
+                                  )}
+                                </>
+                              );
+                            })()}
                             {line.box && (
                               <div
                                 className="font-monospace text-primary fw-bold text-center"

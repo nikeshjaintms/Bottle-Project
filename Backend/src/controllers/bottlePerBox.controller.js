@@ -6,12 +6,123 @@ const { derivePlainBottleName } = require("../utils/derivePlainBottleName");
 
 const escapeRegex = (string) => string.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
+const syncPlansWithBottlePerBox = async (doc) => {
+  try {
+    if (!doc) return;
+    const newBoxQty = Number(doc.bottlePerBox);
+    if (!Number.isFinite(newBoxQty) || newBoxQty <= 0) return;
+
+    const names = Array.from(new Set([
+      doc.plainBottleName,
+      doc.bottleName,
+      ...(doc.bottleNames || [])
+    ].map(n => String(n || '').trim()).filter(Boolean)));
+
+    if (names.length === 0) return;
+
+    const regexes = names.map(n => new RegExp(`^${escapeRegex(n)}$`, 'i'));
+    const planFilter = {
+      isDeleted: { $ne: true },
+      $or: [
+        { bottleName: { $in: regexes } },
+        { plainBottle: { $in: regexes } },
+        { plainBottleName: { $in: regexes } }
+      ]
+    };
+
+    const PrintingPlan = require("../models/PrintingPlan");
+    const LacquerPlan = require("../models/LacquerPlan");
+
+    // 1. Update Printing Plans
+    const printingPlans = await PrintingPlan.find(planFilter);
+    for (const plan of printingPlans) {
+      let changed = false;
+      const updates = {};
+      if (plan.boxQty !== newBoxQty) {
+        updates.boxQty = newBoxQty;
+        changed = true;
+      }
+      const orderQty = Number(plan.orderQty) || 0;
+      if (orderQty > 0) {
+        const calcBoxes = Math.ceil(orderQty / newBoxQty);
+        if (plan.noOfBoxes !== calcBoxes) {
+          updates.noOfBoxes = calcBoxes;
+          changed = true;
+        }
+      }
+      const prodQty = Number(plan.producedQty) || 0;
+      const calcReadyBoxes = Math.floor(prodQty / newBoxQty);
+      const calcLoose = prodQty - (calcReadyBoxes * newBoxQty);
+      if (plan.readyBoxes !== calcReadyBoxes || plan.looseQty !== calcLoose) {
+        updates.readyBoxes = calcReadyBoxes;
+        updates.looseQty = calcLoose;
+        changed = true;
+      }
+      if (changed) {
+        await PrintingPlan.updateOne({ _id: plan._id }, { $set: updates });
+      }
+    }
+
+    // 2. Update Lacquer Plans
+    const lacquerPlans = await LacquerPlan.find(planFilter);
+    for (const plan of lacquerPlans) {
+      let changed = false;
+      const updates = {};
+      if (plan.boxQty !== newBoxQty) {
+        updates.boxQty = newBoxQty;
+        changed = true;
+      }
+      const orderQty = Number(plan.orderQty) || 0;
+      if (orderQty > 0) {
+        const calcBoxes = Math.ceil(orderQty / newBoxQty);
+        if (plan.noOfBoxes !== calcBoxes) {
+          updates.noOfBoxes = calcBoxes;
+          changed = true;
+        }
+      }
+      const coatedQty = Number(plan.coatingCompletedQty ?? plan.coatedQty ?? 0) || 0;
+      const calcReadyBoxes = Math.floor(coatedQty / newBoxQty);
+      const calcLoose = coatedQty - (calcReadyBoxes * newBoxQty);
+      if (plan.readyBoxes !== calcReadyBoxes || plan.looseQty !== calcLoose) {
+        updates.readyBoxes = calcReadyBoxes;
+        updates.looseQty = calcLoose;
+        changed = true;
+      }
+      if (Array.isArray(plan.bottleSplits) && plan.bottleSplits.length <= 1) {
+        updates.bottleSplits = [{
+          bottleId: plan.bottleSplits[0]?.bottleId || plan.bottleId || null,
+          bottleName: plan.bottleSplits[0]?.bottleName || plan.bottleName,
+          qty: coatedQty,
+          bottlePerBox: newBoxQty,
+          readyBoxes: calcReadyBoxes,
+          looseQty: calcLoose
+        }];
+        changed = true;
+      }
+      if (changed) {
+        await LacquerPlan.updateOne({ _id: plan._id }, { $set: updates });
+      }
+    }
+  } catch (err) {
+    console.error("Error in syncPlansWithBottlePerBox:", err.message);
+  }
+};
+
 // CREATE
 exports.createBottlePerBox = async (req, res) => {
   try {
     let { bottleName, bottleNames, plainBottleName, brandId, printingTypeId, printingColorId, ...rest } = req.body;
     if (typeof rest.status === 'string') {
       rest.status = rest.status === 'active';
+    }
+    if (rest.weight !== undefined && rest.boxWeight === undefined) {
+      rest.boxWeight = rest.weight;
+    }
+    if (rest.boxWeight !== undefined) {
+      rest.boxWeight = rest.boxWeight === '' || rest.boxWeight === null || isNaN(parseFloat(rest.boxWeight)) ? null : parseFloat(rest.boxWeight);
+    }
+    if (rest.bottlePerBox !== undefined) {
+      rest.bottlePerBox = rest.bottlePerBox === '' || rest.bottlePerBox === null || isNaN(parseFloat(rest.bottlePerBox)) ? null : parseFloat(rest.bottlePerBox);
     }
 
     const rawNames = bottleNames && Array.isArray(bottleNames) && bottleNames.length > 0 
@@ -84,6 +195,8 @@ exports.createBottlePerBox = async (req, res) => {
         returnDocument: 'after'
       });
     }
+
+    await syncPlansWithBottlePerBox(doc);
 
     res.json({ success: true, data: doc, spec: specDoc });
   } catch (err) {
@@ -602,6 +715,8 @@ exports.updateBottlePerBox = async (req, res) => {
       await session.commitTransaction();
       session.endSession();
     }
+
+    await syncPlansWithBottlePerBox(oldRecord);
 
     let message = "Bottle per Box configuration updated successfully";
     if (restoredPlainBottles.length > 0 && deletedPlainBottles.length > 0) {

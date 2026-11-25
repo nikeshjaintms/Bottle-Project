@@ -12,6 +12,8 @@ export default function IncomingImportModal({ show, onClose, onImportComplete, c
   const [selectedCompanyId, setSelectedCompanyId] = useState('');
   const [file, setFile] = useState(null);
   const [previewData, setPreviewData] = useState(null);
+  const [openingStockItems, setOpeningStockItems] = useState([]);
+  const [importAsOfDate, setImportAsOfDate] = useState(new Date().toISOString().split('T')[0]);
   const [loading, setLoading] = useState(false);
   const [expandedSheets, setExpandedSheets] = useState({});
   const [filterTab, setFilterTab] = useState('ALL');
@@ -88,6 +90,12 @@ export default function IncomingImportModal({ show, onClose, onImportComplete, c
       const res = await API.post('/incoming/import/preview', formData);
       if (res.data.success) {
         setPreviewData(res.data.data);
+        if (res.data.data.openingStockPreview) {
+          setOpeningStockItems(res.data.data.openingStockPreview.items || []);
+          if (res.data.data.openingStockPreview.asOfDate) {
+            setImportAsOfDate(res.data.data.openingStockPreview.asOfDate);
+          }
+        }
         setExpandedSheets({});
       }
     } catch (err) {
@@ -129,7 +137,12 @@ export default function IncomingImportModal({ show, onClose, onImportComplete, c
       try {
         const res = await API.post('/incoming/import/commit', { 
           sheetsToImport: previewData.sheets,
-          companyId: previewData.companyId || effectiveCompanyId || selectedCompanyId
+          companyId: previewData.companyId || effectiveCompanyId || selectedCompanyId,
+          fileName: file?.name || previewData.fileName,
+          openingStockData: {
+            asOfDate: importAsOfDate,
+            items: openingStockItems
+          }
         });
         if (res.data.success) {
           console.log('[INCOMING IMPORT RESPONSE]', res.data.data);
@@ -152,6 +165,39 @@ export default function IncomingImportModal({ show, onClose, onImportComplete, c
       } finally {
         setLoading(false);
       }
+    }
+  };
+
+  
+  const handleToggleReplaceOpening = async (itemIndex) => {
+    const item = openingStockItems[itemIndex];
+    if (!item) return;
+
+    if (!item.replace) {
+      // User is checking Replace: ask for SweetAlert confirmation
+      const curQty = item.currentActiveOpening ? item.currentActiveOpening.qty : 0;
+      const curDate = item.currentActiveOpening?.asOfDate ? new Date(item.currentActiveOpening.asOfDate).toLocaleDateString('en-GB') : 'Unknown';
+      const result = await Swal.fire({
+        title: 'Replace Opening Stock?',
+        html: `<p>A live opening stock record already exists for <strong>${item.bottleName}</strong>.</p>
+               <table class="table table-sm table-bordered mt-3 text-start">
+                 <tr><th>Bottle</th><td>${item.bottleName}</td></tr>
+                 <tr><th>Current Active Stock</th><td><strong>${Number(curQty).toLocaleString()}</strong> (as of ${curDate})</td></tr>
+                 <tr><th>New Excel Opening Stock</th><td class="text-primary"><strong>${Number(item.openingQty || 0).toLocaleString()}</strong></td></tr>
+               </table>
+               <p class="small text-danger mt-2">Replacing will deactivate the old record and set new live opening stock.</p>`,
+        icon: 'warning',
+        showCancelButton: true,
+        confirmButtonText: 'Yes, Replace',
+        cancelButtonText: 'Cancel, Keep Existing'
+      });
+
+      if (result.isConfirmed) {
+        setOpeningStockItems(prev => prev.map((it, idx) => idx === itemIndex ? { ...it, replace: true } : it));
+      }
+    } else {
+      // User is unchecking Replace
+      setOpeningStockItems(prev => prev.map((it, idx) => idx === itemIndex ? { ...it, replace: false } : it));
     }
   };
 
@@ -225,10 +271,16 @@ export default function IncomingImportModal({ show, onClose, onImportComplete, c
               <h4 className="text-success fw-bold mb-0">{activeData.validRows}</h4>
             </div>
           </div>
-          <div className="col-md-6">
+          <div className="col-md-3">
             <div className="card bg-danger bg-opacity-10 border-danger p-3 h-100">
               <h6 className="text-danger fw-bold small text-uppercase mb-2">Invalid Rows: {activeData.invalidRows}</h6>
               <span className="small text-muted">Review errors below to fix issues</span>
+            </div>
+          </div>
+          <div className="col-md-3">
+            <div className="card bg-warning bg-opacity-10 border-warning p-3 text-center h-100">
+              <h6 className="text-warning-emphasis fw-bold small text-uppercase mb-1">Existing Records</h6>
+              <h4 className="text-warning-emphasis fw-bold mb-0">{activeData.existingRecordsCount || activeData.existingPlansCount || 0}</h4>
             </div>
           </div>
         </div>
@@ -306,6 +358,11 @@ export default function IncomingImportModal({ show, onClose, onImportComplete, c
                     <span className={`badge ${r.isValid ? 'bg-success' : 'bg-danger'}`}>
                       {r.isValid ? 'VALID' : 'INVALID'}
                     </span>
+                    {r.isAlreadyImported && (
+                      <span className="badge bg-warning text-dark ms-1" title="Challan already imported in Incoming database">
+                        Already Imported
+                      </span>
+                    )}
                   </td>
                   {filterTab !== 'VALID' && (
                     <td>
@@ -459,6 +516,117 @@ export default function IncomingImportModal({ show, onClose, onImportComplete, c
                     </div>
                   </div>
 
+                  {/* OPENING STOCK (LIVE STOCK) PREVIEW SECTION */}
+                  {previewData.openingStockPreview && (
+                    <div className="card border-0 shadow-sm rounded-4 mb-4" style={{ backgroundColor: '#f8fafc', border: '1px solid #e2e8f0' }}>
+                      <div className="card-body p-4">
+                        <div className="d-flex flex-wrap justify-content-between align-items-center mb-3 pb-3 border-bottom">
+                          <div>
+                            <h5 className="fw-bold text-dark mb-1">
+                              <i className="bi bi-box-seam me-2 text-primary"></i>
+                              Opening Stock (Live Stock) Position
+                            </h5>
+                            <p className="text-muted small mb-0">
+                              Excel stock position values will be saved as live starting stock. Historical imported rows remain display-only.
+                            </p>
+                          </div>
+                          <div className="d-flex align-items-center gap-2 mt-2 mt-md-0">
+                            <label className="fw-bold text-dark small mb-0">As-Of Date:</label>
+                            <input
+                              type="date"
+                              className="form-control form-control-sm shadow-sm"
+                              style={{ width: '160px', fontWeight: 'bold' }}
+                              value={importAsOfDate}
+                              onChange={(e) => setImportAsOfDate(e.target.value)}
+                            />
+                          </div>
+                        </div>
+
+                        {openingStockItems.length > 0 ? (
+                          <div className="table-responsive bg-white rounded-3 border">
+                            <table className="table table-sm table-hover align-middle mb-0">
+                              <thead className="table-light">
+                                <tr>
+                                  <th className="py-2 px-3 small text-muted text-uppercase">Sheet</th>
+                                  <th className="py-2 px-3 small text-muted text-uppercase">Matched Master Bottle</th>
+                                  <th className="py-2 px-3 small text-muted text-uppercase text-center">Format</th>
+                                  <th className="py-2 px-3 small text-muted text-uppercase text-end">Opening Stock</th>
+                                  <th className="py-2 px-3 small text-muted text-uppercase text-center">Current DB Status</th>
+                                  <th className="py-2 px-3 small text-muted text-uppercase text-center">Action / Replace</th>
+                                </tr>
+                              </thead>
+                              <tbody>
+                                {openingStockItems.map((item, idx) => {
+                                  const hasActive = item.hasExisting;
+                                  return (
+                                    <tr key={idx} className={item.replace ? 'table-success bg-opacity-25' : ''}>
+                                      <td className="px-3 fw-bold">{item.sheetName}</td>
+                                      <td className="px-3">
+                                        <span className="fw-semibold text-primary">{item.bottleName}</span>
+                                        {item.plainBottleName && item.plainBottleName !== item.bottleName && (
+                                          <span className="text-muted small ms-1">({item.plainBottleName})</span>
+                                        )}
+                                      </td>
+                                      <td className="text-center">
+                                        <span className={`badge ${item.format === 'SHRENO' ? 'bg-info text-dark' : 'bg-secondary'}`}>
+                                          {item.format}
+                                        </span>
+                                      </td>
+                                      <td className="px-3 text-end fw-bold" style={{ fontSize: '1.05rem' }}>
+                                        {item.openingQty !== null && item.openingQty !== undefined
+                                          ? Number(item.openingQty).toLocaleString()
+                                          : <span className="text-muted">—</span>}
+                                      </td>
+                                      <td className="text-center">
+                                        {hasActive ? (
+                                          <span className="badge bg-warning text-dark">
+                                            Active: {Number(item.currentActiveOpening.qty).toLocaleString()}
+                                          </span>
+                                        ) : (
+                                          <span className="badge bg-light text-muted border">No Prior Opening</span>
+                                        )}
+                                      </td>
+                                      <td className="text-center">
+                                        {hasActive ? (
+                                          <div className="form-check form-switch d-inline-block">
+                                            <input
+                                              className="form-check-input"
+                                              type="checkbox"
+                                              id={`replace-${idx}`}
+                                              checked={item.replace === true}
+                                              onChange={() => handleToggleReplaceOpening(idx)}
+                                              style={{ cursor: 'pointer' }}
+                                            />
+                                            <label className="form-check-label small ms-1" htmlFor={`replace-${idx}`}>
+                                              {item.replace ? <strong className="text-danger">Replace</strong> : 'Skip'}
+                                            </label>
+                                          </div>
+                                        ) : (
+                                          <span className="text-success small fw-bold">
+                                            <i className="bi bi-check-circle-fill me-1"></i> Will Save
+                                          </span>
+                                        )}
+                                      </td>
+                                    </tr>
+                                  );
+                                })}
+                              </tbody>
+                            </table>
+                          </div>
+                        ) : (
+                          <div className="text-muted text-center py-3">No matched bottles found for opening stock.</div>
+                        )}
+
+                        {previewData.openingStockPreview.unmatchedSheets?.length > 0 && (
+                          <div className="alert alert-warning mt-3 mb-0 py-2 px-3 small">
+                            <strong>Unmatched Sheets (Skipped):</strong>{' '}
+                            {previewData.openingStockPreview.unmatchedSheets.map(s => s.sheetName).join(', ')}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
                   <h5 className="fw-bold mb-4 border-bottom pb-2 text-dark" style={{ letterSpacing: '0.5px' }}>Sheet Details</h5>
 
                   <div className="table-responsive mb-4 border-0 shadow-sm rounded-4 incoming-import-preview-table">
@@ -470,13 +638,13 @@ export default function IncomingImportModal({ show, onClose, onImportComplete, c
                           <th className="py-3 border-bottom border-light-subtle text-center text-uppercase text-muted fw-bold" style={{ fontSize: '0.8rem', letterSpacing: '0.5px' }}>Total</th>
                           <th className="py-3 border-bottom border-light-subtle text-center text-uppercase text-muted fw-bold" style={{ fontSize: '0.8rem', letterSpacing: '0.5px' }}>Valid</th>
                           <th className="py-3 border-bottom border-light-subtle text-center text-uppercase text-muted fw-bold" style={{ fontSize: '0.8rem', letterSpacing: '0.5px' }}>Invalid</th>
-                          <th className="py-3 border-bottom border-light-subtle text-center text-uppercase text-muted fw-bold" style={{ fontSize: '0.8rem', letterSpacing: '0.5px' }}>Existing Plans</th>
+                          <th className="py-3 border-bottom border-light-subtle text-center text-uppercase text-muted fw-bold" style={{ fontSize: '0.8rem', letterSpacing: '0.5px' }}>Existing Records</th>
                           <th className="py-3 border-bottom border-light-subtle text-end text-uppercase text-muted fw-bold" style={{ minWidth: '150px', fontSize: '0.8rem', letterSpacing: '0.5px' }}>Action</th>
                         </tr>
                       </thead>
                       <tbody>
                         {previewData.sheets.map((sheet, idx) => {
-                          console.log(`[SHEET ROW] ${sheet.sheetName}: existingPlansCount=${sheet.existingPlansCount}`);
+                          const existingCount = sheet.existingRecordsCount !== undefined ? sheet.existingRecordsCount : (sheet.existingPlansCount || 0);
                           return (
                           <tr key={idx}>
                             <td className="fw-bold">{sheet.sheetName}</td>
@@ -489,8 +657,13 @@ export default function IncomingImportModal({ show, onClose, onImportComplete, c
                             <td className="text-center text-success fw-bold">{sheet.validRows}</td>
                             <td className="text-center text-danger">{sheet.invalidRows > 0 ? sheet.invalidRows : '-'}</td>
                             <td className="text-center">
-                              {sheet.existingPlansCount > 0 ? (
-                                <span className="badge bg-warning text-dark fw-bold">{sheet.existingPlansCount}</span>
+                              {existingCount > 0 ? (
+                                <span 
+                                  className="badge bg-warning text-dark fw-bold"
+                                  title="Existing incoming records already in database"
+                                >
+                                  {existingCount}
+                                </span>
                               ) : (
                                 <span className="text-muted">-</span>
                               )}

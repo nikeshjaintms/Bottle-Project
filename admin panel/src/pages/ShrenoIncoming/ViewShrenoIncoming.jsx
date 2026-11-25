@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import api from '../../services/api';
+import { formatDateDDMMYY } from '../../utils/dateFormatter';
 
 export default function ViewShrenoIncoming() {
   const { id } = useParams();
@@ -50,7 +51,7 @@ export default function ViewShrenoIncoming() {
             <div className="col-md-4">
               <div className="p-3 bg-light rounded-4 border border-light-subtle h-100">
                 <span className="text-uppercase small fw-bold text-muted d-block mb-1">Date</span>
-                <span className="fw-bold fs-6">{new Date(data.date).toLocaleDateString('en-GB')}</span>
+                <span className="fw-bold fs-6">{formatDateDDMMYY(data.date)}</span>
               </div>
             </div>
             <div className="col-md-4">

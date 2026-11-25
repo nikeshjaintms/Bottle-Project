@@ -68,4 +68,7 @@ totalBottleCoated: {
   }
 }, { timestamps: true });
 
+coatingProductionSchema.index({ isDeleted: 1, date: -1 });
+coatingProductionSchema.index({ companyId: 1, coatingShade: 1, date: -1, isDeleted: 1 });
+
 module.exports = mongoose.model("CoatingProduction", coatingProductionSchema);

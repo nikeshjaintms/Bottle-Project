@@ -72,6 +72,8 @@ const coatingProductionSlice = createSlice({
     page: 1,
     totalPages: 1,
     total: 0,
+    availableFinancialYears: [],
+    financialYear: null,
   },
   reducers: {
     setSearchTerm: (state, action) => { state.searchTerm = action.payload; },
@@ -95,6 +97,8 @@ const coatingProductionSlice = createSlice({
         state.page = action.payload.page || 1;
         state.totalPages = action.payload.totalPages || 1;
         state.total = action.payload.total || 0;
+        state.availableFinancialYears = action.payload.availableFinancialYears || [];
+        state.financialYear = action.payload.financialYear;
       })
       .addCase(fetchCoatingProductions.rejected, (state, action) => {
         state.loading = false;

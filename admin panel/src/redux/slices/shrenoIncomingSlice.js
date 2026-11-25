@@ -29,6 +29,9 @@ const shrenoIncomingSlice = createSlice({
   name: 'shrenoIncoming',
   initialState: {
     data: [],
+    oldStockRows: [],
+    financialYear: '',
+    availableFinancialYears: [],
     loading: false,
     error: null,
     total: 0,
@@ -44,6 +47,9 @@ const shrenoIncomingSlice = createSlice({
       .addCase(fetchShrenoIncoming.fulfilled, (state, action) => {
         state.loading = false;
         state.data = action.payload.data;
+        state.oldStockRows = action.payload.oldStockRows || [];
+        state.financialYear = action.payload.financialYear || '';
+        state.availableFinancialYears = action.payload.availableFinancialYears || [];
         state.total = action.payload.total;
         state.totalPages = action.payload.totalPages;
         state.page = action.payload.page;

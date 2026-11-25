@@ -2018,3 +2018,232 @@ body {
     max-width: 100%;
   }
 }
+
+/* ── Financial Year Selector Responsive Styles ────────────────────── */
+
+/* Tablet & Desktop: Normal centered layout */
+@media (min-width: 992px) {
+  .topbar-center {
+    flex: 1 !important;
+  }
+}
+
+/* Tablet: Slightly smaller FY button */
+@media (max-width: 1024px) {
+  .topbar-center {
+    flex: 1 !important;
+  }
+  
+  .topbar-center button {
+    padding: 6px 12px !important;
+    font-size: 13px !important;
+  }
+
+  .topbar-center svg {
+    width: 14px !important;
+    height: 14px !important;
+  }
+}
+
+/* Small Tablet / Large Phone: Adjust spacing */
+@media (max-width: 768px) {
+  .topbar {
+    padding: 0 16px !important;
+    gap: 12px !important;
+  }
+
+  .topbar-center {
+    flex: 1 !important;
+    min-width: 0;
+  }
+
+  .topbar-center button {
+    padding: 6px 12px !important;
+    font-size: 13px !important;
+    gap: 6px !important;
+  }
+
+  .topbar-center svg {
+    width: 14px !important;
+    height: 14px !important;
+  }
+
+  .topbar-center button span:first-of-type {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  /* Dropdown menu positioning for mobile */
+  .topbar-center > div > div {
+    position: absolute !important;
+    top: calc(100% + 8px) !important;
+    left: 50% !important;
+    transform: translateX(-50%) !important;
+    min-width: 160px !important;
+    max-width: calc(100vw - 32px) !important;
+    z-index: 1050 !important;
+  }
+}
+
+/* Medium Phone */
+@media (max-width: 576px) {
+  .topbar {
+    padding: 0 12px !important;
+    gap: 8px !important;
+    height: 70px !important;
+  }
+
+  .topbar-toggle {
+    padding: 6px !important;
+    font-size: 18px !important;
+  }
+
+  .topbar-center {
+    flex: 1 !important;
+    min-width: 0;
+  }
+
+  .topbar-center button {
+    padding: 5px 10px !important;
+    font-size: 12px !important;
+    gap: 5px !important;
+    border-radius: 8px !important;
+  }
+
+  .topbar-center svg {
+    width: 13px !important;
+    height: 13px !important;
+    stroke-width: 2.5 !important;
+  }
+
+  .topbar-center button span:first-of-type {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    max-width: 120px;
+  }
+
+  /* FY Dropdown dropdown menu */
+  .topbar-center > div > div {
+    position: absolute !important;
+    top: calc(100% + 6px) !important;
+    left: 50% !important;
+    transform: translateX(-50%) !important;
+    min-width: 150px !important;
+    max-width: calc(100vw - 24px) !important;
+    font-size: 12px !important;
+    z-index: 1050 !important;
+  }
+
+  .topbar-center > div > div > div {
+    padding: 8px 12px !important;
+    font-size: 12px !important;
+  }
+
+  .topbar-actions {
+    gap: 4px !important;
+  }
+
+  .user-name-text {
+    display: none !important;
+  }
+
+  .user-dropdown {
+    padding: 4px 8px !important;
+  }
+
+  .topbar-avatar {
+    width: 32px !important;
+    height: 32px !important;
+    font-size: 12px !important;
+  }
+
+  .topbar-btn {
+    width: 32px !important;
+    height: 32px !important;
+    font-size: 14px !important;
+  }
+}
+
+/* Small Phone */
+@media (max-width: 480px) {
+  .topbar {
+    padding: 0 10px !important;
+    gap: 6px !important;
+    height: 65px !important;
+  }
+
+  .topbar-toggle {
+    padding: 4px !important;
+    font-size: 16px !important;
+  }
+
+  .topbar-center {
+    flex: 1 !important;
+    min-width: 0;
+  }
+
+  .topbar-center button {
+    padding: 4px 8px !important;
+    font-size: 11px !important;
+    gap: 4px !important;
+    border-radius: 6px !important;
+  }
+
+  .topbar-center svg {
+    width: 12px !important;
+    height: 12px !important;
+    stroke-width: 2.5 !important;
+  }
+
+  .topbar-center button span:first-of-type {
+    max-width: 100px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .topbar-center button span:last-of-type {
+    display: none;
+  }
+
+  /* Dropdown menu adjustments */
+  .topbar-center > div > div {
+    position: absolute !important;
+    top: calc(100% + 4px) !important;
+    left: 50% !important;
+    transform: translateX(-50%) !important;
+    min-width: 140px !important;
+    max-width: calc(100vw - 20px) !important;
+    font-size: 11px !important;
+    border-radius: 10px !important;
+    padding: 4px 0 !important;
+    z-index: 1050 !important;
+  }
+
+  .topbar-center > div > div > div {
+    padding: 7px 10px !important;
+    font-size: 11px !important;
+  }
+
+  .topbar-center > div > div > div:last-child {
+    border-top-width: 1px !important;
+  }
+
+  .topbar-avatar {
+    width: 28px !important;
+    height: 28px !important;
+    font-size: 11px !important;
+  }
+
+  .topbar-btn {
+    width: 28px !important;
+    height: 28px !important;
+    font-size: 12px !important;
+  }
+
+  .topbar-avatar {
+    border: 1px solid transparent !important;
+  }
+}

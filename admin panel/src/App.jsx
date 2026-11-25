@@ -72,6 +72,7 @@ import MaterialHistory from './pages/StockEntry/MaterialHistory';
 import AddStockIn from './pages/StockEntry/AddStockIn';
 import ViewStockIn from './pages/StockEntry/ViewStockIn';
 import EditStockIn from './pages/StockEntry/EditStockIn';
+import Connections from './pages/Connections/Connections';
 import IncomingCompanies from './pages/Incoming/IncomingCompanies';
 import IncomingList from './pages/Incoming/IncomingList';
 import AddIncoming from './pages/Incoming/AddIncoming';
@@ -138,6 +139,7 @@ import ReadyToDispatchList from './pages/ReadyToDispatch/ReadyToDispatchList';
 import AddReadyToDispatch from './pages/ReadyToDispatch/AddReadyToDispatch';
 import EditReadyToDispatch from './pages/ReadyToDispatch/EditReadyToDispatch';
 import ViewReadyToDispatch from './pages/ReadyToDispatch/ViewReadyToDispatch';
+import { FinancialYearProvider } from './context/FinancialYearContext';
 import './App.css';
 
 export default function App() {
@@ -158,7 +160,8 @@ export default function App() {
 
   return (
     <AbilityContext.Provider value={ability}>
-      <div className="admin-layout">
+      <FinancialYearProvider>
+        <div className="admin-layout">
         <Sidebar collapsed={collapsed} onClose={() => setCollapsed(false)} />
         <div className={`main-content ${collapsed ? 'expanded' : ''}`}>
           <Topbar
@@ -221,6 +224,7 @@ export default function App() {
               <Route path="/stock-entries/view/:id" element={<ViewStockIn />} />
               <Route path="/stock-entries/edit/:id" element={<EditStockIn />} />
 
+              <Route path="/connections" element={<Connections />} />
               <Route path="/incoming" element={<IncomingCompanies />} />
               <Route path="/incoming/company/:companyId" element={<IncomingList />} />
               <Route path="/incoming/add" element={<AddIncoming />} />
@@ -321,6 +325,7 @@ export default function App() {
           </div>
         </div>
       </div>
-    </AbilityContext.Provider>
-  );
+    </FinancialYearProvider>
+  </AbilityContext.Provider>
+);
 }

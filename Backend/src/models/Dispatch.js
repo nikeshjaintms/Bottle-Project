@@ -51,6 +51,10 @@ const dispatchSchema = new mongoose.Schema(
           type: String,
           default: "Not Detected"
         },
+        remarks: {
+          type: String,
+          default: null
+        },
         variantId: {
           type: mongoose.Schema.Types.ObjectId,
           ref: "Variant",
@@ -87,6 +91,23 @@ const dispatchSchema = new mongoose.Schema(
         totalQty: {
           type: Number,
           required: true,
+        },
+        planId: {
+          type: mongoose.Schema.Types.ObjectId,
+          default: null,
+          index: true,
+        },
+        planType: {
+          type: String,
+          default: null,
+        },
+        boxes: {
+          type: Number,
+          default: 0,
+        },
+        loose: {
+          type: Number,
+          default: 0,
         }
       }
     ],
@@ -126,6 +147,7 @@ const dispatchSchema = new mongoose.Schema(
 );
 
 // Indexes for dispatch list filtering and sorting
+dispatchSchema.index({ isDeleted: 1, dispatchDate: -1 });
 dispatchSchema.index({ companyId: 1, dispatchDate: -1, createdAt: -1 });
 dispatchSchema.index({ companyId: 1, isDeleted: 1, isImported: 1 });
 dispatchSchema.index({ gatePassNo: 1, isDeleted: 1 });

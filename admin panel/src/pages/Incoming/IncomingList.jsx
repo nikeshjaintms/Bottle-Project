@@ -1,4 +1,5 @@
-import React, { useEffect, useState } from 'react';
+import { useFinancialYear } from '../../context/FinancialYearContext';
+import React, { useEffect, useState, useMemo } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 import { Link, useSearchParams, useParams, useNavigate } from 'react-router-dom';
 import { fetchIncoming, deleteIncoming } from '../../redux/slices/incomingSlice';
@@ -13,10 +14,40 @@ import { Can } from '../../context/AbilityContext';
 import Swal from 'sweetalert2';
 import api from '../../services/api';
 import * as XLSX from 'xlsx';
+import { formatDateDDMMYY } from '../../utils/dateFormatter';
+import FinancialYearDropdown from '../../components/FinancialYearDropdown';
+
+function formatFYDisplay(fy) {
+  if (!fy || String(fy).toLowerCase() === 'all') return 'All years';
+  const match = String(fy).match(/(\d{4})/);
+  if (match) {
+    const startYear = parseInt(match[1], 10);
+    return `FY ${startYear}-${startYear + 1}`;
+  }
+  return String(fy);
+}
 
 export default function IncomingList() {
   const dispatch = useDispatch();
-  const { data: incomings, loading, totalPages, total, page } = useSelector(state => state.incoming);
+  const { data: incomings, oldStockRows = [], loading, totalPages, total, page, availableFinancialYears = [] } = useSelector(state => state.incoming);
+
+  const sortedIncomings = useMemo(() => {
+    if (!Array.isArray(incomings) || incomings.length === 0) return incomings || [];
+    const isOldStock = (inc) => {
+      const num = String(inc?.deliveryNumber || inc?.challanNo || '').trim().toUpperCase();
+      return num === 'OLD STOCK' || inc?.isOpeningBalance || inc?.isOldStock;
+    };
+    const oldStock = [];
+    const regular = [];
+    for (const inc of incomings) {
+      if (isOldStock(inc)) {
+        oldStock.push(inc);
+      } else {
+        regular.push(inc);
+      }
+    }
+    return [...oldStock, ...regular];
+  }, [incomings]);
   const { companies } = useSelector(state => state.companies);
   const { items: bottlePerBoxes } = useSelector(state => state.bottlePerBox);
   const { bottleSpecs } = useSelector(state => state.bottleSpecs);
@@ -29,6 +60,7 @@ export default function IncomingList() {
   const [fromDate, setFromDate] = useState('');
   const [toDate, setToDate] = useState('');
   const [bottleFilter, setBottleFilter] = useState('');
+  const { selectedFY, setFinancialYear } = useFinancialYear();
   
   const { companyId } = useParams();
   const navigate = useNavigate();
@@ -68,11 +100,11 @@ export default function IncomingList() {
   useEffect(() => {
     if (companyId) {
       // Fetch all incoming records for this company without pagination
-      dispatch(fetchIncoming({ pagination: "false", companyId, search: '', status: '' })).then(res => {
-        if (res.payload && res.payload.data) {
-          setAllIncomingsForBottles(res.payload.data);
+      api.get('/incoming', { params: { pagination: 'false', companyId, search: '', status: '' } }).then(res => {
+        if (res.data && res.data.data) {
+          setAllIncomingsForBottles(res.data.data);
         }
-      });
+      }).catch(() => {});
     }
   }, [companyId, dispatch]);
 
@@ -99,6 +131,33 @@ export default function IncomingList() {
     return (bottlePerBoxes || []).filter(b => bottleIds.has(String(b._id)));
   }, [allIncomingsForBottles, incomings, bottlePerBoxes]);
 
+  const getOldStockBoxAndQty = React.useCallback((osRow) => {
+    let qty = Number(osRow?.qty) > 0 ? Number(osRow.qty) : (Number(osRow?.bottlePerBox) > 0 ? Number(osRow.bottlePerBox) : null);
+    let box = Number(osRow?.box) > 0 ? Number(osRow.box) : null;
+
+    if (!qty) {
+      const bpb = (bottlePerBoxes || []).find(b =>
+        (osRow?.bottleId && String(b._id) === String(osRow.bottleId?._id || osRow.bottleId)) ||
+        (b.plainBottleName && b.plainBottleName.trim().toLowerCase() === String(osRow?.bottleName || '').trim().toLowerCase()) ||
+        (b.bottleName && b.bottleName.trim().toLowerCase() === String(osRow?.bottleName || '').trim().toLowerCase()) ||
+        (Array.isArray(b.bottleNames) && b.bottleNames.some(bn => bn.trim().toLowerCase() === String(osRow?.bottleName || '').trim().toLowerCase()))
+      );
+      if (bpb && Number(bpb.bottlePerBox) > 0) {
+        qty = Number(bpb.bottlePerBox);
+      }
+    }
+
+    const totalQty = Number(osRow?.totalQty) || 0;
+    if (qty && (box === null || box === undefined) && totalQty !== 0) {
+      box = parseFloat((totalQty / qty).toFixed(2));
+    }
+
+    return {
+      box: box !== null && box !== undefined && !isNaN(box) ? box : '—',
+      qty: qty !== null && qty !== undefined && !isNaN(qty) ? qty : '—'
+    };
+  }, [bottlePerBoxes]);
+
   // Auto-select first bottle when company changes (only once per company)
   const [autoSelectDone, setAutoSelectDone] = useState(false);
   useEffect(() => {
@@ -119,11 +178,11 @@ export default function IncomingList() {
 
   useEffect(() => {
     if (isShreno) {
-      dispatch(fetchIncoming({ pagination: "false", search: searchTerm, status: statusFilter, companyId, fromDate, toDate, bottleName: bottleFilter }));
+      dispatch(fetchIncoming({ pagination: "false", search: searchTerm, status: statusFilter, companyId, fromDate, toDate, bottleName: bottleFilter, financialYear: selectedFY }));
     } else {
-      dispatch(fetchIncoming({ page: currentPage, limit: itemsPerPage, search: searchTerm, status: statusFilter, companyId, fromDate, toDate, bottleName: bottleFilter }));
+      dispatch(fetchIncoming({ page: currentPage, limit: itemsPerPage, search: searchTerm, status: statusFilter, companyId, fromDate, toDate, bottleName: bottleFilter, financialYear: selectedFY }));
     }
-  }, [dispatch, currentPage, itemsPerPage, searchTerm, statusFilter, companyId, isShreno, fromDate, toDate, bottleFilter]);
+  }, [dispatch, currentPage, itemsPerPage, searchTerm, statusFilter, companyId, isShreno, fromDate, toDate, bottleFilter, selectedFY]);
   
   const handlePageChange = (newPage) => {
     setSearchParams({ page: newPage });
@@ -142,7 +201,8 @@ export default function IncomingList() {
         dispatch(deleteIncoming(id)).then(res => {
           if (!res.error) {
             Swal.fire('Deleted!', 'Record removed.', 'success');
-            dispatch(fetchIncoming({ page: currentPage, limit: itemsPerPage, search: searchTerm, status: statusFilter, companyId }));
+            window.dispatchEvent(new CustomEvent('financialYearsRefresh'));
+            dispatch(fetchIncoming({ page: currentPage, limit: itemsPerPage, search: searchTerm, status: statusFilter, companyId, fromDate, toDate, bottleName: bottleFilter, financialYear: selectedFY }));
           } else {
             Swal.fire('Error!', res.payload || 'Failed to delete.', 'error');
           }
@@ -188,7 +248,7 @@ export default function IncomingList() {
           
           await api.put(`/incoming/${inc._id}`, payload);
           Swal.fire('Removed!', 'Item removed from delivery.', 'success');
-          dispatch(fetchIncoming({ page: currentPage, limit: itemsPerPage, search: searchTerm, status: statusFilter, companyId }));
+          dispatch(fetchIncoming({ page: currentPage, limit: itemsPerPage, search: searchTerm, status: statusFilter, companyId, fromDate, toDate, bottleName: bottleFilter, financialYear: selectedFY }));
         } catch (error) {
            Swal.fire('Error!', error.response?.data?.message || 'Failed to remove item.', 'error');
         }
@@ -218,24 +278,43 @@ export default function IncomingList() {
       });
 
       const allData = response.data.data || [];
+      const allOldStock = response.data.oldStockRows || [];
 
-      if (allData.length === 0) {
+      if (allData.length === 0 && allOldStock.length === 0) {
         Swal.fire('No Data', 'There is no data to export for the selected filters.', 'info');
         return;
       }
 
       let exportedData = [];
+
+      if (allOldStock && allOldStock.length > 0) {
+        allOldStock.forEach(os => {
+          const { box, qty } = getOldStockBoxAndQty(os);
+          exportedData.push({
+            'Sr No': '—',
+            'Date': os.date ? formatDateDDMMYY(os.documentDate || os.date) : 'N/A',
+            'Delivery Number': 'OLD STOCK',
+            'Company': selectedCompany?.name || 'N/A',
+            'PO No': '—',
+            'PO Date': '—',
+            'Bottle Name': os.bottleName || 'N/A',
+            'Box': box !== '—' ? box : 0,
+            'Qty/Box': qty !== '—' ? qty : 0,
+            'Total Qty': os.totalQty || 0
+          });
+        });
+      }
       
       allData.forEach((inc, incIdx) => {
           if (inc.items && inc.items.length > 0) {
               inc.items.forEach((item, itemIdx) => {
                   exportedData.push({
                       'Sr No': `${incIdx + 1}.${itemIdx + 1}`,
-                      'Date': inc.date ? new Date(inc.date).toLocaleDateString() : (inc.documentDate ? new Date(inc.documentDate).toLocaleDateString() : 'N/A'),
+                      'Date': inc.date ? formatDateDDMMYY(inc.date) : (inc.documentDate ? formatDateDDMMYY(inc.documentDate) : 'N/A'),
                       'Delivery Number': inc.deliveryNumber || inc.challanNo || 'N/A',
                       'Company': inc.billToId?.name || inc.companyId?.name || 'N/A',
                       'PO No': inc.poNo || 'N/A',
-                      'PO Date': inc.poDate ? new Date(inc.poDate).toLocaleDateString() : 'N/A',
+                      'PO Date': inc.poDate ? formatDateDDMMYY(inc.poDate) : 'N/A',
                       'Bottle Name': item.bottleId?.plainBottleName || item.bottleId?.bottleName || 'N/A',
                       'Box': item.box || 0,
                       'Qty/Box': item.qty || 0,
@@ -245,11 +324,11 @@ export default function IncomingList() {
           } else {
               exportedData.push({
                   'Sr No': incIdx + 1,
-                  'Date': inc.date ? new Date(inc.date).toLocaleDateString() : (inc.documentDate ? new Date(inc.documentDate).toLocaleDateString() : 'N/A'),
+                  'Date': inc.date ? formatDateDDMMYY(inc.date) : (inc.documentDate ? formatDateDDMMYY(inc.documentDate) : 'N/A'),
                   'Delivery Number': inc.deliveryNumber || inc.challanNo || 'N/A',
                   'Company': inc.billToId?.name || inc.companyId?.name || 'N/A',
                   'PO No': inc.poNo || 'N/A',
-                  'PO Date': inc.poDate ? new Date(inc.poDate).toLocaleDateString() : 'N/A',
+                  'PO Date': inc.poDate ? formatDateDDMMYY(inc.poDate) : 'N/A',
                   'Bottle Name': 'N/A',
                   'Box': 0,
                   'Qty/Box': 0,
@@ -326,6 +405,16 @@ export default function IncomingList() {
               <h6 className="mb-0 fw-bold text-dark">Filter by Bottle Name & Date</h6>
             </div>
             <div className="row g-3 align-items-end">
+              <div className="col-12 col-sm-6 col-md-3 col-lg-2">
+                <label className="small text-muted fw-bold mb-1 d-block">Financial Year</label>
+                <FinancialYearDropdown
+                  module="incoming"
+                  value={selectedFY}
+                  onChange={(val) => {
+                    setSearchParams({ page: 1 });
+                  }}
+                />
+              </div>
               <div className="col-12 col-sm-6 col-md-3 col-lg-2">
                 <label className="small text-muted fw-bold mb-1 d-block">From</label>
                 <input
@@ -477,13 +566,13 @@ export default function IncomingList() {
               <div className="spinner-border text-primary mb-3" />
               <div>Loading Incoming Register...</div>
             </div>
-          ) : incomings.length === 0 ? (
+          ) : (incomings.length === 0 && (!oldStockRows || oldStockRows.length === 0)) ? (
             <div className="p-5 text-center text-muted">
               <i className="bi bi-inbox fs-1 d-block mb-3" />
               No incoming records found.
             </div>
           ) : isShreno ? (
-            <ShrenoIncomingTable incomings={incomings} handleDelete={handleDelete} bottleFilter={bottleFilter} />
+            <ShrenoIncomingTable incomings={sortedIncomings} handleDelete={handleDelete} bottleFilter={bottleFilter} />
           ) : (
             <div className="table-responsive companies-list-desktop">
               <table className="data-table">
@@ -509,14 +598,63 @@ export default function IncomingList() {
                   </tr>
                 </thead>
                 <tbody>
-                  {incomings?.map((inc, index) => {
+                  {/* Automatic Calculated OLD STOCK Row (Prompt BX: Page 1 only) */}
+                  {currentPage === 1 && oldStockRows && oldStockRows.map((osRow, osIdx) => (
+                    <tr key={`old-stock-${osIdx}`} className="align-middle border-bottom" style={{ backgroundColor: '#f8fafc' }}>
+                      <td className="py-3 ps-4 text-start">
+                        <span className="text-muted fw-bold" style={{ fontSize: 13 }}>—</span>
+                      </td>
+                      <td className="text-center py-3">
+                        <div className="bg-light rounded p-1 d-inline-block text-muted">
+                          <i className="bi bi-clock-history fs-5"></i>
+                        </div>
+                      </td>
+                      <td className="fw-500 border-bottom">
+                        {formatDateDDMMYY(osRow.documentDate || osRow.date)}
+                      </td>
+                      <td className="fw-bold text-muted border-bottom">—</td>
+                      {!companyId && (
+                        <td className="border-bottom">—</td>
+                      )}
+                      {isShreno && (
+                        <>
+                          <td className="py-3 text-center border-bottom">—</td>
+                          <td className="py-3 text-center border-bottom">—</td>
+                          <td className="py-3 text-center border-bottom">—</td>
+                        </>
+                      )}
+                      <td className="py-3 border-bottom">
+                        <div className="d-flex align-items-center gap-2">
+                          <span className="fw-semibold text-dark">{osRow.bottleName}</span>
+                          <span className="badge bg-primary-subtle text-primary border border-primary-subtle px-2 py-0.5" style={{ fontSize: '10px', fontWeight: 600 }}>
+                            OLD STOCK
+                          </span>
+                        </div>
+                      </td>
+                      {(() => {
+                        const { box, qty } = getOldStockBoxAndQty(osRow);
+                        return (
+                          <>
+                            <td className="py-3 text-center border-bottom">
+                              {typeof box === 'number' ? box.toLocaleString() : box}
+                            </td>
+                            <td className="py-3 text-center border-bottom">
+                              {typeof qty === 'number' ? qty.toLocaleString() : qty}
+                            </td>
+                          </>
+                        );
+                      })()}
+                      <td className={`py-3 text-end fw-bold border-bottom ${osRow.totalQty < 0 ? 'text-danger' : 'text-accent'}`}>
+                        {osRow.totalQty?.toLocaleString()}
+                      </td>
+                      <td className="py-3 text-center border-bottom">
+                        {/* Calculated display-only row: no action buttons */}
+                      </td>
+                    </tr>
+                  ))}
+                  {sortedIncomings?.map((inc, index) => {
+                    // Backend handles connected bottle filtering
                     let itemsToRender = inc.items || [];
-                    if (bottleFilter) {
-                      itemsToRender = itemsToRender.filter(item => {
-                        const itemBottleId = item.bottleId?._id || item.bottleId;
-                        return itemBottleId === bottleFilter;
-                      });
-                    }
 
                     if (itemsToRender.length === 0) {
                       if (bottleFilter) return null; // Don't show empty challenges if filtering
@@ -545,7 +683,7 @@ export default function IncomingList() {
                           <td className="fw-500">
                             {inc.deliveryNumber === 'OLD STOCK' 
                               ? '-' 
-                              : new Date(inc.documentDate || inc.date || inc.createdAt).toLocaleDateString()}
+                              : formatDateDDMMYY(inc.documentDate || inc.date || inc.createdAt)}
                           </td>
                           <td className="fw-bold text-primary">
                             {inc.deliveryNumber}
@@ -556,7 +694,7 @@ export default function IncomingList() {
                           {!companyId && <td>{inc.billToId?.name || '-'}</td>}
                           {isShreno && (
                             <>
-                              <td className="py-3 text-center">{inc.poDate ? new Date(inc.poDate).toLocaleDateString() : '-'}</td>
+                              <td className="py-3 text-center">{inc.poDate ? formatDateDDMMYY(inc.poDate) : '-'}</td>
                               <td className="py-3 text-center fw-bold text-primary">{inc.poNo || '-'}</td>
                               <td className="py-3 text-center">{inc.poOrderQty ? inc.poOrderQty.toLocaleString() : '-'}</td>
                             </>
@@ -614,7 +752,7 @@ export default function IncomingList() {
                                   <td rowSpan={itemsToRender.length} className="fw-500 border-bottom">
                                     {inc.deliveryNumber === 'OLD STOCK'
                                       ? '-'
-                                      : new Date(inc.documentDate || inc.date || inc.createdAt).toLocaleDateString()}
+                                      : formatDateDDMMYY(inc.documentDate || inc.date || inc.createdAt)}
                                   </td>
                                   <td rowSpan={itemsToRender.length} className="fw-bold text-primary border-bottom">
                                     {inc.deliveryNumber}
@@ -630,7 +768,7 @@ export default function IncomingList() {
                                   {isShreno && (
                                     <>
                                       <td rowSpan={itemsToRender.length} className="py-3 text-center border-bottom">
-                                        {inc.poDate ? new Date(inc.poDate).toLocaleDateString() : '-'}
+                                        {inc.poDate ? formatDateDDMMYY(inc.poDate) : '-'}
                                       </td>
                                       <td rowSpan={itemsToRender.length} className="py-3 text-center fw-bold text-primary border-bottom">
                                         {inc.poNo || '-'}
@@ -730,7 +868,7 @@ export default function IncomingList() {
         companyId={companyId}
         onClose={() => setShowImportModal(false)}
         onImportComplete={() => {
-          dispatch(fetchIncoming({ page: currentPage, limit: itemsPerPage, search: searchTerm, status: statusFilter, companyId }));
+          dispatch(fetchIncoming({ page: currentPage, limit: itemsPerPage, search: searchTerm, status: statusFilter, companyId, fromDate, toDate, bottleName: bottleFilter, financialYear: selectedFY }));
         }}
       />
     </div>

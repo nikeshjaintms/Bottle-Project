@@ -48,6 +48,7 @@ export default function AddBottleModal({ show, initialBottleName, suggestedBottl
     plainBottleName: '',
     bottleNames: [],
     bottlePerBox: '',
+    boxWeight: '',
     status: 'active'
   });
 
@@ -121,6 +122,7 @@ export default function AddBottleModal({ show, initialBottleName, suggestedBottl
         plainBottleName: plainName,
         bottleNames: bottleNamesToUse,
         bottlePerBox: '',
+        boxWeight: '',
         status: 'active'
       });
       setIsPlainBottleManuallyEdited(false);
@@ -130,6 +132,7 @@ export default function AddBottleModal({ show, initialBottleName, suggestedBottl
         plainBottleName: '',
         bottleNames: [],
         bottlePerBox: '',
+        boxWeight: '',
         status: 'active'
       });
       setErrors({ bottleNames: '', bottlePerBox: '' });
@@ -226,7 +229,10 @@ export default function AddBottleModal({ show, initialBottleName, suggestedBottl
 
     const payload = {
       ...formData,
-      bottleNames: formData.bottleNames.map(opt => opt.value)
+      bottleNames: formData.bottleNames.map(opt => opt.value),
+      boxWeight: formData.boxWeight !== '' && formData.boxWeight !== null && !isNaN(Number(formData.boxWeight))
+        ? Number(formData.boxWeight)
+        : null
     };
 
     try {
@@ -462,6 +468,29 @@ export default function AddBottleModal({ show, initialBottleName, suggestedBottl
                 </div>
 
                 <div className="col-md-6">
+                  <label className="form-label fw-600 small text-uppercase text-muted">
+                    Box Weight <span className="text-muted fw-normal text-lowercase">(optional)</span>
+                  </label>
+                  <input
+                    type="number"
+                    className="form-control custom-input-field"
+                    name="boxWeight"
+                    value={formData.boxWeight}
+                    onChange={(e) => {
+                      setFormData(prev => ({ ...prev, boxWeight: e.target.value }));
+                    }}
+                    placeholder="Enter box weight (optional)"
+                    min="0"
+                    step="any"
+                    style={{ borderRadius: 12, padding: '8px 12px' }}
+                  />
+                  <small className="text-muted d-block mt-2">
+                    <i className="bi bi-info-circle me-1"></i>
+                    Weight in kg / grams (optional, not compulsory)
+                  </small>
+                </div>
+
+                <div className="col-md-12">
                   <label className="form-label fw-600 small text-uppercase text-muted">Status</label>
                   <select
                     className="form-select custom-input-field"

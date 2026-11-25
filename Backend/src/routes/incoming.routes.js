@@ -10,7 +10,8 @@ const {
   rollbackImport,
   reconcileStock,
   restoreIncoming,
-  createBottle
+  createBottle,
+  getFinancialYears
 } = require("../controllers/incoming.controller");
 const { importPreview, commitImport } = require("../controllers/incomingImport");
 const { auth } = require("../middleware/auth.middleware");
@@ -33,6 +34,7 @@ router.post("/reconcile-stock", auth, checkAbility("edit", "incoming"), reconcil
 router.post("/create-bottle", auth, checkAbility("create", "incoming"), createBottle);
 
 // Standard CRUD endpoints
+router.get("/financial-years", auth, getFinancialYears);
 router.get("/", auth, checkAbility("read", "incoming"), getAllIncoming);
 router.post("/bulk-delete", auth, checkAbility("delete", "incoming"), bulkDeleteIncoming);
 router.get("/:id", auth, checkAbility("read", "incoming"), getIncomingById);

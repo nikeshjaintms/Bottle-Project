@@ -1,6 +1,7 @@
 const BottleSpec = require("../models/Bottlespecs");
 const BottlePerBox = require("../models/BottlePerBox");
 const Variant = require("../models/Variant");
+const Company = require("../models/Company");
 const { resolveCanonicalPlainBottle } = require("./lacquerGroupKey");
 
 const normalizeLacquerPrintingText = value => String(value || "")
@@ -92,12 +93,33 @@ const buildLacquerPrintingIdentity = async (plan, session = null) => {
     plan.printingVariant
   ].map(normalizeLacquerPrintingText).find(Boolean) || "";
   const variantIds = variantName ? [] : await resolveVariantIds(plan, session);
+  const variantDocs = variantIds.length > 0
+    ? await queryInSession(Variant.find({
+      _id: { $in: variantIds },
+      isDeleted: { $ne: true }
+    }).select("variantName"), session).lean()
+    : [];
+  const canonicalVariantNames = [...new Set(
+    variantDocs.map(variant => normalizeLacquerPrintingText(variant.variantName)).filter(Boolean)
+  )].sort();
+  let companyName = plan.companyName || plan.companyId?.name || "";
+  if (!companyName && variantIds.length > 0) {
+    const companyId = normalizeLacquerPrintingId(plan.companyId);
+    if (companyId) {
+      const company = await queryInSession(Company.findById(companyId).select("name"), session).lean();
+      companyName = company?.name || "";
+    }
+  }
+  const isShreno = companyName.toUpperCase().includes("SHRENO");
   const shadeKey = normalizeLacquerPrintingText(
     Array.isArray(plan.coatingShade)
       ? plan.coatingShade.join(",")
       : (plan.coatingShade || plan.colour || "")
   );
-  const variantIdentity = variantName || variantIds.join(",") || shadeKey;
+  const variantIdentity = variantName ||
+    (isShreno ? variantIds.join(",") : canonicalVariantNames.join(",")) ||
+    variantIds.join(",") ||
+    shadeKey;
   if (!canonicalBottle || !variantIdentity) return null;
 
   return [

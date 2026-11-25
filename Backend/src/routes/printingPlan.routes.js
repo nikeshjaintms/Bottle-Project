@@ -29,9 +29,12 @@ router.get("/paginated", printingPlanController.getPlansPaginated);
 router.get("/totals", printingPlanController.getPlansTotals);
 
 // GET /printing-plan/stats/computed (fetch live stats for form changes)
+router.post("/stats/bottle-breakdown", printingPlanController.previewBottleBreakdowns);
 router.get("/stats/computed", printingPlanController.getComputedStats);
+router.post("/stats/stock-total", printingPlanController.getStockPoolTotal);
 
 // Quantity entry endpoints
+router.post("/:id/preview-ready-qty", printingPlanController.previewReadyQty);
 router.post("/:id/add-order-qty", auth, printingPlanController.addOrderQty);
 router.post("/:id/add-ready-qty", auth, printingPlanController.addReadyQty);
 router.delete("/:id/entries/:entryId", auth, printingPlanController.deleteQtyEntry);

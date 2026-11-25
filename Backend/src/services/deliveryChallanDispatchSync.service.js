@@ -1,13 +1,22 @@
 const mongoose = require("mongoose");
+const DeliveryChallan = require("../models/DeliveryChallan");
 const { matchBottleNameFromMaster } = require("../utils/bottleMatching");
 
-function parseBoxCount(boxStr) {
-  if (!boxStr) return 0;
+function parseBoxCount(boxStr, looseQty = 0) {
+  if (!boxStr) return Number(looseQty) > 0 ? 1 : 0;
   const str = String(boxStr).trim();
   const match = str.match(/^(\d+)\s*\+\s*\((\d+)\s*\*\s*(\d+)\)$/);
   if (match) return parseInt(match[1]) + parseInt(match[2]);
+  const looseOnlyMatch = str.match(/^\((\d+)\s*\*\s*(\d+)\)$/);
+  if (looseOnlyMatch) return parseInt(looseOnlyMatch[1]);
+  const plusMatch = str.match(/^(\d+)\s*\+\s*(\d+)$/);
+  if (plusMatch) return parseInt(plusMatch[1]) + 1;
   const num = parseInt(str);
-  return isNaN(num) ? 0 : num;
+  const baseNum = isNaN(num) ? 0 : num;
+  if (Number(looseQty) > 0 && !str.includes('+') && !str.includes('*')) {
+    return baseNum + 1;
+  }
+  return baseNum;
 }
 
 function resolveBottleFromTitle(title, allBottles) {
@@ -89,11 +98,13 @@ async function syncChallanToDispatch(challanDocOrId) {
     const items = [];
 
     for (const it of dc.items || []) {
-      const bottleDoc = resolveBottleFromTitle(it.title, allBottles);
-      const bottleId = bottleDoc ? bottleDoc._id : null;
+      const bottleDoc = it.bottleId
+        ? allBottles.find((b) => String(b._id) === String(it.bottleId))
+        : resolveBottleFromTitle(it.title, allBottles);
+      const bottleId = bottleDoc ? bottleDoc._id : (it.bottleId || null);
       const plainName = bottleDoc
         ? bottleDoc.plainBottleName || bottleDoc.bottleName
-        : it.title || "Unmapped";
+        : it.bottleName || it.title || "Unmapped";
 
       if (plainName && plainName !== "Unmapped") {
         plainBottleKeysSet.add(plainName.trim().toUpperCase());
@@ -114,9 +125,20 @@ async function syncChallanToDispatch(challanDocOrId) {
         });
       }
 
-      const boxCount = Number(it.boxCount) || parseBoxCount(it.box) || 0;
+      const looseQty = Number(it.loose) || 0;
+      const fullBoxes = Number(it.boxes) || 0;
+      let boxCount = parseBoxCount(it.box, looseQty);
+      if (!boxCount) {
+        boxCount = fullBoxes + (looseQty > 0 ? 1 : 0);
+      }
+      if (!boxCount && it.boxCount !== undefined && it.boxCount !== null) {
+        boxCount = Number(it.boxCount) || 0;
+      }
+      if (looseQty > 0 && boxCount <= fullBoxes) {
+        boxCount = fullBoxes + 1;
+      }
       const unit = Number(it.unit) || 1;
-      const total = Number(it.total) || boxCount * unit;
+      const total = Number(it.total) || (Number(it.boxes) * unit + looseQty) || (boxCount * unit);
       const coatingShade = extractCoatingShade(it.description);
 
       items.push({
@@ -125,11 +147,15 @@ async function syncChallanToDispatch(challanDocOrId) {
         printingTypeId: null,
         detectedTextColor: matchedVariant?.detectedTextColor || "Not Detected",
         variantId: matchedVariant ? matchedVariant._id : null,
-        productName: it.title || null,
+        productName: it.title || it.bottleName || null,
         printing: it.description || null,
         box: boxCount,
         qty: unit,
         totalQty: total,
+        planId: it.planId || null,
+        planType: it.planType || null,
+        boxes: Number(it.boxes) || 0,
+        loose: Number(it.loose) || 0,
       });
     }
 

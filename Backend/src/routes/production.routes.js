@@ -7,6 +7,7 @@ const {
   getProductionById,
   updateProduction,
   deleteProduction,
+  getFinancialYears,
 } = require("../controllers/production.controller");
 
 const { auth } = require("../middleware/auth.middleware");
@@ -17,6 +18,7 @@ router.post("/", auth, checkAbility("create", "production"), addProduction);
 
 // ➤ READ (all roles)
 router.get("/", auth, checkAbility("read", "production"), getAllProduction);
+router.get("/financial-years", auth, checkAbility("read", "production"), getFinancialYears);
 router.get("/:id", auth, checkAbility("read", "production"), getProductionById);
 
 // ➤ UPDATE (manager + admin)

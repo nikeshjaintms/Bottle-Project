@@ -155,8 +155,40 @@ const getAllProduction = async (req, res) => {
       shift,
       startDate,
       endDate,
-      pagination
+      pagination,
+      financialYear
     } = req.query;
+
+    const {
+      getFinancialYearRange,
+      getCurrentFinancialYear,
+      getAvailableFinancialYears,
+      parseFinancialYearParam
+    } = require('../utils/financialYear');
+
+    const fyParsed = parseFinancialYearParam(financialYear);
+    if (!fyParsed.isValid) {
+      return res.status(400).json({ success: false, message: fyParsed.message });
+    }
+
+    const fyRange = fyParsed.fyRange;
+    const activeFY = fyParsed.activeFY;
+
+    let effectiveStartStr = null;
+    let effectiveEndStr = null;
+
+    if (fyRange) {
+      effectiveStartStr = fyRange.startDateStr;
+      effectiveEndStr = fyRange.endDateStr;
+    }
+
+    if (startDate) {
+      effectiveStartStr = effectiveStartStr ? (startDate > effectiveStartStr ? startDate : effectiveStartStr) : startDate;
+    }
+
+    if (endDate) {
+      effectiveEndStr = effectiveEndStr ? (endDate < effectiveEndStr ? endDate : effectiveEndStr) : endDate;
+    }
 
     let parsedPage = 1;
     if (page && page !== '') {
@@ -193,10 +225,10 @@ const getAllProduction = async (req, res) => {
       filter.coatingSpecId = coatingSpecId;
     }
 
-    if (startDate || endDate) {
+    if (effectiveStartStr || effectiveEndStr) {
       filter.date = {};
-      if (startDate) filter.date.$gte = startDate;
-      if (endDate) filter.date.$lte = endDate;
+      if (effectiveStartStr) filter.date.$gte = effectiveStartStr;
+      if (effectiveEndStr) filter.date.$lte = effectiveEndStr;
     }
 
     let productions = await CoatingProduction.find(filter)
@@ -253,9 +285,16 @@ const getAllProduction = async (req, res) => {
     }
 
     const total = productions.length;
+    const availableFYs = await getAvailableFinancialYears('coatingproductions');
 
     if (pagination === "false") {
-      return res.json({ success: true, data: productions, total });
+      return res.json({
+        success: true,
+        data: productions,
+        total,
+        financialYear: activeFY,
+        availableFinancialYears: availableFYs
+      });
     }
 
     const paginatedProductions = productions.slice(skip, skip + parsedLimit);
@@ -266,6 +305,8 @@ const getAllProduction = async (req, res) => {
       total,
       page: parsedPage,
       totalPages: Math.ceil(total / parsedLimit),
+      financialYear: activeFY,
+      availableFinancialYears: availableFYs
     });
   } catch (err) {
     res.status(500).json({ message: err.message });
@@ -380,10 +421,21 @@ const deleteProduction = async (req, res) => {
   }
 };
 
+const getFinancialYears = async (req, res) => {
+  try {
+    const { getFinancialYearsForModule } = require('../utils/financialYear');
+    const data = await getFinancialYearsForModule('coating-production');
+    res.json(data);
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+};
+
 module.exports = {
   addProduction,
   getAllProduction,
   getSingleProduction,
   updateProduction,
   deleteProduction,
+  getFinancialYears,
 };

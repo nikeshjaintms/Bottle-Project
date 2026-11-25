@@ -4,6 +4,7 @@ const Company = require("../models/Company");
 const Brand = require("../models/Brand");
 const BottlePerBox = require("../models/BottlePerBox");
 const BottleSpec = require("../models/Bottlespecs");
+const OpeningStock = require("../models/OpeningStock");
 const { recomputePlainStock, replayStockAllocations } = require("../utils/stockRecompute");
 const { derivePlainBottleName } = require("../utils/derivePlainBottleName");
 const mongoose = require("mongoose");
@@ -112,67 +113,295 @@ const validateIncomingCompanyBottles = async (companyId, items, unchangedBottleI
 
 exports.getAllIncoming = async (req, res) => {
   try {
-    const { page, limit, search, pagination = "true", companyId, fromDate, toDate, bottleName } = req.query;
-    const query = { isDeleted: false };
-    
-    if (search) {
-      query.deliveryNumber = { $regex: search, $options: "i" };
-    }
+    const { page, limit, search, pagination = "true", companyId, fromDate, toDate, bottleName, financialYear } = req.query;
+    const { getConnectedBottleInfo, itemMatchesConnectedBottles } = require('../utils/connectedBottlesHelper');
+    const {
+      getFinancialYearRange,
+      getCurrentFinancialYear,
+      getAvailableFinancialYears,
+      computeOldStockForBottles,
+      parseFinancialYearParam
+    } = require('../utils/financialYear');
+
+    const andClauses = [{ isDeleted: false }];
     
     if (companyId) {
-      query.billToId = companyId;
+      andClauses.push({ billToId: companyId });
     }
 
-    if (fromDate || toDate) {
+    const fyParsed = parseFinancialYearParam(financialYear);
+    if (!fyParsed.isValid) {
+      return res.status(400).json({ success: false, message: fyParsed.message });
+    }
+
+    const fyRange = fyParsed.fyRange;
+    const activeFY = fyParsed.activeFY;
+
+    let effectiveFrom = null;
+    let effectiveTo = null;
+
+    if (fyRange) {
+      effectiveFrom = fyRange.startDate;
+      effectiveTo = fyRange.endDate;
+    }
+
+    if (fromDate) {
+      const f = new Date(fromDate);
+      f.setHours(0, 0, 0, 0);
+      effectiveFrom = effectiveFrom ? new Date(Math.max(effectiveFrom.getTime(), f.getTime())) : f;
+    }
+
+    if (toDate) {
+      const t = new Date(toDate);
+      t.setHours(23, 59, 59, 999);
+      effectiveTo = effectiveTo ? new Date(Math.min(effectiveTo.getTime(), t.getTime())) : t;
+    }
+
+    if (effectiveFrom || effectiveTo) {
       const dateCondition = {};
-      if (fromDate) dateCondition.$gte = new Date(fromDate);
-      if (toDate) {
-        const to = new Date(toDate);
-        to.setHours(23, 59, 59, 999);
-        dateCondition.$lte = to;
-      }
-      query.$or = [
-        { documentDate: dateCondition },
-        { createdAt: dateCondition },
-        { date: dateCondition }
-      ];
+      if (effectiveFrom) dateCondition.$gte = effectiveFrom;
+      if (effectiveTo) dateCondition.$lte = effectiveTo;
+      andClauses.push({ documentDate: dateCondition });
     }
 
+    let connectedInfo = null;
     if (bottleName) {
-      query["items.bottleId"] = bottleName;
+      connectedInfo = await getConnectedBottleInfo(companyId, bottleName);
+      if (connectedInfo && connectedInfo.bottleIds && connectedInfo.bottleIds.length > 0) {
+        andClauses.push({
+          $or: [
+            { "items.bottleId": { $in: connectedInfo.bottleIds } },
+            { "items.bottleName": { $in: connectedInfo.bottleNames } }
+          ]
+        });
+      } else {
+        andClauses.push({ "items.bottleId": bottleName });
+      }
     }
+
+    if (search) {
+      const searchOr = [
+        { deliveryNumber: { $regex: search, $options: "i" } },
+        { "items.bottleName": { $regex: search, $options: "i" } }
+      ];
+      const BottlePerBox = mongoose.model('BottlePerBox');
+      const matchingBottles = await BottlePerBox.find({
+        $or: [
+          { plainBottleName: { $regex: search, $options: "i" } },
+          { bottleName: { $regex: search, $options: "i" } }
+        ],
+        isDeleted: { $ne: true }
+      }).select("_id plainBottleName bottleName").lean();
+
+      if (matchingBottles.length > 0) {
+        for (const mb of matchingBottles) {
+          const searchConnected = await getConnectedBottleInfo(companyId, mb._id);
+          if (searchConnected && searchConnected.bottleIds && searchConnected.bottleIds.length > 0) {
+            searchOr.push({ "items.bottleId": { $in: searchConnected.bottleIds } });
+            searchOr.push({ "items.bottleName": { $in: searchConnected.bottleNames } });
+          }
+        }
+      }
+      andClauses.push({ $or: searchOr });
+    }
+
+    const query = andClauses.length === 1 ? andClauses[0] : { $and: andClauses };
 
     const total = await Incoming.countDocuments(query);
+    const parsedPage = parseInt(page) || 1;
+    const parsedLimit = parseInt(limit) || 10;
+
+    // OLD STOCK Row Calculation (Page 1 only, no challan search, FY active, fromDate <= FY start)
+    let oldStockRows = [];
+    const isSearchActive = Boolean(search && search.trim());
+    const isFromAfterFyStart = fromDate && fyRange && new Date(fromDate).getTime() > fyRange.utcStartDate.getTime();
+    const showOldStock = parsedPage === 1 && !isSearchActive && fyRange && !isFromAfterFyStart && companyId;
+
+    if (showOldStock) {
+      let targetBottles = [];
+      if (bottleName) {
+        if (connectedInfo && connectedInfo.bottles && connectedInfo.bottles.length > 0) {
+          targetBottles = connectedInfo.bottles;
+        } else {
+          targetBottles = [bottleName];
+        }
+      }
+      const oldStockResults = await computeOldStockForBottles(companyId, targetBottles, fyRange.prevClosingDate);
+
+      // Collect any missing bottlePerBox
+      const missingBpNames = oldStockResults.filter(r => !r.bottlePerBox).map(r => r.bottleName).filter(Boolean);
+      const missingBpIds = oldStockResults.filter(r => !r.bottlePerBox && r.bottleId).map(r => r.bottleId);
+      let bpDocs = [];
+      if (missingBpNames.length > 0 || missingBpIds.length > 0) {
+        bpDocs = await BottlePerBox.find({
+          $or: [
+            { _id: { $in: missingBpIds.filter(id => mongoose.Types.ObjectId.isValid(id)) } },
+            { plainBottleName: { $in: missingBpNames } },
+            { bottleName: { $in: missingBpNames } },
+            { bottleNames: { $in: missingBpNames } }
+          ]
+        }).select('_id plainBottleName bottleName bottleNames bottlePerBox').lean();
+      }
+
+      oldStockRows = oldStockResults.map(r => {
+        let bPerBox = Number(r.bottlePerBox) > 0 ? Number(r.bottlePerBox) : null;
+        if (!bPerBox) {
+          const matchedBp = bpDocs.find(b => 
+            (r.bottleId && b._id.toString() === (r.bottleId._id || r.bottleId).toString()) ||
+            (r.bottleName && (
+              b.plainBottleName?.trim().toLowerCase() === r.bottleName?.trim().toLowerCase() ||
+              b.bottleName?.trim().toLowerCase() === r.bottleName?.trim().toLowerCase() ||
+              (b.bottleNames && b.bottleNames.some(bn => bn.trim().toLowerCase() === r.bottleName?.trim().toLowerCase()))
+            ))
+          );
+          if (matchedBp && Number(matchedBp.bottlePerBox) > 0) {
+            bPerBox = Number(matchedBp.bottlePerBox);
+          }
+        }
+
+        const totalQty = Number(r.oldStock) || 0;
+        const box = (bPerBox && bPerBox > 0)
+          ? parseFloat((totalQty / bPerBox).toFixed(2))
+          : "—";
+        const qty = (bPerBox && bPerBox > 0) ? bPerBox : "—";
+
+        return {
+          _id: `old-stock-${(r.bottleId?._id || r.bottleId || r.bottleName).toString()}`,
+          isOldStock: true,
+          srNo: "—",
+          date: fyRange.displayDate,
+          documentDate: fyRange.utcStartDate,
+          deliveryNumber: "—",
+          challanNo: "—",
+          bottleName: r.bottleName,
+          bottleId: r.bottleId,
+          bottlePerBox: bPerBox,
+          items: [{
+            bottleName: r.bottleName,
+            bottleId: r.bottleId,
+            box: box,
+            qty: qty,
+            totalQty: r.oldStock
+          }],
+          totalQty: r.oldStock,
+          isNegative: r.oldStock < 0,
+          box: box,
+          qty: qty
+        };
+      });
+    }
+
+    const oldStockQuery = {
+      ...query,
+      $or: [
+        { deliveryNumber: /^\s*old\s*stock\s*$/i },
+        { challanNo: /^\s*old\s*stock\s*$/i },
+        { isOpeningBalance: true },
+        { isOldStock: true }
+      ]
+    };
+
+    const regularQuery = {
+      ...query,
+      deliveryNumber: { $not: /^\s*old\s*stock\s*$/i },
+      isOpeningBalance: { $ne: true },
+      isOldStock: { $ne: true }
+    };
 
     if (pagination === "false") {
-      const incomings = await Incoming.find(query)
+      const oldStockDocs = await Incoming.find(oldStockQuery)
+        .populate("billToId", "name")
+        .populate("items.bottleId", "plainBottleName bottleName")
+        .lean();
+
+      const regularDocs = await Incoming.find(regularQuery)
         .populate("billToId", "name")
         .populate("items.bottleId", "plainBottleName bottleName")
         .lean()
         .sort({ date: -1, createdAt: -1 });
-      return res.json({ data: incomings, total });
+
+      const incomings = [...oldStockDocs, ...regularDocs];
+
+      if (connectedInfo && connectedInfo.bottleIds && connectedInfo.bottleIds.length > 0) {
+        incomings.forEach(inc => {
+          if (inc.items && Array.isArray(inc.items)) {
+            inc.items = inc.items.filter(item => itemMatchesConnectedBottles(item, connectedInfo));
+          }
+        });
+      }
+
+      const availableFYs = await getAvailableFinancialYears();
+      return res.json({
+        data: incomings,
+        oldStockRows,
+        total,
+        financialYear: activeFY,
+        availableFinancialYears: availableFYs
+      });
     }
 
-    const parsedPage = parseInt(page) || 1;
-    const parsedLimit = parseInt(limit) || 10;
     const skip = (parsedPage - 1) * parsedLimit;
+    const oldStockCount = await Incoming.countDocuments(oldStockQuery);
 
-    const incomings = await Incoming.find(query)
+    let incomings = [];
+    if (parsedPage === 1) {
+      const oldStockDocs = await Incoming.find(oldStockQuery)
         .populate("billToId", "name")
-      .populate("items.bottleId", "plainBottleName bottleName")
-      .lean()
-      .sort({ date: -1, createdAt: -1 })
-      .skip(skip)
-      .limit(parsedLimit);
-      
+        .populate("items.bottleId", "plainBottleName bottleName")
+        .lean();
+
+      const remainingLimit = Math.max(0, parsedLimit - oldStockDocs.length);
+      const regularDocs = remainingLimit > 0
+        ? await Incoming.find(regularQuery)
+            .populate("billToId", "name")
+            .populate("items.bottleId", "plainBottleName bottleName")
+            .lean()
+            .sort({ date: -1, createdAt: -1 })
+            .limit(remainingLimit)
+        : [];
+
+      incomings = [...oldStockDocs, ...regularDocs];
+    } else {
+      const regularSkip = Math.max(0, skip - oldStockCount);
+      incomings = await Incoming.find(regularQuery)
+        .populate("billToId", "name")
+        .populate("items.bottleId", "plainBottleName bottleName")
+        .lean()
+        .sort({ date: -1, createdAt: -1 })
+        .skip(regularSkip)
+        .limit(parsedLimit);
+    }
+
+    if (connectedInfo && connectedInfo.bottleIds && connectedInfo.bottleIds.length > 0) {
+      incomings.forEach(inc => {
+        if (inc.items && Array.isArray(inc.items)) {
+          inc.items = inc.items.filter(item => itemMatchesConnectedBottles(item, connectedInfo));
+        }
+      });
+    }
+
+    const availableFYs = await getAvailableFinancialYears();
     res.json({
       data: incomings,
+      oldStockRows,
       total,
       page: parsedPage,
-      totalPages: Math.ceil(total / parsedLimit)
+      totalPages: Math.ceil(total / parsedLimit),
+      financialYear: activeFY,
+      availableFinancialYears: availableFYs
     });
   } catch (err) {
     res.status(500).json({ message: err.message });
+  }
+};
+
+exports.getFinancialYears = async (req, res) => {
+  try {
+    const { getFinancialYearsForModule } = require('../utils/financialYear');
+    const data = await getFinancialYearsForModule('incoming');
+    res.json(data);
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
   }
 };
 
@@ -316,7 +545,30 @@ exports.createIncoming = async (req, res) => {
       await replayStockAllocations(item.bottleId, payload.documentDate, [billToId], req.user?._id);
     }
     
-    res.json({ success: true, message: "Incoming recorded and stock updated successfully", data: incoming[0] });
+    // Check if any bottle has an active OpeningStock with date < asOfDate
+    let notice = null;
+    const incomingDateObj = new Date(payload.documentDate);
+    incomingDateObj.setUTCHours(0, 0, 0, 0);
+
+    const bottleIds = (items || []).map(i => i.bottleId).filter(Boolean);
+    if (bottleIds.length > 0 && billToId) {
+      const activeOpenings = await OpeningStock.find({
+        company: billToId,
+        bottleId: { $in: bottleIds },
+        isActive: true
+      }).lean();
+
+      for (const op of activeOpenings) {
+        const opDate = new Date(op.asOfDate);
+        opDate.setUTCHours(0, 0, 0, 0);
+        if (incomingDateObj < opDate) {
+          notice = "dated before the opening stock date; it does not change the stock";
+          break;
+        }
+      }
+    }
+
+    res.json({ success: true, message: "Incoming recorded and stock updated successfully", notice, data: incoming[0] });
   } catch (err) {
     res.status(500).json({ message: err.message });
   }
@@ -331,11 +583,9 @@ exports.deleteIncoming = async (req, res) => {
     incoming.isDeleted = true;
     await incoming.save();
 
-    if (!incoming.isImported) {
-      for (const item of (incoming.items || [])) {
-        await recomputePlainStock(item.bottleId, incoming.billToId, req.user?._id, req);
-        await replayStockAllocations(item.bottleId, incoming.documentDate, [incoming.billToId], req.user?._id);
-      }
+    for (const item of (incoming.items || [])) {
+      await recomputePlainStock(item.bottleId, incoming.billToId, req.user?._id, req);
+      await replayStockAllocations(item.bottleId, incoming.documentDate, [incoming.billToId], req.user?._id);
     }
     
     res.json({ message: "Incoming deleted successfully and stock reversed" });
@@ -363,7 +613,6 @@ exports.bulkDeleteIncoming = async (req, res) => {
 
     const affectedPairs = new Set();
     for (const inc of incomings) {
-      if (inc.isImported) continue; // Imported records never touch stock
       for (const item of (inc.items || [])) {
         if (item.bottleId && inc.billToId) {
           affectedPairs.add(`${item.bottleId}:::${inc.billToId}`);
@@ -405,7 +654,6 @@ exports.rollbackImport = async (req, res) => {
 
     const affectedPairs = new Set();
     for (const inc of incomings) {
-      if (inc.isImported) continue; // Imported records never touch stock
       for (const item of (inc.items || [])) {
         if (item.bottleId && inc.billToId) {
           affectedPairs.add(`${item.bottleId}:::${inc.billToId}`);
@@ -442,8 +690,7 @@ exports.reconcileStock = async (req, res) => {
 
       const incs = await Incoming.find({
         'items.bottleId': bId,
-        isDeleted: false,
-        isImported: { $ne: true }
+        isDeleted: false
       }).lean();
 
       let totalIncoming = 0;
@@ -579,24 +826,45 @@ exports.updateIncoming = async (req, res) => {
 
     await incoming.save();
 
-    // Recompute stock for all old and new items (skip if imported)
-    if (!incoming.isImported) {
-      const affectedBottleIds = new Set([
-        ...oldItems.map(i => i.bottleId?.toString()).filter(Boolean),
-        ...items.map(i => i.bottleId?.toString()).filter(Boolean)
-      ]);
+    // Recompute stock for all old and new items
+    const affectedBottleIds = new Set([
+      ...oldItems.map(i => i.bottleId?.toString()).filter(Boolean),
+      ...items.map(i => i.bottleId?.toString()).filter(Boolean)
+    ]);
 
-      for (const bId of affectedBottleIds) {
-        if (oldBillTo && oldBillTo.toString() !== billToId.toString()) {
-          await recomputePlainStock(bId, oldBillTo, req.user?._id, req);
-          await replayStockAllocations(bId, incoming.documentDate, [oldBillTo], req.user?._id);
-        }
-        await recomputePlainStock(bId, billToId, req.user?._id, req);
-        await replayStockAllocations(bId, incoming.documentDate, [billToId], req.user?._id);
+    for (const bId of affectedBottleIds) {
+      if (oldBillTo && oldBillTo.toString() !== billToId.toString()) {
+        await recomputePlainStock(bId, oldBillTo, req.user?._id, req);
+        await replayStockAllocations(bId, incoming.documentDate, [oldBillTo], req.user?._id);
       }
+      await recomputePlainStock(bId, billToId, req.user?._id, req);
+      await replayStockAllocations(bId, incoming.documentDate, [billToId], req.user?._id);
     }
     
-    res.json({ success: true, message: "Incoming updated and stock adjusted successfully", data: incoming });
+    // Check if any bottle has an active OpeningStock with date < asOfDate
+    let notice = null;
+    const incomingDateObj = new Date(incoming.documentDate);
+    incomingDateObj.setUTCHours(0, 0, 0, 0);
+
+    const bottleIds = (items || []).map(i => i.bottleId).filter(Boolean);
+    if (bottleIds.length > 0 && billToId) {
+      const activeOpenings = await OpeningStock.find({
+        company: billToId,
+        bottleId: { $in: bottleIds },
+        isActive: true
+      }).lean();
+
+      for (const op of activeOpenings) {
+        const opDate = new Date(op.asOfDate);
+        opDate.setUTCHours(0, 0, 0, 0);
+        if (incomingDateObj < opDate) {
+          notice = "dated before the opening stock date; it does not change the stock";
+          break;
+        }
+      }
+    }
+
+    res.json({ success: true, message: "Incoming updated and stock adjusted successfully", notice, data: incoming });
   } catch (err) {
     res.status(500).json({ message: err.message });
   }
@@ -610,10 +878,8 @@ exports.restoreIncoming = async (req, res) => {
     incoming.isDeleted = false;
     await incoming.save();
 
-    if (!incoming.isImported) {
-      for (const item of (incoming.items || [])) {
-        await recomputePlainStock(item.bottleId, incoming.billToId, req.user?._id, req);
-      }
+    for (const item of (incoming.items || [])) {
+      await recomputePlainStock(item.bottleId, incoming.billToId, req.user?._id, req);
     }
 
     res.json({ success: true, message: "Incoming restored successfully", data: incoming });

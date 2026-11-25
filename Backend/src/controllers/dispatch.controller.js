@@ -24,8 +24,7 @@ exports.getBottleOptions = async (req, res) => {
         $match: {
           companyId: new mongoose.Types.ObjectId(companyId),
           isDeleted: false,
-          isImported: { $ne: true },
-          plainBottleKeys: { $exists: true, $ne: [] }
+                    plainBottleKeys: { $exists: true, $ne: [] }
         }
       },
       { $unwind: "$plainBottleKeys" },
@@ -99,7 +98,7 @@ exports.getDispatchBottles = async (req, res) => {
     }
 
     // Get all dispatches for this company and extract unique bottles
-    const dispatches = await Dispatch.find({ companyId, isDeleted: false, isImported: { $ne: true } })
+    const dispatches = await Dispatch.find({ companyId, isDeleted: false })
       .populate({
         path: 'items.bottleId',
         select: 'bottleName plainBottleName _id'
@@ -143,41 +142,120 @@ exports.getDispatchBottles = async (req, res) => {
 
 exports.getAllDispatch = async (req, res) => {
   try {
-    const { page, limit, search, pagination = "true", dateFrom, dateTo, searchPrinting, companyId, plainBottleName } = req.query;
-    const query = { isDeleted: false };
-
-    // Filter by gate pass number
-    if (search) {
-      query.gatePassNo = { $regex: search, $options: "i" };
-    }
+    const { page, limit, search, pagination = "true", dateFrom, dateTo, searchPrinting, companyId, plainBottleName, financialYear } = req.query;
+    const { getConnectedBottleInfo, itemMatchesConnectedBottles } = require('../utils/connectedBottlesHelper');
+    const {
+      getFinancialYearRange,
+      getCurrentFinancialYear,
+      getAvailableFinancialYears,
+      parseFinancialYearParam
+    } = require('../utils/financialYear');
+    const andClauses = [{ isDeleted: false }];
 
     if (companyId) {
-      query.companyId = new mongoose.Types.ObjectId(companyId);
+      andClauses.push({ companyId: new mongoose.Types.ObjectId(companyId) });
     }
 
-    // Filter by plain bottle name (in plainBottleKeys array)
+    const fyParsed = parseFinancialYearParam(financialYear);
+    if (!fyParsed.isValid) {
+      return res.status(400).json({ success: false, message: fyParsed.message });
+    }
+
+    const fyRange = fyParsed.fyRange;
+    const activeFY = fyParsed.activeFY;
+
+    let effectiveFrom = null;
+    let effectiveTo = null;
+
+    if (fyRange) {
+      effectiveFrom = fyRange.startDate;
+      effectiveTo = fyRange.endDate;
+    }
+
+    if (dateFrom) {
+      const f = new Date(dateFrom);
+      f.setHours(0, 0, 0, 0);
+      effectiveFrom = effectiveFrom ? new Date(Math.max(effectiveFrom.getTime(), f.getTime())) : f;
+    }
+
+    if (dateTo) {
+      const t = new Date(dateTo);
+      t.setHours(23, 59, 59, 999);
+      effectiveTo = effectiveTo ? new Date(Math.min(effectiveTo.getTime(), t.getTime())) : t;
+    }
+
+    if (effectiveFrom || effectiveTo) {
+      const dateRange = {};
+      if (effectiveFrom) dateRange.$gte = effectiveFrom;
+      if (effectiveTo) dateRange.$lte = effectiveTo;
+      andClauses.push({ dispatchDate: dateRange });
+    }
+
+    let connectedInfo = null;
     if (plainBottleName) {
       if (plainBottleName === 'Unmapped') {
-        // Unmapped entries have empty plainBottleKeys array or are missing
-        query.$or = [
-          { plainBottleKeys: { $exists: false } },
-          { plainBottleKeys: [] }
-        ];
+        andClauses.push({
+          $or: [
+            { plainBottleKeys: { $exists: false } },
+            { plainBottleKeys: [] }
+          ]
+        });
       } else {
-        const normalized = normalizeBottleName(plainBottleName);
-        query.plainBottleKeys = normalized || plainBottleName;
+        connectedInfo = await getConnectedBottleInfo(companyId, plainBottleName);
+        if (connectedInfo && connectedInfo.bottleIds && connectedInfo.bottleIds.length > 0) {
+          andClauses.push({
+            $or: [
+              { plainBottleKeys: { $in: connectedInfo.normalizedNames } },
+              { "items.bottleId": { $in: connectedInfo.bottleIds } },
+              { "items.plainBottleName": { $in: connectedInfo.bottleNames } }
+            ]
+          });
+        } else {
+          const normalized = normalizeBottleName(plainBottleName);
+          andClauses.push({ plainBottleKeys: normalized || plainBottleName });
+        }
       }
     }
 
-    if (searchPrinting) {
-      query["items.printing"] = { $regex: searchPrinting, $options: "i" };
+    if (search) {
+      const searchOr = [
+        { gatePassNo: { $regex: search, $options: "i" } },
+        { "items.plainBottleName": { $regex: search, $options: "i" } },
+        { "items.productName": { $regex: search, $options: "i" } }
+      ];
+      const BottlePerBox = mongoose.model('BottlePerBox');
+      const matchingBottles = await BottlePerBox.find({
+        $or: [
+          { plainBottleName: { $regex: search, $options: "i" } },
+          { bottleName: { $regex: search, $options: "i" } }
+        ],
+        isDeleted: { $ne: true }
+      }).select("_id plainBottleName bottleName").lean();
+
+      if (matchingBottles.length > 0) {
+        searchOr.push({
+          "items.bottleId": { $in: matchingBottles.map(bottle => bottle._id) }
+        });
+
+        for (const mb of matchingBottles) {
+          const searchConnected = await getConnectedBottleInfo(companyId, mb._id);
+          if (searchConnected && searchConnected.bottleIds && searchConnected.bottleIds.length > 0) {
+            searchOr.push({ plainBottleKeys: { $in: searchConnected.normalizedNames } });
+            searchOr.push({ "items.bottleId": { $in: searchConnected.bottleIds } });
+            searchOr.push({ "items.plainBottleName": { $in: searchConnected.bottleNames } });
+          }
+        }
+      }
+      andClauses.push({ $or: searchOr });
     }
 
-    if (dateFrom || dateTo) {
-      query.dispatchDate = {};
-      if (dateFrom) query.dispatchDate.$gte = new Date(dateFrom);
-      if (dateTo) query.dispatchDate.$lte = new Date(dateTo);
+    if (searchPrinting) {
+      andClauses.push({ "items.printing": { $regex: searchPrinting, $options: "i" } });
     }
+
+    const query = andClauses.length === 1 ? andClauses[0] : { $and: andClauses };
+
+    const availableFYs = await getAvailableFinancialYears('dispatches');
 
     if (pagination === "false") {
       const dispatches = await Dispatch.find(query)
@@ -185,17 +263,17 @@ exports.getAllDispatch = async (req, res) => {
         .lean()
         .sort({ dispatchDate: -1, createdAt: -1 });
 
-      // Batch load bottle, variant, printing data
       if (dispatches.length > 0) {
         await batchPopulateItems(dispatches);
       }
 
-      // When bottle filter is active, show only the lines of that bottle in each entry
       if (plainBottleName) {
         dispatches.forEach(d => {
           if (d.items && Array.isArray(d.items)) {
             if (plainBottleName === 'Unmapped') {
               d.items = d.items.filter(item => !item.bottleId || item.isUnmapped || !item.plainBottleName);
+            } else if (connectedInfo && connectedInfo.bottleIds && connectedInfo.bottleIds.length > 0) {
+              d.items = d.items.filter(item => itemMatchesConnectedBottles(item, connectedInfo));
             } else {
               d.items = d.items.filter(item => item.plainBottleName === plainBottleName);
             }
@@ -204,7 +282,15 @@ exports.getAllDispatch = async (req, res) => {
       }
 
       const total = dispatches.length;
-      return res.json({ data: dispatches, total, page: 1, limit: total, totalPages: 1 });
+      return res.json({
+        data: dispatches,
+        total,
+        page: 1,
+        limit: total,
+        totalPages: 1,
+        financialYear: activeFY,
+        availableFinancialYears: availableFYs
+      });
     }
 
     const total = await Dispatch.countDocuments(query);
@@ -219,17 +305,17 @@ exports.getAllDispatch = async (req, res) => {
       .skip(skip)
       .limit(parsedLimit);
 
-    // Batch load bottle, variant, printing data
     if (dispatches.length > 0) {
       await batchPopulateItems(dispatches);
     }
 
-    // When bottle filter is active, show only the lines of that bottle in each entry
     if (plainBottleName) {
       dispatches.forEach(d => {
         if (d.items && Array.isArray(d.items)) {
           if (plainBottleName === 'Unmapped') {
             d.items = d.items.filter(item => !item.bottleId || item.isUnmapped || !item.plainBottleName);
+          } else if (connectedInfo && connectedInfo.bottleIds && connectedInfo.bottleIds.length > 0) {
+            d.items = d.items.filter(item => itemMatchesConnectedBottles(item, connectedInfo));
           } else {
             d.items = d.items.filter(item => item.plainBottleName === plainBottleName);
           }
@@ -242,15 +328,27 @@ exports.getAllDispatch = async (req, res) => {
       total,
       page: parsedPage,
       limit: parsedLimit,
-      totalPages: Math.ceil(total / parsedLimit)
+      totalPages: Math.ceil(total / parsedLimit),
+      financialYear: activeFY,
+      availableFinancialYears: availableFYs
     });
+  } catch (error) {
+    console.error("Error fetching dispatches:", error);
+    res.status(500).json({ message: "Internal server error" });
+  }
+};
+
+exports.getFinancialYears = async (req, res) => {
+  try {
+    const { getFinancialYearsForModule } = require('../utils/financialYear');
+    const data = await getFinancialYearsForModule('dispatch');
+    res.json(data);
   } catch (err) {
-    res.status(500).json({ message: err.message });
+    res.status(500).json({ success: false, message: err.message });
   }
 };
 
 async function batchPopulateItems(dispatches) {
-  // Collect all IDs to populate
   const bottleIds = new Set();
   const variantIds = new Set();
   const printingTypeIds = new Set();
@@ -265,7 +363,6 @@ async function batchPopulateItems(dispatches) {
     }
   });
 
-  // Batch fetch all references
   const [bottles, variants, printingTypes] = await Promise.all([
     bottleIds.size > 0 ? mongoose.model('BottlePerBox').find(
       { _id: { $in: Array.from(bottleIds).map(id => new mongoose.Types.ObjectId(id)) } },
@@ -285,23 +382,19 @@ async function batchPopulateItems(dispatches) {
   const variantMap = new Map(variants.map(v => [String(v._id), v]));
   const printingMap = new Map(printingTypes.map(p => [String(p._id), p]));
 
-  // Populate items with names
   dispatches.forEach(dispatch => {
     if (dispatch.items) {
       dispatch.items.forEach(item => {
-        // Resolve plainBottleName with fallback
         if (item.bottleId) {
           const bottleData = bottleMap.get(String(item.bottleId));
           if (bottleData) {
             item.plainBottleName = normalizeBottleName(bottleData.plainBottleName || bottleData.bottleName);
           }
         } else if (!item.plainBottleName) {
-          // Entry with no bottle - mark as Unmapped
           item.plainBottleName = null;
           item.isUnmapped = true;
         }
 
-        // Resolve variantName with fallback
         if (item.variantId) {
           const variantData = variantMap.get(String(item.variantId));
           if (variantData) {
@@ -313,12 +406,10 @@ async function batchPopulateItems(dispatches) {
           item.variantName = item.printing;
         }
 
-        // Fallback for coating shade from productName if available
         if (!item.coatingShade && item.productName) {
           item.coatingShadeHint = item.productName;
         }
 
-        // Keep printingTypeId for reference
         if (item.printingTypeId) {
           const printingData = printingMap.get(String(item.printingTypeId));
           if (printingData) {
@@ -579,6 +670,41 @@ exports.updateDispatch = async (req, res) => {
   }
 };
 
+exports.updateDispatchItemRemark = async (req, res) => {
+  try {
+    const { id, itemId } = req.params;
+    const { remarks } = req.body;
+
+    if (!mongoose.Types.ObjectId.isValid(id) || !mongoose.Types.ObjectId.isValid(itemId)) {
+      return res.status(400).json({ success: false, message: "Invalid dispatch or item ID." });
+    }
+    if (typeof remarks !== "string") {
+      return res.status(400).json({ success: false, message: "Remark must be a string." });
+    }
+
+    const dispatch = await Dispatch.findOne({ _id: id, isDeleted: false });
+    if (!dispatch) {
+      return res.status(404).json({ success: false, message: "Dispatch not found." });
+    }
+
+    const item = dispatch.items.id(itemId);
+    if (!item) {
+      return res.status(404).json({ success: false, message: "Dispatch item not found." });
+    }
+
+    item.remarks = remarks.trim();
+    await dispatch.save();
+
+    res.json({
+      success: true,
+      message: "Dispatch item remark updated successfully.",
+      data: { dispatchId: dispatch._id, itemId: item._id, remarks: item.remarks }
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+};
+
 exports.deleteDispatch = async (req, res) => {
   try {
     const dispatch = await Dispatch.findById(req.params.id);
@@ -592,5 +718,45 @@ exports.deleteDispatch = async (req, res) => {
     res.json({ message: "Dispatch deleted successfully" });
   } catch (err) {
     res.status(500).json({ message: err.message });
+  }
+};
+
+exports.deleteDispatchItem = async (req, res) => {
+  try {
+    const { id, itemId } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(id) || !mongoose.Types.ObjectId.isValid(itemId)) {
+      return res.status(400).json({ success: false, message: "Invalid dispatch or item ID." });
+    }
+
+    const dispatch = await Dispatch.findOne({ _id: id, isDeleted: false });
+    if (!dispatch) {
+      return res.status(404).json({ success: false, message: "Dispatch not found." });
+    }
+
+    const item = dispatch.items.id(itemId);
+    if (!item) {
+      return res.status(404).json({ success: false, message: "Dispatch item not found." });
+    }
+
+    item.deleteOne();
+    const dispatchDeleted = dispatch.items.length === 0;
+    if (dispatchDeleted) dispatch.isDeleted = true;
+    await dispatch.save();
+
+    const plainBottleKeys = await computePlainBottleKeys(dispatch.items);
+    await updatePlainBottleKeysAtomic(mongoose.connection.db, dispatch._id, plainBottleKeys);
+
+    res.json({
+      success: true,
+      message: dispatchDeleted ? "Last item and empty dispatch removed." : "Dispatch item removed.",
+      data: {
+        dispatchId: dispatch._id,
+        itemId,
+        remainingItems: dispatch.items.length,
+        dispatchDeleted
+      }
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
   }
 };

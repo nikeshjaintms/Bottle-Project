@@ -9,7 +9,12 @@ import { fetchCompanies } from '../../../redux/slices/companySlice';
 import API from '../../../services/api';
 import Swal from 'sweetalert2';
 import ChallanProductSelector from '../ChallanProductSelector';
-import { setChallanVariantLine, withTrailingEmptyVariantLine } from '../challanVariantLines';
+import {
+  setChallanVariantLine,
+  withTrailingEmptyVariantLine,
+  getEffectiveLineAvailability,
+  capChallanLineQuantity,
+} from '../challanVariantLines';
 
 async function submitChallanWithMaterialCodeConfirmation({ payload, submit, onReject }) {
   let response = await submit(payload);
@@ -99,6 +104,9 @@ export default function EditShayonaChallan() {
 
   // Bottle Per Box master
   const [bottlePerBoxes, setBottlePerBoxes] = useState([]);
+  const [readyPlanOptions, setReadyPlanOptions] = useState([]);
+  const [selectedPlanIndex, setSelectedPlanIndex] = useState('');
+  const [selectedBottleIndex, setSelectedBottleIndex] = useState(0);
 
 
   // Items grouped by Bottle Specification (supporting multi-variants per spec)
@@ -320,6 +328,20 @@ export default function EditShayonaChallan() {
           .catch(() => {});
       }
 
+      // Auto-fetch availability for loaded lines
+      setTimeout(() => {
+        setSpecGroups((prev) => {
+          prev.forEach((grp, gIdx) => {
+            (grp.variantLines || []).forEach((vl, lIdx) => {
+              if (vl.variantId || vl.description) {
+                fetchLineAvailability(gIdx, lIdx, grp.plainBottleId, grp.plainBottle || grp.title, vl.variantId, vl.description);
+              }
+            });
+          });
+          return prev;
+        });
+      }, 100);
+
       setInitialLoading(false);
     }
   }, [currentChallan, id]);
@@ -442,6 +464,58 @@ export default function EditShayonaChallan() {
   };
 
   // When a Plain Bottle is selected for a group
+    const fetchLineAvailability = async (gIdx, lIdx, plainBottleId, bottleName, variantId, description) => {
+    if (!companyId) return;
+    if (!plainBottleId && !bottleName) return;
+    if (!variantId && !description) return;
+    try {
+      const q = new URLSearchParams({
+        companyId,
+        plainBottleId: plainBottleId || '',
+        bottleName: bottleName || '',
+        variantId: variantId || '',
+        description: description || '',
+        excludeChallanId: id || '',
+        challanDate: challanDate || ''
+      });
+      const res = await API.get(`/delivery-challan/line-available-qty?${q.toString()}`);
+      if (res.data?.success && res.data?.data) {
+        const d = res.data.data;
+        setSpecGroups((prev) => {
+          const next = [...prev];
+          if (!next[gIdx]?.variantLines?.[lIdx]) return prev;
+          const nextLines = [...next[gIdx].variantLines];
+          const targetLine = { ...nextLines[lIdx] };
+          targetLine.availablePieces = d.availablePieces;
+          targetLine.availableBoxes = d.availableBoxes;
+          targetLine.availableLoose = d.availableLoose;
+          targetLine.bottleName = d.bottleName || bottleName;
+          if (d.bottlePerBox && (!targetLine.unit || targetLine.unit === 1)) {
+            targetLine.unit = d.bottlePerBox;
+          }
+          nextLines[lIdx] = targetLine;
+          next[gIdx] = { ...next[gIdx], variantLines: nextLines };
+          return next;
+        });
+      }
+    } catch (e) {
+      // ignore
+    }
+  };
+
+  useEffect(() => {
+    if (!companyId) return;
+    specGroups.forEach((grp, gIdx) => {
+      const pBottleId = grp.plainBottleId;
+      const bName = grp.plainBottle || grp.title;
+      (grp.variantLines || []).forEach((vl, lIdx) => {
+        if ((pBottleId || bName) && (vl.variantId || vl.description)) {
+          fetchLineAvailability(gIdx, lIdx, pBottleId, bName, vl.variantId, vl.description);
+        }
+      });
+    });
+  }, [companyId, challanDate]);
+
   const handleBottleSelect = (gIdx, selectedBottle) => {
     const updated = [...specGroups];
     const cleanName = selectedBottle?.name || '';
@@ -508,6 +582,14 @@ export default function EditShayonaChallan() {
       };
     });
     setSpecGroups(updated);
+    if (selectedVariant?.variantId || group.plainBottleId) {
+      const shade = (selectedVariant?.coatingShade || '').trim();
+      const name = (selectedVariant?.variantName || '').trim();
+      const dtColor = selectedVariant?.textColor || selectedVariant?.detectedTextColor;
+      const col = dtColor && !['Not Detected', 'Analysis Failed', 'Detection Failed'].includes(dtColor) ? dtColor.trim() : '';
+      const vDesc = [shade, name, col].filter(Boolean).join('-');
+      fetchLineAvailability(gIdx, lineIdx, group.plainBottleId, group.plainBottle || group.title, selectedVariant?.variantId, vDesc);
+    }
   };
 
   const handleGroupUnitChange = (gIdx, unit) => {
@@ -522,19 +604,32 @@ export default function EditShayonaChallan() {
   // Change individual field in a variant line
   const handleVariantLineChange = (gIdx, lineIdx, field, value) => {
     const updated = [...specGroups];
-    const line = updated[gIdx].variantLines[lineIdx];
-    line[field] = value;
-    if (field === 'materialCode') line.materialCodeDirty = true;
+    const group = updated[gIdx];
+    const line = group.variantLines[lineIdx];
 
-    if (field === 'fullBox' || field === 'looseQty' || field === 'looseBox' || field === 'unit') {
+    if (field === 'fullBox' || field === 'looseQty') {
+      const effAvail = getEffectiveLineAvailability(updated, gIdx, lineIdx);
+      const { value: cappedValue, capped, message } = capChallanLineQuantity(field, value, effAvail);
+      line[field] = cappedValue;
+      line.cappedMessage = capped ? message : null;
       const { total, box, boxCount } = calculateItemTotal(line);
       line.total = total;
       line.box = box;
       line.boxCount = boxCount;
-    } else if (field === 'box') {
-      const { total, boxCount } = calculateItemTotal(line);
-      line.total = total;
-      line.boxCount = boxCount;
+    } else {
+      line[field] = value;
+      if (field === 'materialCode') line.materialCodeDirty = true;
+
+      if (field === 'looseBox' || field === 'unit') {
+        const { total, box, boxCount } = calculateItemTotal(line);
+        line.total = total;
+        line.box = box;
+        line.boxCount = boxCount;
+      } else if (field === 'box') {
+        const { total, boxCount } = calculateItemTotal(line);
+        line.total = total;
+        line.boxCount = boxCount;
+      }
     }
 
     setSpecGroups(updated);
@@ -588,6 +683,47 @@ export default function EditShayonaChallan() {
   };
 
   // Add a new Bottle Spec group
+  const addPlanGroup = (selectedPlan, selectedBottle) => {
+    if (!selectedPlan || !selectedBottle) return;
+    const bpb = Number(selectedBottle.bottlePerBox) || 1;
+    const titleKey = selectedBottle.bottleName || selectedPlan.productDescription || '';
+    const desc = `${selectedBottle.bottleName || ''} - ${selectedPlan.coatingShade || ''} ${selectedPlan.variantName || selectedPlan.printingToBeDone || ''}`.replace(/^[\s-]+|[\s-]+$/g, '');
+    
+    setSpecGroups((prev) => [
+      ...prev.filter(g => g.variantLines.some(vl => vl.description || vl.planId)),
+      {
+        id: 'grp_' + Math.random().toString(36).substr(2, 9),
+        bottleSpecId: '',
+        plainBottle: titleKey,
+        plainBottleId: selectedBottle.bottleId || null,
+        title: titleKey,
+        variantLines: [
+          {
+            id: 'line_' + Math.random().toString(36).substr(2, 9),
+            variantId: '',
+            materialCode: '',
+            description: desc,
+            box: '',
+            fullBox: '',
+            looseBox: '1',
+            looseQty: '',
+            unit: bpb,
+            total: '',
+            boxCount: 0,
+            remarks: '',
+            planId: selectedPlan.planId,
+            planType: selectedPlan.planType,
+            bottleId: selectedBottle.bottleId || null,
+            bottleName: selectedBottle.bottleName,
+            availablePieces: selectedBottle.availablePieces,
+            availableBoxes: selectedBottle.availBoxes,
+            availableLoose: selectedBottle.availLoose,
+          },
+        ],
+      },
+    ]);
+  };
+
   const addSpecGroup = () => {
     setSpecGroups((prev) => [
       ...prev,
@@ -653,6 +789,8 @@ export default function EditShayonaChallan() {
             materialCode: String(vl.materialCode || '').trim(),
             description: vl.description,
             box: vl.box || (vl.fullBox ? String(vl.fullBox) : '0'),
+            boxes: Number(vl.fullBox) || 0,
+            loose: Number(vl.looseQty) || 0,
             boxCount: Number(vl.boxCount) || 0,
             unit: Number(vl.unit) || 1,
             total: Number(vl.total) || 0,
@@ -731,7 +869,16 @@ export default function EditShayonaChallan() {
   };
 
   if (initialLoading) {
-    return (
+    const hasLineAvailabilityError = specGroups.some((g) =>
+    (g.variantLines || []).some((line) => {
+      if (line.availableBoxes === undefined || line.availableBoxes === null) return false;
+      const reqBoxes = Number(line.fullBox || 0);
+      const reqLoose = Number(line.looseQty || 0);
+      return reqBoxes > Number(line.availableBoxes) || reqLoose > Number(line.availableLoose);
+    })
+  );
+
+  return (
       <div className="page-content text-center py-5">
         <div className="spinner-border text-primary" role="status" />
       </div>
@@ -1132,6 +1279,68 @@ export default function EditShayonaChallan() {
           </div>
 
           <div className="card-body p-4">
+                        {/* Ready Production Plans picker */}
+            {readyPlanOptions.length > 0 && (
+              <div className="alert alert-light border border-primary-subtle rounded-3 p-3 mb-3">
+                <div className="d-flex align-items-center justify-content-between mb-2">
+                  <div className="d-flex align-items-center gap-2">
+                    <span className="badge bg-primary">Ready Plans</span>
+                    <span className="fw-semibold small text-dark">
+                      Dispatch Finished Goods from Production Plan ({readyPlanOptions.length} available)
+                    </span>
+                  </div>
+                </div>
+                <div className="row g-2 align-items-center">
+                  <div className="col-md-5">
+                    <select
+                      className="form-select form-select-sm"
+                      value={selectedPlanIndex}
+                      onChange={(e) => {
+                        setSelectedPlanIndex(e.target.value);
+                        setSelectedBottleIndex(0);
+                      }}
+                    >
+                      <option value="">-- Select Ready Plan Row --</option>
+                      {readyPlanOptions.map((opt, idx) => (
+                        <option key={opt.planId} value={idx}>
+                          [{opt.planType === 'LacquerPlan' ? `Lacquer Process ${opt.process}` : 'Printing'}] {opt.productDescription} ({opt.pendingQty} pcs pending)
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  {selectedPlanIndex !== '' && readyPlanOptions[selectedPlanIndex] && (
+                    <div className="col-md-4">
+                      <select
+                        className="form-select form-select-sm"
+                        value={selectedBottleIndex}
+                        onChange={(e) => setSelectedBottleIndex(e.target.value)}
+                      >
+                        {readyPlanOptions[selectedPlanIndex].bottles.map((b, bIdx) => (
+                          <option key={b.bottleId || bIdx} value={bIdx}>
+                            {b.bottleName} (Ready: {b.availBoxes} bxs + {b.availLoose} | BPB: {b.bottlePerBox})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+                  {selectedPlanIndex !== '' && readyPlanOptions[selectedPlanIndex] && (
+                    <div className="col-md-3">
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-outline-primary w-100"
+                        onClick={() => {
+                          const plan = readyPlanOptions[selectedPlanIndex];
+                          const btl = plan.bottles[selectedBottleIndex] || plan.bottles[0];
+                          addPlanGroup(plan, btl);
+                        }}
+                      >
+                        <i className="bi bi-plus-lg me-1" /> Add Plan Line
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
             <div className="table-responsive shayona-challan-items-responsive" style={{ overflowX: 'auto', overflowY: 'visible' }}>
               <table className="table table-bordered align-middle mb-0 shayona-challan-items-table">
                 <thead className="table-light text-center small text-uppercase">
@@ -1263,6 +1472,26 @@ export default function EditShayonaChallan() {
                                 style={{ width: '50%', height: 38, fontSize: 13, borderRadius: 8 }}
                               />
                             </div>
+                            {(() => {
+                              const effAvail = getEffectiveLineAvailability(specGroups, gIdx, lIdx);
+                              const showCappedMessage = line.cappedMessage || (effAvail && (Number(line.fullBox || 0) > effAvail.availableBoxes || Number(line.looseQty || 0) > effAvail.availableLoose) ? `Only ${effAvail.availableBoxes} boxes + ${effAvail.availableLoose} available for ${effAvail.bottleName}` : null);
+
+                              return (
+                                <>
+                                  {effAvail && (
+                                    <div className="small text-muted text-center" style={{ fontSize: 11 }}>
+                                      Available: {effAvail.availableBoxes} boxes + {effAvail.availableLoose} loose ({Number(effAvail.availablePieces).toLocaleString()} pcs)
+                                    </div>
+                                  )}
+                                  {showCappedMessage && (
+                                    <div className="badge bg-danger-subtle text-danger border border-danger text-wrap text-start mt-1 p-1 d-block" style={{ fontSize: 11, whiteSpace: 'normal' }}>
+                                      <i className="bi bi-exclamation-triangle-fill me-1" />
+                                      {showCappedMessage}
+                                    </div>
+                                  )}
+                                </>
+                              );
+                            })()}
                             {line.box && (
                               <div
                                 className="font-monospace text-primary fw-bold text-center"

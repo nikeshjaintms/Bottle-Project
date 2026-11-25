@@ -1,18 +1,33 @@
-const renderUsedFrom = (allocation) => {
-  if (!Array.isArray(allocation) || allocation.length === 0) return null;
-  const parts = allocation
-    .filter(a => Number(a.qty) !== 0)
-    .map(a => {
-      const name = a.companyName || a.companyId?.name || (typeof a.companyId === 'string' ? a.companyId : 'Company');
-      const q = a.qty > 0 ? `+${a.qty}` : `${a.qty}`;
-      return `${name} ${q}`;
-    });
-  if (parts.length === 0) return null;
-  return (
-    <div className="small text-muted mt-1 text-center font-monospace" style={{ fontSize: '11px', whiteSpace: 'nowrap' }}>
-      Used from: {parts.join(', ')}
-    </div>
-  );
+const renderUsedFrom = (allocation, bottleSplits) => {
+  if (Array.isArray(allocation) && allocation.length > 0) {
+    const parts = allocation
+      .filter(a => Number(a.qty) !== 0)
+      .map(a => {
+        const cName = a.companyName || a.companyId?.name || (typeof a.companyId === 'string' ? a.companyId : 'Company');
+        const bName = a.bottleName || a.bottleId?.plainBottleName || a.bottleId?.bottleName || '';
+        const name = bName ? `${cName} · ${bName}` : cName;
+        const q = a.qty > 0 ? `+${a.qty}` : `${a.qty}`;
+        return `${name} ${q}`;
+      });
+    if (parts.length > 0) {
+      return (
+        <div className="small text-muted mt-1 text-center font-monospace" style={{ fontSize: '11px', whiteSpace: 'nowrap' }}>
+          Used from: {parts.join(', ')}
+        </div>
+      );
+    }
+  }
+  if (Array.isArray(bottleSplits) && bottleSplits.filter(b => Number(b.qty) > 0).length > 1) {
+    const parts = bottleSplits
+      .filter(b => Number(b.qty) > 0)
+      .map(b => `${b.bottleName || 'Bottle'} ${b.qty}`);
+    return (
+      <div className="small text-muted mt-1 text-center font-monospace" style={{ fontSize: '11px', whiteSpace: 'nowrap' }}>
+        Used from: {parts.join(', ')}
+      </div>
+    );
+  }
+  return null;
 };
 
 import { useEffect, useState } from 'react';
@@ -58,6 +73,34 @@ export default function ViewLacquerPlan() {
     dispatch(fetchLacquerPlanById(id));
     return () => dispatch(clearCurrentPlan());
   }, [dispatch, id]);
+
+  const renderBottleQtyCell = (breakdown, totalPieces) => {
+    if (totalPieces === null || totalPieces === undefined) {
+      return '-';
+    }
+    if (!breakdown || breakdown.length === 0) {
+      return totalPieces === 0 ? 0 : totalPieces;
+    }
+    if (totalPieces === 0 && breakdown.length <= 1) {
+      return 0;
+    }
+    return (
+      <>
+        {breakdown.map((item, idx) => (
+          <div key={idx} className="mb-1 text-center">
+            <div className="small fw-semibold">{item.boxes}</div>
+            <div className="small text-muted">Loose: {item.loose}</div>
+            {item.bottleName && (
+              <div className="small text-muted text-nowrap" style={{ fontSize: '0.65rem', lineHeight: 1.1 }}>
+                ({item.bottleName})
+              </div>
+            )}
+            <div className="small text-muted" style={{ fontSize: '0.65rem' }}>{item.pieces} pcs</div>
+          </div>
+        ))}
+      </>
+    );
+  };
 
   if (loading) {
     return <div className="text-center py-5">Loading...</div>;
@@ -127,19 +170,26 @@ export default function ViewLacquerPlan() {
             </div>
 
             <div className="bg-white border border-light-subtle rounded-3 p-4 mb-4 shadow-sm position-relative lacquer-plan-section">
-                <div className="row g-4 mb-4 bg-light p-3 rounded mx-0">
+                <div className="row g-4 mb-4 bg-light p-3 rounded mx-0 align-items-center">
                   <div className="col-md-4">
                     <label className="form-label fw-bold small text-primary">{labels.company}</label>
                     <input type="text" className="form-control shadow-none bg-white" disabled value={currentPlan.companyId?.name || currentPlan.companyName || '-'} />
                   </div>
-                  <div className="col-md-5">
+                  <div className="col-md-4">
                     <label className="form-label fw-bold small text-primary">{labels.brand}</label>
                     <input type="text" className="form-control shadow-none bg-white" disabled value={currentPlan.brandId?.name || currentPlan.brandName || '-'} />
+                  </div>
+                  <div className="col-md-4">
+                    <label className="form-label fw-bold small text-primary">Sent to Ready To Dispatch</label>
+                    <input type="text" className="form-control shadow-none bg-white fw-bold" disabled value={currentPlan.sentToReadyQty || 0} />
                   </div>
                 </div>
 
                 <div className="d-flex align-items-center justify-content-between mb-3 mt-2">
                   <h6 className="fw-bold text-muted mb-0">{labels.planEntries || 'PLAN ENTRIES'}</h6>
+                  <div className="badge bg-info bg-opacity-10 text-info border border-info border-opacity-25 px-3 py-2 fs-6">
+                    Sent to Ready To Dispatch: {currentPlan.sentToReadyQty || 0}
+                  </div>
                 </div>
 
                 <div className="table-responsive mb-4 lacquer-plan-view-table">
@@ -193,19 +243,56 @@ export default function ViewLacquerPlan() {
                               {Number(row.coatingRejectedQty) > 0 && (
                                 <div className="small text-danger mt-1">Rejected: {row.coatingRejectedQty}</div>
                               )}
-                              {renderUsedFrom(row.stockAllocation)}
+                              {renderUsedFrom(row.stockAllocation, row.bottleSplits)}
                             </td>
                             <td><input type="text" className={`form-control form-control-sm shadow-none bg-light text-center fw-bold ${(row.balanceToMake ?? 0) <= 0 ? 'text-success' : 'text-danger'}`} disabled value={row.isExcelViewOnly ? (row.balanceToMake ?? '-') : (row.balanceToMake ?? '0')} /></td>
-                            <td><input type="text" className="form-control form-control-sm shadow-none bg-light text-center" disabled value={row.isExcelViewOnly ? (row.boxQty ?? '-') : (row.boxQty ?? '0')} /></td>
-                            <td><input type="text" className="form-control form-control-sm shadow-none bg-light text-center" disabled value={row.isExcelViewOnly ? (row.noOfBoxes ?? '-') : (row.noOfBoxes ?? '0')} /></td>
-                            <td className="text-center">
-                              {row.readyBoxes !== null && row.readyBoxes !== undefined ? row.readyBoxes : '—'}
-                              {row.showLooseQty && row.looseQty !== null && row.looseQty !== undefined && (
-                                <div className="small text-muted">Loose: {row.looseQty}</div>
+                            <td>
+                              {row.bottlePerBoxLines && (row.bottlePerBoxLines.length > 1 || row.bottleBreakdown?.some(line => !line.bottlePerBox)) ? (
+                                row.bottleBreakdown?.length > 0
+                                  ? row.bottleBreakdown.map((line, idx) => (
+                                    <div key={idx} className="mb-1 text-center">
+                                      {line.bottlePerBox
+                                        ? <>
+                                          <div className="small fw-semibold">{line.bottlePerBox}</div>
+                                          <div className="small text-muted text-nowrap" style={{ fontSize: '0.65rem', lineHeight: 1.1 }}>({line.bottleName})</div>
+                                        </>
+                                        : <div className="small text-danger">Missing Bottle Per Box master ({line.bottleName})</div>}
+                                    </div>
+                                  ))
+                                  : row.bottlePerBoxLines.map((line, idx) => (
+                                    <div key={idx} className="small text-nowrap fw-semibold text-center">{line}</div>
+                                  ))
+                              ) : (
+                                <input type="text" className="form-control form-control-sm shadow-none bg-light text-center" disabled value={row.isExcelViewOnly ? (row.boxQty ?? '-') : (row.boxQty ?? '0')} />
                               )}
                             </td>
-                            <td><input type="text" className="form-control form-control-sm shadow-none bg-light text-center" disabled value={row.isExcelViewOnly ? (row.dispatchPendingQty ?? row.dispatchBalance ?? '-') : (row.dispatchPendingQty ?? row.dispatchBalance ?? '0')} /></td>
-                            <td><input type="text" className="form-control form-control-sm shadow-none bg-light text-center" disabled value={row.isExcelViewOnly ? (row.soldQty ?? '-') : (row.soldQty ?? '0')} /></td>
+                            <td><input type="text" className="form-control form-control-sm shadow-none bg-light text-center" disabled value={row.isExcelViewOnly ? (row.noOfBoxes ?? '-') : (row.noOfBoxes ?? '0')} /></td>
+                            <td className="text-center">
+                              {row.bottleBreakdown && (row.bottleBreakdown.length > 1 || row.bottleBreakdown.some(line => !line.bottlePerBox)) ? (
+                                <>
+                                  {row.bottleBreakdown.map((line, idx) => (
+                                    <div key={idx} className="mb-1">
+                                      {line.readyBoxes === null
+                                        ? <div className="small text-danger">Missing Bottle Per Box master ({line.bottleName})</div>
+                                        : <>
+                                          <div className="small fw-semibold">{line.readyBoxes}</div>
+                                          <div className="small text-muted">Loose: {line.looseQty}</div>
+                                          <div className="small text-muted text-nowrap" style={{ fontSize: '0.65rem', lineHeight: 1.1 }}>({line.bottleName})</div>
+                                        </>}
+                                    </div>
+                                  ))}
+                                </>
+                              ) : (
+                                <>
+                                  {row.readyBoxes !== null && row.readyBoxes !== undefined ? row.readyBoxes : '—'}
+                                  {row.showLooseQty && row.looseQty !== null && row.looseQty !== undefined && (
+                                    <div className="small text-muted">Loose: {row.looseQty}</div>
+                                  )}
+                                </>
+                              )}
+                            </td>
+                            <td className="text-center align-middle">{row.isExcelViewOnly ? '-' : renderBottleQtyCell(row.pendingBreakdown, row.dispatchPendingQty)}</td>
+                        <td className="text-center align-middle">{row.isExcelViewOnly ? '-' : renderBottleQtyCell(row.soldBreakdown, row.soldQty)}</td>
                             <td><input type="text" className="form-control form-control-sm shadow-none bg-light" disabled value={row.remarks || '-'} /></td>
                           </tr>
                         );

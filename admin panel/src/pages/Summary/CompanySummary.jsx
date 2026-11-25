@@ -1,15 +1,59 @@
+import { useFinancialYear } from '../../context/FinancialYearContext';
 import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { useParams, Link, useNavigate, useSearchParams } from 'react-router-dom';
 import Select from 'react-select';
+import FinancialYearDropdown from '../../components/FinancialYearDropdown';
 import Swal from 'sweetalert2';
 import api from '../../services/api';
 import { useSummaryLanguage } from '../../hooks/useSummaryLanguage';
+import { compareBottleNames } from '../../utils/printingPlanSort';
 
-export default function CompanySummary() {
+const sortOldStockFirst = (items) => {
+  if (!Array.isArray(items) || items.length === 0) return items || [];
+  const isOldStock = (r) => {
+    const num = String(r?.challanNo || r?.deliveryNumber || '').trim().toUpperCase();
+    return num === 'OLD STOCK' || r?.isOldStock || r?.isOpeningBalance;
+  };
+  const oldStock = [];
+  const regular = [];
+  for (const item of items) {
+    if (isOldStock(item)) {
+      oldStock.push(item);
+    } else {
+      regular.push(item);
+    }
+  }
+  return [...oldStock, ...regular];
+};
+
+export default function CompanySummary({ stockPosition = {} }) {
   const { companyId } = useParams();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const { labels, language, toggleLanguage } = useSummaryLanguage();
+  
+  // Stock Position state - per bottle
+  const [localStockPosition, setLocalStockPosition] = useState({});
+  const [editingCell, setEditingCell] = useState(null);
+  const [editValue, setEditValue] = useState('');
+  const [savingCell, setSavingCell] = useState(null);
+  const [stockPositionLoading, setStockPositionLoading] = useState(false);
+  const [stockPosAsOfDate, setStockPosAsOfDate] = useState(null);
+
+  // Stock position row definitions (static, never changes)
+  const STOCK_POSITION_KEYS = [
+    { key: 'totalDispatch', label: 'TOTAL DISPATCH' },
+    { key: 'coated', label: 'COATED' },
+    { key: 'readyToDispatch', label: 'READY TO DISPATCH' },
+    { key: 'pendingOrders', label: 'PENDING ORDERS' },
+    { key: 'shayonaUse', label: 'SHAYONA USE' },
+    { key: 'plainBottleAvailable', label: 'PLAIN BOTTLE AVL' },
+    { key: 'plainRejectionBroken', label: 'PLAIN REJECTION/BROKEN' },
+    { key: 'processRejectionBroken', label: 'PROCESS REJECTION/BROKEN' }
+  ];
+
+  // Get current values for display (separate from structure)
+  const getStockPositionValue = (key) => localStockPosition[key] ?? 0;
 
   // Company state
   const [company, setCompany] = useState(null);
@@ -24,6 +68,8 @@ export default function CompanySummary() {
   const [fromDate, setFromDate] = useState('');
   const [toDate, setToDate] = useState('');
   const [searchFilter, setSearchFilter] = useState('');
+    const { selectedFY: financialYear, setFinancialYear } = useFinancialYear();
+  const [exporting, setExporting] = useState(false);
 
   // Overview data
   const [overviewData, setOverviewData] = useState([]);
@@ -74,6 +120,153 @@ export default function CompanySummary() {
   const dispatchSentinelRef = useRef(null);
   const packingSentinelRef = useRef(null);
 
+  // Initialize stock position from prop on mount
+  useEffect(() => {
+    if (stockPosition && Object.keys(stockPosition).length > 0) {
+      setLocalStockPosition(stockPosition);
+    }
+  }, []); // Empty dependency - run only on mount
+
+  // Fetch bottle-specific stock positions when bottle is selected
+  useEffect(() => {
+    // Only fetch when bottle selection actually changes
+    if (!selectedBottleId || selectedBottleId === 'all') {
+      setLocalStockPosition({});
+      setStockPosAsOfDate(null);
+      setStockPositionLoading(false);
+      return;
+    }
+
+    let isMounted = true;
+    const fetchStockPositions = async () => {
+      setStockPositionLoading(true);
+      try {
+        const res = await api.get(`/summary/company/${companyId}/bottle/${selectedBottleId}/stock-positions`);
+        if (isMounted) {
+          setLocalStockPosition(res.data?.data?.stock_positions || {});
+          setStockPosAsOfDate(res.data?.data?.asOfDate || null);
+        }
+      } catch (err) {
+        console.error('Failed to load bottle stock positions:', err);
+        if (isMounted) {
+          setLocalStockPosition({});
+        }
+      } finally {
+        if (isMounted) {
+          setStockPositionLoading(false);
+        }
+      }
+    };
+
+    fetchStockPositions();
+    return () => { isMounted = false; };
+  }, [companyId, selectedBottleId]); // Only these two dependencies
+
+  const saveStockPosition = async (key, value) => {
+    if (!selectedBottleId || selectedBottleId === 'all') {
+      Swal.fire('Error', 'Please select a specific bottle first', 'error');
+      return;
+    }
+
+    setSavingCell(key);
+    const numValue = Number(value) || 0;
+    const originalValue = localStockPosition[key] ?? 0;
+
+    try {
+      // Build payload with all current stock position values
+      const payload = {
+        [key]: numValue,
+        totalDispatch: key === 'totalDispatch' ? numValue : (localStockPosition.totalDispatch ?? 0),
+        coated: key === 'coated' ? numValue : (localStockPosition.coated ?? 0),
+        readyToDispatch: key === 'readyToDispatch' ? numValue : (localStockPosition.readyToDispatch ?? 0),
+        pendingOrders: key === 'pendingOrders' ? numValue : (localStockPosition.pendingOrders ?? 0),
+        shayonaUse: key === 'shayonaUse' ? numValue : (localStockPosition.shayonaUse ?? 0),
+        plainBottleAvailable: key === 'plainBottleAvailable' ? numValue : (localStockPosition.plainBottleAvailable ?? 0),
+        plainRejectionBroken: key === 'plainRejectionBroken' ? numValue : (localStockPosition.plainRejectionBroken ?? 0),
+        processRejectionBroken: key === 'processRejectionBroken' ? numValue : (localStockPosition.processRejectionBroken ?? 0)
+      };
+
+      // Call bottle-specific API
+      const res = await api.post(`/summary/company/${companyId}/bottle/${selectedBottleId}/stock-positions`, payload);
+      
+      // Update local state with returned values
+      if (res.data?.data?.stock_positions) {
+        setLocalStockPosition(res.data.data.stock_positions);
+      }
+
+      // Show success
+      Swal.fire({
+        icon: 'success',
+        title: 'Saved',
+        timer: 1500,
+        showConfirmButton: false,
+        toast: true,
+        position: 'top-end'
+      });
+    } catch (err) {
+      console.error('Failed to save stock position:', err);
+      
+      // Revert to original value on error
+      setLocalStockPosition(prev => ({
+        ...prev,
+        [key]: originalValue
+      }));
+
+      // Show error
+      Swal.fire({
+        icon: 'error',
+        title: 'Error',
+        text: err.response?.data?.message || 'Failed to save',
+        timer: 2000,
+        showConfirmButton: false,
+        toast: true,
+        position: 'top-end'
+      });
+    } finally {
+      setSavingCell(null);
+      setEditingCell(null);
+      setEditValue('');
+    }
+  };
+
+  const handleCellClick = (key, value) => {
+    setEditingCell(key);
+    setEditValue(String(value ?? 0));
+  };
+
+  const handleCellChange = (e) => {
+    const newValue = e.target.value;
+    // Only allow numbers
+    if (newValue === '' || /^\d+$/.test(newValue)) {
+      setEditValue(newValue);
+    }
+  };
+
+  const handleCellBlur = (key) => {
+    // Save if value changed, otherwise just close edit mode
+    if (editValue !== String(localStockPosition[key] ?? 0)) {
+      saveStockPosition(key, editValue);
+    } else {
+      setEditingCell(null);
+      setEditValue('');
+    }
+  };
+
+  const handleCellKeyDown = (e, key) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      if (editValue !== String(localStockPosition[key] ?? 0)) {
+        saveStockPosition(key, editValue);
+      } else {
+        setEditingCell(null);
+        setEditValue('');
+      }
+    } else if (e.key === 'Escape') {
+      setEditingCell(null);
+      setEditValue('');
+    }
+  };
+
   // 1. Fetch Bottles for this Company & determine default
   useEffect(() => {
     let isMounted = true;
@@ -84,12 +277,13 @@ export default function CompanySummary() {
 
         const data = res.data?.data;
         const bList = data?.bottles || [];
-        setBottles(bList);
+        const sortedBList = [...bList].sort((a, b) => compareBottleNames(a.bottleName, b.bottleName));
+        setBottles(sortedBList);
         setCompany(data?.company);
         setIsShreno(Boolean(data?.company?.isShreno));
 
         if (!hasInitializedBottle) {
-          const defaultId = data?.mostRecentBottleId || (bList.length > 0 ? bList[0]._id : 'all');
+          const defaultId = data?.mostRecentBottleId || (sortedBList.length > 0 ? sortedBList[0]._id : 'all');
           setSelectedBottleId(defaultId);
           setHasInitializedBottle(true);
         }
@@ -135,7 +329,7 @@ export default function CompanySummary() {
 
     fetchOverview();
     return () => { isMounted = false; };
-  }, [companyId, selectedBottleId, fromDate, toDate, searchFilter]);
+  }, [companyId, selectedBottleId, fromDate, toDate, searchFilter, financialYear]);
 
   // ========== Infinite Scroll Helpers ==========
 
@@ -155,7 +349,8 @@ export default function CompanySummary() {
       const params = {
         fromDate,
         toDate,
-        search: searchFilter
+        search: searchFilter,
+        financialYear
       };
 
       if (section !== 'packing') {
@@ -176,7 +371,7 @@ export default function CompanySummary() {
       console.error(`Failed to fetch ${section} totals:`, err);
       return null;  // Return null instead of throwing to prevent Promise.all from failing
     }
-  }, [companyId, selectedBottleId, fromDate, toDate, searchFilter]);
+  }, [companyId, selectedBottleId, fromDate, toDate, searchFilter, financialYear]);
 
   const fetchPaginatedItems = useCallback(async (section, cursor, requestId) => {
     try {
@@ -195,7 +390,8 @@ export default function CompanySummary() {
         limit: 20,
         fromDate,
         toDate,
-        search: searchFilter
+        search: searchFilter,
+        financialYear
       };
 
       if (section !== 'packing') {
@@ -245,7 +441,7 @@ export default function CompanySummary() {
       console.error(`Failed to fetch ${section} items:`, err);
       throw err;
     }
-  }, [companyId, selectedBottleId, fromDate, toDate, searchFilter]);
+  }, [companyId, selectedBottleId, fromDate, toDate, searchFilter, financialYear]);
 
   const loadSectionStart = useCallback(async (section) => {
     if (section === 'incoming') {
@@ -270,11 +466,12 @@ export default function CompanySummary() {
         ]);
 
         if (requestId === incomingRequestIdRef.current && pageData) {
+          const sortedItems = sortOldStockFirst(pageData.items);
           setIncomingTotals(totals);
-          setIncomingItems(pageData.items);
+          setIncomingItems(sortedItems);
           setIncomingCursor(pageData.nextCursor);
           setIncomingHasMore(pageData.hasMore);
-          pageData.items.forEach(item => incomingLoadedIdsRef.current.add(item._id));
+          sortedItems.forEach(item => incomingLoadedIdsRef.current.add(item._id));
         }
       } catch (err) {
         // Only set error if it's not an abort
@@ -346,11 +543,12 @@ export default function CompanySummary() {
         ]);
 
         if (requestId === packingRequestIdRef.current && pageData) {
+          const sortedItems = sortOldStockFirst(pageData.items);
           setPackingTotals(totals);
-          setPackingItems(pageData.items);
+          setPackingItems(sortedItems);
           setPackingCursor(pageData.nextCursor);
           setPackingHasMore(pageData.hasMore);
-          pageData.items.forEach(item => packingLoadedIdsRef.current.add(item._id));
+          sortedItems.forEach(item => packingLoadedIdsRef.current.add(item._id));
         }
       } catch (err) {
         // Only set error if it's not an abort
@@ -395,7 +593,7 @@ export default function CompanySummary() {
         const newItems = pageData.items.filter(item => !loadedIdsRef.current.has(item._id));
         pageData.items.forEach(item => loadedIdsRef.current.add(item._id));
 
-        setItemsState(prev => [...prev, ...newItems]);
+        setItemsState(prev => (isIncoming || isPacking) ? sortOldStockFirst([...prev, ...newItems]) : [...prev, ...newItems]);
         setCursorState(pageData.nextCursor);
         setHasMoreState(pageData.hasMore);
       }
@@ -413,6 +611,49 @@ export default function CompanySummary() {
   const retryLoad = useCallback((section) => {
     loadNextPage(section);
   }, [loadNextPage]);
+
+  const handleDispatchRemark = async (row) => {
+    if (!row.docId || !row.itemId) {
+      Swal.fire('Error', 'Unable to identify the dispatch item for this remark.', 'error');
+      return;
+    }
+
+    const currentRemark = row.remarks && row.remarks !== '-' ? row.remarks : '';
+    const result = await Swal.fire({
+      title: currentRemark ? 'Edit Dispatch Remark' : 'Add Dispatch Remark',
+      input: 'textarea',
+      inputValue: currentRemark,
+      inputPlaceholder: 'Enter dispatch remark...',
+      inputAttributes: { 'aria-label': 'Dispatch remark' },
+      showCancelButton: true,
+      confirmButtonText: currentRemark ? 'Save Remark' : 'Add Remark',
+      cancelButtonText: 'Cancel'
+    });
+
+    if (!result.isConfirmed) return;
+
+    const remarks = (result.value || '').trim();
+    try {
+      await api.put(`/dispatch/${row.docId}/items/${row.itemId}/remark`, { remarks });
+      setDispatchItems(items =>
+        items.map(item =>
+          String(item.docId) === String(row.docId) && String(item.itemId) === String(row.itemId)
+            ? { ...item, remarks: remarks || '-' }
+            : item
+        )
+      );
+      Swal.fire({
+        icon: 'success',
+        title: 'Remark Saved',
+        timer: 1500,
+        showConfirmButton: false,
+        toast: true,
+        position: 'top-end'
+      });
+    } catch (err) {
+      Swal.fire('Error', err.response?.data?.message || 'Failed to save dispatch remark.', 'error');
+    }
+  };
 
   // ========== IntersectionObserver Setup ==========
 
@@ -480,7 +721,7 @@ export default function CompanySummary() {
     if (isShreno) {
       loadSectionStart('packing');
     }
-  }, [fromDate, toDate, searchFilter, loadSectionStart, isShreno, selectedBottleId]);
+  }, [fromDate, toDate, searchFilter, loadSectionStart, isShreno, selectedBottleId, financialYear]);
 
   // ========== Fetch Live Stock for selected bottle (PLAIN coating shade) ==========
 
@@ -492,28 +733,31 @@ export default function CompanySummary() {
       setLiveStockLoading(true);
       setLiveStockTotals(null);
       try {
-        const res = await api.get('/lacquer-plan', {
+        const res = await api.get('/lacquer-plan/paginated', {
           params: {
             companyId,
             bottleId: selectedBottleId,
-            pagination: 'false',
-            toDate
+            pagination: false,
+            limit: 1
           }
         });
         if (isMounted) {
-          const plans = Array.isArray(res.data?.data) ? res.data.data : [];
-          const latestPlan = plans
-            .filter(plan => Number.isFinite(Number(plan.plainStock)))
-            .sort((left, right) => new Date(right.planDate || 0) - new Date(left.planDate || 0))[0];
-          const totalAvailable = latestPlan ? Number(latestPlan.plainStock) : 0;
-          const bottlePerBox = Number(latestPlan?.boxQty);
-          const availableBoxes = Number.isFinite(bottlePerBox) && bottlePerBox > 0
-            ? Math.max(0, Math.floor(totalAvailable / bottlePerBox))
-            : 0;
-          setLiveStockTotals({ totalAvailable, availableBoxes });
+          const items = Array.isArray(res.data?.data?.items) ? res.data.data.items : [];
+          const latestPlan = items[0];
+          
+          if (latestPlan) {
+            const totalAvailable = Number(latestPlan.plainStock) || 0;
+            const bottlePerBox = Number(latestPlan?.boxQty) || 1;
+            const availableBoxes = bottlePerBox > 0
+              ? Math.max(0, Math.floor(totalAvailable / bottlePerBox))
+              : 0;
+            setLiveStockTotals({ totalAvailable, availableBoxes });
+          } else {
+            setLiveStockTotals(null);
+          }
         }
       } catch (err) {
-        console.error('Failed to load live plain stock from Lacquer Plan:', err);
+        // Silently fail if live stock is unavailable - this is not critical
         if (isMounted) {
           setLiveStockTotals(null);
         }
@@ -524,7 +768,7 @@ export default function CompanySummary() {
 
     fetchLiveStock();
     return () => { isMounted = false; };
-  }, [companyId, selectedBottleId, toDate]);
+  }, [companyId, selectedBottleId]);
 
   const handleBottleChange = (newBottleId) => {
     setSelectedBottleId(newBottleId);
@@ -575,22 +819,85 @@ export default function CompanySummary() {
   };
 
   const bottleSelectOptions = useMemo(() => {
+    const sortedBottles = [...bottles].sort((a, b) => compareBottleNames(a.bottleName, b.bottleName));
     return [
       { value: 'all', label: `★ ${labels.allBottles}` },
-      ...bottles
-        .sort((a, b) => {
-          const nameA = (a.bottleName || a.plainBottleName || '').toLowerCase();
-          const nameB = (b.bottleName || b.plainBottleName || '').toLowerCase();
-          return nameA.localeCompare(nameB, undefined, { numeric: true, sensitivity: 'base' });
-        })
-        .map((b) => ({
-          value: b._id,
-          label: b.isUnmatched ? `⚠️ ${b.bottleName} (Unmatched)` : b.bottleName
-        }))
+      ...sortedBottles.map((b) => ({
+        value: b._id,
+        label: b.isUnmatched ? `⚠️ ${b.bottleName} (Unmatched)` : b.bottleName,
+        searchNames: b.searchNames || [b.bottleName, b.plainBottleName].filter(Boolean)
+      }))
     ];
   }, [bottles, labels.allBottles]);
 
   const selectedBottleObj = bottles.find(b => b._id === selectedBottleId);
+
+  const handleExportExcel = async () => {
+    if (exporting) return;
+    setExporting(true);
+    try {
+      const params = {};
+      if (financialYear) params.financialYear = financialYear;
+      if (fromDate) params.fromDate = fromDate;
+      if (toDate) params.toDate = toDate;
+
+      const res = await api.get(`/summary/company/${companyId}/export-excel`, {
+        params,
+        responseType: 'blob'
+      });
+
+      // Check if response is actually a JSON error message inside a blob
+      if (res.data && res.data.type === 'application/json') {
+        const text = await res.data.text();
+        let errJson = {};
+        try {
+          errJson = JSON.parse(text);
+        } catch (e) {}
+        if (res.status === 404 || errJson.message?.includes('No data')) {
+          Swal.fire('No Data', errJson.message || 'There is no data to export for this company.', 'info');
+        } else {
+          Swal.fire('Export Failed', errJson.message || 'An error occurred while generating the export.', 'error');
+        }
+        return;
+      }
+
+      // Extract filename from response header or default
+      let filename = `${company?.name || 'Company'}_SUMMARY.xlsx`;
+      const disposition = res.headers?.['content-disposition'] || res.headers?.['Content-Disposition'];
+      if (disposition && disposition.includes('filename=')) {
+        const match = disposition.match(/filename=["']?([^"';]+)["']?/);
+        if (match && match[1]) filename = match[1];
+      }
+
+      const url = window.URL.createObjectURL(new Blob([res.data]));
+      const link = document.createElement('a');
+      link.href = url;
+      link.setAttribute('download', filename);
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.URL.revokeObjectURL(url);
+    } catch (err) {
+      console.error('Export error:', err);
+      if (err.response && err.response.data instanceof Blob) {
+        try {
+          const text = await err.response.data.text();
+          const errJson = JSON.parse(text);
+          if (err.response.status === 404 || errJson.message?.includes('No data')) {
+            Swal.fire('No Data', errJson.message || 'There is no data to export for this company.', 'info');
+            return;
+          }
+          Swal.fire('Export Failed', errJson.message || 'An error occurred while generating the export.', 'error');
+          return;
+        } catch (parseErr) {
+          // ignore
+        }
+      }
+      Swal.fire('Export Failed', err.response?.data?.message || err.message || 'An error occurred while generating the export.', 'error');
+    } finally {
+      setExporting(false);
+    }
+  };
 
   return (
     <div className="page-content summary-container">
@@ -647,6 +954,15 @@ export default function CompanySummary() {
         </div>
 
         <div className="d-flex align-items-center gap-2">
+          <button
+            onClick={handleExportExcel}
+            disabled={exporting}
+            className="btn btn-outline-success summary-export-btn d-flex align-items-center gap-2"
+            title="Export Excel"
+          >
+            <i className="bi bi-file-earmark-excel-fill fs-6" />
+            <span>{exporting ? 'Exporting...' : 'Export Excel'}</span>
+          </button>
           <button
             onClick={toggleLanguage}
             className="btn btn-outline-primary summary-lang-btn d-flex align-items-center gap-2"
@@ -705,6 +1021,16 @@ export default function CompanySummary() {
             />
           </div>
 
+          <div className="col-6 col-md-2 col-lg-2 summary-fy-filter">
+            <label className="summary-filter-label">Financial Year</label>
+            <FinancialYearDropdown
+              module="summary"
+              value={financialYear}
+              onChange={(val) => setFinancialYear(val)}
+              className="form-select summary-input"
+              style={{ minHeight: 38, borderRadius: 10, fontSize: '0.9rem' }}
+            />
+          </div>
           <div className="col-6 col-md-2 col-lg-2">
             <label className="summary-filter-label">{labels.fromDate}</label>
             <input
@@ -1003,6 +1329,7 @@ export default function CompanySummary() {
                   <thead>
                     <tr>
                       <th style={{ width: 45 }} className="fw-bold">{labels.incSr}</th>
+                      <th className="fw-bold">Bottle</th>
                       {isShreno && (
                         <>
                           <th className="fw-bold">{labels.incPoDate}</th>
@@ -1019,9 +1346,17 @@ export default function CompanySummary() {
                   </thead>
                   <tbody>
                     {incomingItems.map((row, idx) => (
-                      <tr key={row._id}>
+                      <tr key={row._id} style={row.isOldStock ? { backgroundColor: '#f8fafc' } : undefined}>
                         <td className="text-muted fw-semibold">
-                          {idx + 1}
+                          {row.isOldStock ? "—" : idx + 1}
+                        </td>
+                        <td className="fw-500 text-dark">
+                          {row.bottleName || row.plainBottleName || '-'}
+                          {row.isOldStock && (
+                            <span className="badge bg-primary-subtle text-primary border border-primary-subtle ms-2" style={{ fontSize: '10px', fontWeight: 600 }}>
+                              OLD STOCK
+                            </span>
+                          )}
                         </td>
                         {isShreno && (
                           <>
@@ -1041,14 +1376,14 @@ export default function CompanySummary() {
                     ))}
                     {incomingLoading && (
                       <tr>
-                        <td colSpan={isShreno ? 9 : 6} className="py-3 text-center">
+                        <td colSpan={isShreno ? 10 : 7} className="py-3 text-center">
                           <div className="spinner-border spinner-border-sm text-success" />
                         </td>
                       </tr>
                     )}
                     {incomingError && (
                       <tr>
-                        <td colSpan={isShreno ? 9 : 6} className="py-2 text-center">
+                        <td colSpan={isShreno ? 10 : 7} className="py-2 text-center">
                           <button
                             className="btn btn-sm btn-link text-danger"
                             onClick={() => retryLoad('incoming')}
@@ -1060,7 +1395,7 @@ export default function CompanySummary() {
                     )}
                     {!incomingHasMore && incomingItems.length > 0 && (
                       <tr>
-                        <td colSpan={isShreno ? 9 : 6} className="py-2 text-center text-muted small">
+                        <td colSpan={isShreno ? 10 : 7} className="py-2 text-center text-muted small">
                           No more records
                         </td>
                       </tr>
@@ -1069,7 +1404,7 @@ export default function CompanySummary() {
                   {incomingItems.length > 0 && (
                     <tfoot>
                       <tr>
-                        <td colSpan={isShreno ? 6 : 3}>TOTAL</td>
+                        <td colSpan={isShreno ? 7 : 4}>TOTAL</td>
                         <td className="num-col bold-num">
                           {formatNum(incomingTotals?.totalBoxes || 0)}
                         </td>
@@ -1102,6 +1437,7 @@ export default function CompanySummary() {
                   <thead>
                     <tr>
                       <th style={{ width: 45 }} className="fw-bold">Sr No</th>
+                      <th className="fw-bold">Bottle</th>
                       <th className="fw-bold">{labels.dispDate}</th>
                       <th className="fw-bold">G.PASS NO</th>
                       {isShreno ? (
@@ -1116,7 +1452,7 @@ export default function CompanySummary() {
                       <th className="num-col fw-bold">{labels.dispBox}</th>
                       <th className="num-col fw-bold">{labels.dispQty}</th>
                       <th className="num-col fw-bold">{labels.dispDispatchQty}</th>
-                      <th className="fw-bold">REMARK</th>
+                      <th className="fw-bold" style={{ width: 220, minWidth: 220 }}>REMARK</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -1124,6 +1460,9 @@ export default function CompanySummary() {
                       <tr key={row._id}>
                         <td className="text-muted fw-semibold" style={{ width: 45 }}>
                           {idx + 1}
+                        </td>
+                        <td className="fw-500 text-dark">
+                          {row.bottleName || row.plainBottleName || '-'}
                         </td>
                         <td>{formatDate(row.date || row.dispatchDate)}</td>
                         <td className="fw-bold text-dark">{row.gatePassNo || row.dcNo || '-'}{row.isImported && <span className="badge bg-secondary-subtle text-secondary border ms-1" style={{ fontSize: 10 }}>Imported</span>}</td>
@@ -1143,23 +1482,43 @@ export default function CompanySummary() {
                         <td className="num-col bold-num text-indigo">
                           {formatNum(row.totalQty || 0)}
                         </td>
-                        <td>
-                          <span className="badge bg-light text-dark cursor-pointer" style={{ cursor: 'pointer', padding: '4px 8px', fontSize: '11px' }}>
-                            {row.remarks && row.remarks !== '-' ? `📝 ${row.remarks.substring(0, 15)}...` : '+ Add'}
-                          </span>
+                        <td style={{ width: 220, minWidth: 220, maxWidth: 260 }}>
+                          {row.remarks && row.remarks !== '-' ? (
+                            <button
+                              type="button"
+                              className="btn btn-link text-dark text-decoration-none text-start w-100 p-0"
+                              style={{ cursor: 'pointer', fontSize: '12px' }}
+                              onClick={() => handleDispatchRemark(row)}
+                              title={row.remarks}
+                            >
+                              <span className="d-inline-block text-truncate" style={{ maxWidth: 220, verticalAlign: 'middle' }}>
+                                {row.remarks}
+                              </span>
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-outline-secondary text-start w-100"
+                              style={{ cursor: 'pointer', padding: '6px 9px', fontSize: '12px' }}
+                              onClick={() => handleDispatchRemark(row)}
+                              title="Add dispatch remark"
+                            >
+                              + Add Remark
+                            </button>
+                          )}
                         </td>
                       </tr>
                     ))}
                     {dispatchLoading && (
                       <tr>
-                        <td colSpan={isShreno ? 8 : 10} className="py-3 text-center">
+                        <td colSpan={isShreno ? 9 : 11} className="py-3 text-center">
                           <div className="spinner-border spinner-border-sm text-indigo" />
                         </td>
                       </tr>
                     )}
                     {dispatchError && (
                       <tr>
-                        <td colSpan={isShreno ? 8 : 10} className="py-2 text-center">
+                        <td colSpan={isShreno ? 9 : 11} className="py-2 text-center">
                           <button
                             className="btn btn-sm btn-link text-danger"
                             onClick={() => retryLoad('dispatch')}
@@ -1171,7 +1530,7 @@ export default function CompanySummary() {
                     )}
                     {!dispatchHasMore && dispatchItems.length > 0 && (
                       <tr>
-                        <td colSpan={isShreno ? 8 : 10} className="py-2 text-center text-muted small">
+                        <td colSpan={isShreno ? 9 : 11} className="py-2 text-center text-muted small">
                           No more records
                         </td>
                       </tr>
@@ -1180,7 +1539,7 @@ export default function CompanySummary() {
                   {dispatchItems.length > 0 && (
                     <tfoot>
                       <tr>
-                        <td colSpan={isShreno ? 4 : 6}>TOTAL</td>
+                        <td colSpan={isShreno ? 4 : 7}>TOTAL</td>
                         <td className="num-col bold-num">
                           {formatNum(dispatchTotals?.totalBoxes || 0)}
                         </td>
@@ -1274,6 +1633,61 @@ export default function CompanySummary() {
               </div>
             )}
           </div>
+          {selectedBottleId && selectedBottleId !== 'all' && (
+            <section className="summary-stock-position" aria-labelledby="stock-position-title">
+              <h3 id="stock-position-title" className="summary-stock-position-title block-header-title">
+                Stock Position - {selectedBottleObj?.bottleName || 'Bottle'}
+                {stockPosAsOfDate && (
+                  <small className="text-muted ms-2 fw-normal" style={{ fontSize: '0.75rem' }}>
+                    as of {stockPosAsOfDate}
+                  </small>
+                )}
+              </h3>
+              {stockPositionLoading ? (
+                <div className="text-center py-3">
+                  <div className="spinner-border spinner-border-sm text-primary" />
+                </div>
+              ) : (
+                <table className="summary-stock-position-table">
+                  <tbody>
+                    {STOCK_POSITION_KEYS.map(row => (
+                      <tr key={row.key}>
+                        <th scope="row">{row.label}</th>
+                        <td
+                          className={`stock-position-value-cell ${editingCell === row.key ? 'editing' : ''} ${savingCell === row.key ? 'saving' : ''}`}
+                          style={{
+                            cursor: savingCell === row.key ? 'not-allowed' : 'pointer',
+                            opacity: savingCell === row.key ? 0.6 : 1
+                          }}
+                          onClick={() => savingCell !== row.key && handleCellClick(row.key, getStockPositionValue(row.key))}
+                        >
+                          {editingCell === row.key ? (
+                            <input
+                              type="text"
+                              className="stock-position-input"
+                              value={editValue}
+                              onChange={handleCellChange}
+                              onBlur={() => handleCellBlur(row.key)}
+                              onKeyDown={(e) => handleCellKeyDown(e, row.key)}
+                              disabled={savingCell === row.key}
+                              autoFocus
+                            />
+                          ) : (
+                            <span className="stock-position-text">
+                              {savingCell === row.key && (
+                                <i className="bi bi-hourglass-split spinner me-2" style={{ animation: 'spin 1s linear infinite' }} />
+                              )}
+                              {getStockPositionValue(row.key)}
+                            </span>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </section>
+          )}
         </div>
       )}
     </div>

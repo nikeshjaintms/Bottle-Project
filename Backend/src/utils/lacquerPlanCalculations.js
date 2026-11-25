@@ -25,15 +25,23 @@ const isRejectionHistoryEntry = entry =>
 const getEntryRejectionQty = (entry, boxQty = 0) => {
   if (entry.rejectionQty !== undefined && entry.rejectionQty !== null) {
     const rejectionQty = Number(entry.rejectionQty);
-    if (!Number.isInteger(rejectionQty) || rejectionQty < 0) return 0;
-    if (rejectionQty > 0) return rejectionQty;
+    if (Number.isInteger(rejectionQty)) {
+      if ((entry.type === 'subtracted' || entry.action === 'subtract') && rejectionQty > 0) {
+        return -rejectionQty;
+      }
+      return rejectionQty;
+    }
   }
   const rawBoxes = Number(entry.rejectionBoxes) || 0;
   const rawLoose = Number(entry.rejectionLooseQty) || 0;
-  if (!Number.isInteger(rawBoxes) || rawBoxes < 0 || !Number.isInteger(rawLoose) || rawLoose < 0) return 0;
+  if (!Number.isInteger(rawBoxes) || !Number.isInteger(rawLoose)) return 0;
   const boxes = rawBoxes;
   const loose = rawLoose;
-  return boxes * (Number(boxQty) || 0) + loose;
+  const total = boxes * (Number(boxQty) || 0) + loose;
+  if ((entry.type === 'subtracted' || entry.action === 'subtract') && total > 0) {
+    return -total;
+  }
+  return total;
 };
 
 const getCoatingRejectedQty = (entries, boxQty = 0) =>

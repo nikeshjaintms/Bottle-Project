@@ -3,6 +3,8 @@ const BottleSpec = require("../models/Bottlespecs");
 const Brand = require("../models/Brand");
 const Company = require("../models/Company");
 const SgLabel = require("../models/SgLabel");
+const mongoose = require("mongoose");
+const { getConnectedBottleInfo } = require("../utils/connectedBottlesHelper");
 const { detectTextColor } = require('../services/textColor');
 
 const withMaterialCode = (variant) => {
@@ -92,6 +94,126 @@ exports.createVariant = async (req, res) => {
 // ✅ GET ALL
 exports.getVariants = async (req, res) => {
   try {
+    if (req.query.includeConnected === "true") {
+      const { companyId, brandId, bottleName, status, page, limit, pagination } = req.query;
+      if (!mongoose.Types.ObjectId.isValid(companyId || "")) {
+        return res.status(400).json({ success: false, message: "A valid companyId is required to include connected bottle variants." });
+      }
+      if (!bottleName || !String(bottleName).trim()) {
+        return res.status(400).json({ success: false, message: "A bottleName is required to include connected bottle variants." });
+      }
+
+      const company = await Company.findOne({ _id: companyId, isDeleted: { $ne: true } }).select("_id").lean();
+      if (!company) {
+        return res.status(400).json({ success: false, message: "The selected company was not found." });
+      }
+
+      let companyBrands = await Brand.find({ companyId: company._id, isDeleted: { $ne: true } }).select("_id").lean();
+      if (brandId) {
+        if (!mongoose.Types.ObjectId.isValid(brandId)) {
+          return res.status(400).json({ success: false, message: "A valid brandId is required." });
+        }
+        const selectedBrand = companyBrands.find(brand => brand._id.toString() === brandId);
+        if (!selectedBrand) {
+          return res.status(400).json({ success: false, message: "The selected brand does not belong to the selected company." });
+        }
+        companyBrands = [selectedBrand];
+      }
+
+      const connectedInfo = await getConnectedBottleInfo(company._id, String(bottleName).trim());
+      const primaryBottle = connectedInfo.primaryBottle || null;
+      const connectedBottles = Array.isArray(connectedInfo.bottles) ? connectedInfo.bottles : [];
+      const orderedBottles = primaryBottle
+        ? [
+            primaryBottle,
+            ...connectedBottles.filter(bottle => bottle._id.toString() !== primaryBottle._id.toString())
+          ]
+        : connectedBottles;
+      const bottleGroups = (orderedBottles.length > 0 ? orderedBottles : [{
+        plainBottleName: String(bottleName).trim(),
+        bottleName: String(bottleName).trim(),
+        bottleNames: [String(bottleName).trim()]
+      }]).map((bottle, groupOrder) => ({
+        bottleId: (bottle._id?._id || bottle._id)?.toString() || null,
+        bottleName: String(bottle.plainBottleName || bottle.bottleName || bottle.bottleNames?.[0] || bottleName).trim(),
+        groupOrder,
+        names: new Set([
+          bottle.plainBottleName,
+          bottle.bottleName,
+          ...(Array.isArray(bottle.bottleNames) ? bottle.bottleNames : [])
+        ].filter(Boolean).map(name => String(name).trim().toUpperCase()))
+      }));
+
+      const specQuery = {
+        brandId: { $in: companyBrands.map(brand => brand._id) },
+        isDeleted: { $ne: true }
+      };
+      const allGroupNames = Array.from(new Set(bottleGroups.flatMap(group => [...group.names])));
+      if (allGroupNames.length > 0) {
+        specQuery.bottleName = {
+          $in: allGroupNames.map(name => new RegExp(`^${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, "i"))
+        };
+      }
+      const specs = await BottleSpec.find(specQuery).select("_id bottleName").lean();
+      const specIds = specs.map(spec => spec._id);
+      const variantQuery = { bottleSpecId: { $in: specIds }, isDeleted: { $ne: true } };
+      if (status === "true" || status === true) variantQuery.status = true;
+      const populateOpts = {
+        path: "bottleSpecId",
+        populate: [
+          { path: "brandId", populate: { path: "companyId" } },
+          "printingTypeId",
+          "printingColorId"
+        ]
+      };
+      const candidates = specIds.length > 0
+        ? await Variant.find(variantQuery).sort({ createdAt: -1 }).populate(populateOpts).lean()
+        : [];
+      const variantsByBottleGroup = [];
+      const assignedSpecIds = new Set();
+      for (const group of bottleGroups) {
+        const groupSpecIds = new Set(specs
+          .filter(spec => group.names.has(String(spec.bottleName || "").trim().toUpperCase()) && !assignedSpecIds.has(spec._id.toString()))
+          .map(spec => {
+            assignedSpecIds.add(spec._id.toString());
+            return spec._id.toString();
+          }));
+        variantsByBottleGroup.push(candidates.filter(variant =>
+          groupSpecIds.has((variant.bottleSpecId?._id || variant.bottleSpecId)?.toString())
+        ));
+      }
+
+      const seenVariantNames = new Set();
+      const variants = [];
+      variantsByBottleGroup.forEach((groupVariants, groupOrder) => {
+        groupVariants.forEach(variant => {
+          const variantName = String(variant.variantName || "").trim().toUpperCase();
+          if (!variantName || seenVariantNames.has(variantName)) return;
+          seenVariantNames.add(variantName);
+          variants.push({
+            ...variant,
+            connectedBottleId: bottleGroups[groupOrder].bottleId,
+            connectedBottleName: bottleGroups[groupOrder].bottleName,
+            bottleGroupOrder: bottleGroups[groupOrder].groupOrder
+          });
+        });
+      });
+
+      const total = variants.length;
+      if (pagination === "false") {
+        return res.json({ success: true, data: variants.map(withMaterialCode), total });
+      }
+      const parsedPage = Math.max(1, parseInt(page, 10) || 1);
+      const parsedLimit = Math.max(1, parseInt(limit, 10) || 10);
+      return res.json({
+        success: true,
+        data: variants.slice((parsedPage - 1) * parsedLimit, parsedPage * parsedLimit).map(withMaterialCode),
+        page: parsedPage,
+        totalPages: Math.ceil(total / parsedLimit),
+        total
+      });
+    }
+
     let { page, limit, search, pagination, status } = req.query;
 
     let parsedPage = 1;

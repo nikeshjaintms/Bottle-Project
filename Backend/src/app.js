@@ -8,6 +8,8 @@ const allowedOrigins = [
   "http://localhost:5173",
   "http://127.0.0.1:5173",
   "http://[::1]:5173",
+  "http://localhost:5175",
+  "http://127.0.0.1:5175",
   "https://erp.shayonaglass.com",
   "https://application.shayonaglass.com",
   // Add more domains here anytime you need
@@ -15,8 +17,8 @@ const allowedOrigins = [
 
 app.use(cors({
   origin: function (origin, callback) {
-    // Allow requests with no origin (Postman, mobile apps, server-to-server)
-    if (!origin || allowedOrigins.includes(origin)) {
+    // Allow requests with no origin (Postman, mobile apps, server-to-server) or localhost dev ports
+    if (!origin || allowedOrigins.includes(origin) || /^http:\/\/(localhost|127\.0\.0\.1|\[::1\]):\d+$/.test(origin)) {
       callback(null, true);
     } else {
       callback(new Error("Not allowed by CORS"));
@@ -31,6 +33,8 @@ app.use(express.json({ limit: "50mb" }));
 app.use(express.urlencoded({ limit: "50mb", extended: true }));
 const { initRequestCache } = require('./middleware/cache.middleware');
 app.use(initRequestCache);
+const { gzipCompression } = require('./middleware/compression.middleware');
+app.use(gzipCompression);
 
 app.use("/uploads", express.static("uploads"));
 
@@ -64,14 +68,19 @@ app.use("/api/shreno-vision", require("./routes/shrenoVision.routes"));
 app.use("/api/unit", require("./routes/unit.routes"));
 app.use("/api/incoming", require("./routes/incoming.routes"));
 app.use("/api/bottle-per-box", require("./routes/bottlePerBox.routes"));
+app.use("/api/bottle-group", require("./routes/bottleGroup.routes"));
+app.use("/api/bottle-groups", require("./routes/bottleGroup.routes"));
+app.use("/api/bottle-connections", require("./routes/bottleConnection.routes"));
 app.use("/api/item-type", require("./routes/itemType.routes"));
 app.use("/api/lacquer-plan", require("./routes/lacquerPlan.routes"));
 app.use("/api/printing-plan", require("./routes/printingPlan.routes"));
 app.use("/api/shreno-incoming", require("./routes/shrenoIncoming.routes"));
 app.use("/api/dispatch", require("./routes/dispatch.routes"));
 app.use("/api/delivery-challan", require("./routes/deliveryChallan.routes"));
+app.use("/api/delivery-challans", require("./routes/deliveryChallan.routes"));
 app.use("/api/ready-to-dispatch", require("./routes/readyToDispatch.routes"));
 app.use("/api/summary", require("./routes/summary.routes"));
+app.use("/api/financial-years", require("./routes/financialYear.routes"));
 
 // Added testing routes for the browser
 app.get("/", (req, res) => {

@@ -1,3 +1,4 @@
+import { useFinancialYear } from '../../context/FinancialYearContext';
 import React, { useEffect, useState, useCallback, useRef } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 import { Link, useSearchParams, useParams, useNavigate } from 'react-router-dom';
@@ -11,10 +12,23 @@ import Swal from 'sweetalert2';
 import * as XLSX from 'xlsx';
 import api from '../../services/api';
 import DispatchImportModal from './DispatchImportModal';
+import { formatDateDDMMYY } from '../../utils/dateFormatter';
+import FinancialYearDropdown from '../../components/FinancialYearDropdown';
+
+
+function formatFYDisplay(fy) {
+  if (!fy || String(fy).toLowerCase() === 'all') return 'All years';
+  const match = String(fy).match(/(\d{4})/);
+  if (match) {
+    const startYear = parseInt(match[1], 10);
+    return `FY ${startYear}-${startYear + 1}`;
+  }
+  return String(fy);
+}
 
 export default function DispatchList() {
   const dispatch = useDispatch();
-  const { data: dispatches, loading, totalPages, total } = useSelector(state => state.dispatch);
+  const { data: dispatches, loading, totalPages, total, availableFinancialYears = [] } = useSelector(state => state.dispatch);
   const { companies } = useSelector(state => state.companies);
   const { items: bottlePerBoxes } = useSelector(state => state.bottlePerBox);
   const { bottleSpecs } = useSelector(state => state.bottleSpecs);
@@ -23,6 +37,7 @@ export default function DispatchList() {
   const [dateFrom, setDateFrom] = useState('');
   const [dateTo, setDateTo] = useState('');
   const [bottleFilter, setBottleFilter] = useState('');
+    const { selectedFY: financialYear, setFinancialYear } = useFinancialYear();
   const [itemsPerPage, setItemsPerPage] = useState(10);
   const [showImportModal, setShowImportModal] = useState(false);
 
@@ -67,17 +82,19 @@ export default function DispatchList() {
         .then(res => {
           const options = res.data.data || [];
 
-          const unmappedCount = res.data.unmappedCount ?? 0;
-
-          // Build options array with Unmapped first (no brackets or counts)
-          const allOptions = [
-            { value: 'Unmapped', label: 'Unmapped' },
-            ...options
-              .map(b => ({ value: b.name, label: b.name }))
-              .sort((a, b) => a.label.localeCompare(b.label, undefined, { numeric: true, sensitivity: 'base' }))
-          ];
+          // Build options array with real plain bottles only (no Unmapped)
+          const allOptions = options
+            .map(b => ({ value: b.name, label: b.name }))
+            .sort((a, b) => a.label.localeCompare(b.label, undefined, { numeric: true, sensitivity: 'base' }));
 
           setBottleOptions(allOptions);
+          // Automatically select the first bottle in ascending order
+          setBottleFilter(prev => {
+            if (prev && allOptions.some(opt => opt.value === prev)) {
+              return prev;
+            }
+            return allOptions.length > 0 ? allOptions[0].value : '';
+          });
         })
         .catch(err => console.error('Error fetching bottle options:', err));
     }
@@ -93,9 +110,10 @@ export default function DispatchList() {
       dateTo,
       companyId,
       plainBottleName: bottleFilter,
+      financialYear,
       pagination: "true"
     }));
-  }, [dispatch, currentPage, itemsPerPage, debouncedSearch, dateFrom, dateTo, companyId, bottleFilter]);
+  }, [dispatch, currentPage, itemsPerPage, debouncedSearch, dateFrom, dateTo, companyId, bottleFilter, financialYear]);
 
   const handlePageChange = (newPage) => {
     setSearchParams(prev => {
@@ -118,7 +136,7 @@ export default function DispatchList() {
     setSearchTerm('');
     setDateFrom('');
     setDateTo('');
-    setBottleFilter('');
+    setBottleFilter(bottleOptions.length > 0 ? bottleOptions[0].value : '');
     setItemsPerPage(10);
     setSearchParams({ page: '1' });
   };
@@ -134,6 +152,7 @@ export default function DispatchList() {
     }).then((result) => {
       if (result.isConfirmed) {
         dispatch(deleteDispatch(id)).then(res => {
+            window.dispatchEvent(new CustomEvent('financialYearsRefresh'));
           if (!res.error) {
             Swal.fire('Deleted!', 'Record removed.', 'success');
             dispatch(fetchDispatch({
@@ -144,12 +163,59 @@ export default function DispatchList() {
               dateTo,
               companyId,
               plainBottleName: bottleFilter,
+              financialYear,
               pagination: 'true'
             }));
           } else {
             Swal.fire('Error!', res.payload || 'Failed to delete.', 'error');
           }
         });
+      }
+    });
+  };
+
+  const handleDeleteItem = (dispatchId, itemId, gatePassNo, itemName, isLastItem) => {
+    Swal.fire({
+      title: 'Delete Dispatch Item?',
+      text: isLastItem
+        ? `Remove "${itemName}" from G. Pass No. "${gatePassNo}"? The empty dispatch record will also be removed.`
+        : `Remove "${itemName}" from G. Pass No. "${gatePassNo}"? Other items in this dispatch will remain.`,
+      icon: 'warning',
+      showCancelButton: true,
+      confirmButtonColor: '#e91e63',
+      confirmButtonText: 'Yes, remove item'
+    }).then(async result => {
+      if (!result.isConfirmed) return;
+
+      try {
+        const response = await api.delete(`/dispatch/${dispatchId}/items/${itemId}`);
+        const dispatchDeleted = response.data?.data?.dispatchDeleted;
+
+        if (dispatchDeleted && dispatches.length === 1 && currentPage > 1) {
+          handlePageChange(currentPage - 1);
+        } else {
+          dispatch(fetchDispatch({
+            page: currentPage,
+            limit: itemsPerPage,
+            search: debouncedSearch,
+            dateFrom,
+            dateTo,
+            companyId,
+            plainBottleName: bottleFilter,
+            pagination: 'true'
+          }));
+        }
+
+        Swal.fire({
+          icon: 'success',
+          title: dispatchDeleted ? 'Dispatch Item Removed' : 'Bottle Row Removed',
+          timer: 1800,
+          showConfirmButton: false,
+          toast: true,
+          position: 'top-end'
+        });
+      } catch (err) {
+        Swal.fire('Error!', err.response?.data?.message || 'Failed to remove dispatch item.', 'error');
       }
     });
   };
@@ -190,7 +256,7 @@ export default function DispatchList() {
           dispatch.items.forEach((item, itemIdx) => {
             exportedData.push({
               'Sr No': srNo,
-              'Dispatch Date': new Date(dispatch.dispatchDate).toLocaleDateString('en-GB'),
+              'Dispatch Date': formatDateDDMMYY(dispatch.dispatchDate),
               'G. Pass No': dispatch.gatePassNo || 'N/A',
               'Company': dispatch.companyId?.name || 'N/A',
               'Bottle Name': item.plainBottleName || 'Unmapped',
@@ -207,7 +273,7 @@ export default function DispatchList() {
         } else {
           exportedData.push({
             'Sr No': srNo,
-            'Dispatch Date': new Date(dispatch.dispatchDate).toLocaleDateString('en-GB'),
+            'Dispatch Date': formatDateDDMMYY(dispatch.dispatchDate),
             'G. Pass No': dispatch.gatePassNo || 'N/A',
             'Company': dispatch.companyId?.name || 'N/A',
             'Bottle Name': 'N/A',
@@ -285,6 +351,21 @@ export default function DispatchList() {
               <h6 className="mb-0 fw-bold text-dark">Filter by Dispatch Date & Bottle</h6>
             </div>
             <div className="row g-3 align-items-end">
+              <div className="col-12 col-sm-6 col-md-3 col-lg-2">
+                <label className="small text-muted fw-bold mb-1 d-block">Financial Year</label>
+                <FinancialYearDropdown
+                  module="dispatch"
+                  value={financialYear}
+                  onChange={(val) => {
+                    setFinancialYear(val);
+                    setSearchParams(prev => {
+                      const params = new URLSearchParams(prev);
+                      params.set('page', '1');
+                      return params;
+                    });
+                  }}
+                />
+              </div>
               <div className="col-12 col-sm-6 col-md-3 col-lg-2">
                 <label className="small text-muted fw-bold mb-1 d-block">From</label>
                 <input
@@ -442,148 +523,154 @@ export default function DispatchList() {
                     </tr>
                   </thead>
                   <tbody>
-                    {dispatches.map((dispatchItem, idx) => {
+                    {(() => {
                       const startingIndex = (currentPage - 1) * itemsPerPage;
-                      const displayItems = bottleFilter
-                        ? (dispatchItem.items || []).filter(item =>
-                            bottleFilter === 'Unmapped'
-                              ? (!item.bottleId || item.isUnmapped || !item.plainBottleName)
-                              : item.plainBottleName === bottleFilter
-                          )
-                        : (dispatchItem.items || []);
+                      const rows = [];
+                      let rowCount = 0;
 
-                      return displayItems && displayItems.length > 0 ? displayItems.map((item, itemIdx) => (
-                        <tr key={`${dispatchItem._id}-${itemIdx}`} className="align-middle border-bottom transition-all hover-bg-light">
-                          {itemIdx === 0 && (
-                            <>
-                              <td className="ps-4 fw-500 text-muted small" rowSpan={displayItems.length}>{startingIndex + idx + 1}</td>
-                              <td className="fw-500 small" rowSpan={displayItems.length}>
-                                {new Date(dispatchItem.dispatchDate).toLocaleDateString('en-GB')}
-                              </td>
-                              <td className="fw-bold text-primary small" rowSpan={displayItems.length}>
-                                {dispatchItem.gatePassNo}
-                                {dispatchItem.isImported && (
-                                  <span className="badge bg-secondary-subtle text-secondary border ms-1" style={{ fontSize: 10 }}>Imported</span>
-                                )}
-                                {dispatchItem.deliveryChallanId && (
-                                  <span
-                                    className="badge bg-primary-subtle text-primary border border-primary-subtle ms-2 px-1 py-0"
-                                    style={{ fontSize: '10px' }}
-                                    title="Created from Delivery Challan"
-                                  >
-                                    Challan
-                                  </span>
-                                )}
-                              </td>
-                              {!companyId && (
-                                <td className="fw-500 small" rowSpan={displayItems.length}>
-                                  {dispatchItem.companyId?.name || '-'}
+                      dispatches.forEach((dispatchItem, idx) => {
+                        const displayItems = dispatchItem.items || [];
+                        
+                        if (displayItems.length > 0) {
+                          displayItems.forEach((item, itemIdx) => {
+                            rows.push({
+                              key: `${dispatchItem._id}-${itemIdx}`,
+                              dispatchItem,
+                              item,
+                              itemIdx,
+                              totalItemsInDispatch: displayItems.length,
+                              dispatchIdx: idx,
+                              rowNum: ++rowCount
+                            });
+                          });
+                        } else {
+                          rows.push({
+                            key: dispatchItem._id,
+                            dispatchItem,
+                            item: null,
+                            itemIdx: 0,
+                            totalItemsInDispatch: 0,
+                            dispatchIdx: idx,
+                            rowNum: ++rowCount
+                          });
+                        }
+                      });
+
+                      // Group rows by date + gatePassNo
+                      const groups = [];
+                      let currentGroup = null;
+
+                      rows.forEach((row) => {
+                        const rowDate = row.dispatchItem.dispatchDate;
+                        const rowGatePass = row.dispatchItem.gatePassNo;
+                        const groupKey = `${rowDate}|${rowGatePass}`;
+
+                        if (!currentGroup || currentGroup.key !== groupKey) {
+                          currentGroup = { key: groupKey, rows: [], rowNum: row.rowNum };
+                          groups.push(currentGroup);
+                        }
+                        currentGroup.rows.push(row);
+                      });
+
+                      // Render grouped rows
+                      return groups.map((group, groupIdx) => {
+                        const groupRows = group.rows;
+                        const firstRow = groupRows[0];
+                        const { dispatchItem } = firstRow;
+
+                        return groupRows.map((row, rowIdxInGroup) => (
+                          <tr key={row.key} className="align-middle border-bottom transition-all hover-bg-light">
+                            {rowIdxInGroup === 0 && (
+                              <>
+                                <td className="ps-4 fw-500 text-muted small" rowSpan={groupRows.length}>
+                                  {group.rowNum}
                                 </td>
-                              )}
-                            </>
-                          )}
-                          <td className="small fw-500">{item.plainBottleName || (item.productName ? `${item.productName} (Unmapped)` : 'Unmapped')}</td>
-                          <td className="small">{item.variantName || item.printing || item.productName || '-'}</td>
-                          <td className="small">{item.coatingShade || item.coatingShadeHint || '-'}</td>
-                          <td className="small">{item.detectedTextColor || '-'}</td>
-                          <td className="text-center fw-500 small">{item.box || 0}</td>
-                          <td className="text-center fw-500 small">{item.qty || 0}</td>
-                          <td className="text-end fw-bold text-accent small">{item.totalQty || (Number(item.box || 0) * Number(item.qty || 0))}</td>
-                          {itemIdx === 0 && (
-                            <td className="pe-4 text-end" rowSpan={displayItems.length}>
-                              <div className="d-flex justify-content-end gap-2">
-                                <Can I="read" a="dispatch">
-                                  <Link
-                                    to={`/dispatch/view/${dispatchItem._id}`}
-                                    className="btn btn-sm btn-outline-info border-0 rounded-3 shadow-none p-2"
-                                    title="View"
-                                  >
-                                    <i className="bi bi-eye fs-6"></i>
-                                  </Link>
-                                </Can>
-                                <Can I="edit" a="dispatch">
-                                  <Link
-                                    to={`/dispatch/edit/${dispatchItem._id}`}
-                                    className="btn btn-sm btn-outline-primary border-0 rounded-3 shadow-none p-2"
-                                    title="Edit"
-                                  >
-                                    <i className="bi bi-pencil-square fs-6"></i>
-                                  </Link>
-                                </Can>
-                                <Can I="delete" a="dispatch">
-                                  <button
-                                    onClick={() => handleDelete(dispatchItem._id, dispatchItem.gatePassNo)}
-                                    className="btn btn-sm btn-outline-danger border-0 rounded-3 shadow-none p-2"
-                                    title="Delete"
-                                  >
-                                    <i className="bi bi-trash fs-6"></i>
-                                  </button>
-                                </Can>
-                              </div>
-                            </td>
-                          )}
-                        </tr>
-                      )) : (
-                        <tr key={dispatchItem._id} className="align-middle border-bottom transition-all hover-bg-light">
-                          <td className="ps-4 fw-500 text-muted small">{startingIndex + idx + 1}</td>
-                          <td className="fw-500 small">{new Date(dispatchItem.dispatchDate).toLocaleDateString('en-GB')}</td>
-                          <td className="fw-bold text-primary small">
-                            {dispatchItem.gatePassNo}
-                            {dispatchItem.isImported && (
-                              <span className="badge bg-secondary-subtle text-secondary border ms-1" style={{ fontSize: 10 }}>Imported</span>
+                                <td className="fw-500 small" rowSpan={groupRows.length}>
+                                  {formatDateDDMMYY(dispatchItem.dispatchDate)}
+                                </td>
+                                <td className="fw-bold text-primary small" rowSpan={groupRows.length}>
+                                  {dispatchItem.gatePassNo}
+                                  {dispatchItem.isImported && (
+                                    <span className="badge bg-secondary-subtle text-secondary border ms-1" style={{ fontSize: 10 }}>Imported</span>
+                                  )}
+                                  {dispatchItem.deliveryChallanId && (
+                                    <span
+                                      className="badge bg-primary-subtle text-primary border border-primary-subtle ms-2 px-1 py-0"
+                                      style={{ fontSize: '10px' }}
+                                      title="Created from Delivery Challan"
+                                    >
+                                      Challan
+                                    </span>
+                                  )}
+                                </td>
+                                {!companyId && (
+                                  <td className="fw-500 small" rowSpan={groupRows.length}>
+                                    {dispatchItem.companyId?.name || '-'}
+                                  </td>
+                                )}
+                              </>
                             )}
-                            {dispatchItem.deliveryChallanId && (
-                              <span
-                                className="badge bg-primary-subtle text-primary border border-primary-subtle ms-2 px-1 py-0"
-                                style={{ fontSize: '10px' }}
-                                title="Created from Delivery Challan"
-                              >
-                                Challan
-                              </span>
+
+                            {row.item ? (
+                              <>
+                                <td className="small fw-500">{row.item.plainBottleName || (row.item.productName ? `${row.item.productName} (Unmapped)` : 'Unmapped')}</td>
+                                <td className="small">{row.item.variantName || row.item.printing || row.item.productName || '-'}</td>
+                                <td className="small">{row.item.coatingShade || row.item.coatingShadeHint || '-'}</td>
+                                <td className="small">{row.item.detectedTextColor || '-'}</td>
+                                <td className="text-center fw-500 small">{row.item.box || 0}</td>
+                                <td className="text-center fw-500 small">{row.item.qty || 0}</td>
+                                <td className="text-end fw-bold text-accent small">{row.item.totalQty || (Number(row.item.box || 0) * Number(row.item.qty || 0))}</td>
+                                <td className="pe-4 text-end">
+                                  <div className="d-flex justify-content-end gap-2">
+                                    <Can I="read" a="dispatch">
+                                      <Link
+                                        to={`/dispatch/view/${dispatchItem._id}`}
+                                        className="btn btn-sm btn-outline-info border-0 rounded-3 shadow-none p-2"
+                                        title={`View ${dispatchItem.gatePassNo}`}
+                                      >
+                                        <i className="bi bi-eye fs-6"></i>
+                                      </Link>
+                                    </Can>
+                                    <Can I="edit" a="dispatch">
+                                      <Link
+                                        to={`/dispatch/edit/${dispatchItem._id}`}
+                                        className="btn btn-sm btn-outline-primary border-0 rounded-3 shadow-none p-2"
+                                        title={`Edit G. Pass No. ${dispatchItem.gatePassNo}`}
+                                      >
+                                        <i className="bi bi-pencil-square fs-6"></i>
+                                      </Link>
+                                    </Can>
+                                    <Can I="delete" a="dispatch">
+                                      <button
+                                        onClick={() => handleDeleteItem(
+                                          dispatchItem._id,
+                                          row.item._id,
+                                          dispatchItem.gatePassNo,
+                                          row.item.plainBottleName || row.item.productName || 'this bottle',
+                                          rowIdxInGroup === groupRows.length - 1
+                                        )}
+                                        className="btn btn-sm btn-outline-danger border-0 rounded-3 shadow-none p-2"
+                                        title="Delete this bottle row"
+                                      >
+                                        <i className="bi bi-trash fs-6"></i>
+                                      </button>
+                                    </Can>
+                                  </div>
+                                </td>
+                              </>
+                            ) : (
+                              <td colSpan={7} className="text-center text-muted small py-3">No items</td>
                             )}
-                          </td>
-                          {!companyId && <td className="fw-500 small">{dispatchItem.companyId?.name || '-'}</td>}
-                          <td colSpan={7} className="text-center text-muted small py-3">No items</td>
-                          <td className="pe-4 text-end">
-                            <div className="d-flex justify-content-end gap-2">
-                              <Can I="read" a="dispatch">
-                                <Link
-                                  to={`/dispatch/view/${dispatchItem._id}`}
-                                  className="btn btn-sm btn-outline-info border-0 rounded-3 shadow-none p-2"
-                                  title="View"
-                                >
-                                  <i className="bi bi-eye fs-6"></i>
-                                </Link>
-                              </Can>
-                              <Can I="edit" a="dispatch">
-                                <Link
-                                  to={`/dispatch/edit/${dispatchItem._id}`}
-                                  className="btn btn-sm btn-outline-primary border-0 rounded-3 shadow-none p-2"
-                                  title="Edit"
-                                >
-                                  <i className="bi bi-pencil-square fs-6"></i>
-                                </Link>
-                              </Can>
-                              <Can I="delete" a="dispatch">
-                                <button
-                                  onClick={() => handleDelete(dispatchItem._id, dispatchItem.gatePassNo)}
-                                  className="btn btn-sm btn-outline-danger border-0 rounded-3 shadow-none p-2"
-                                  title="Delete"
-                                >
-                                  <i className="bi bi-trash fs-6"></i>
-                                </button>
-                              </Can>
-                            </div>
-                          </td>
-                        </tr>
-                      );
-                    })}
+                          </tr>
+                        ));
+                      });
+                    })()}
                   </tbody>
                 </table>
               </div>
               
               {/* Pagination controls - matching Incoming style */}
-              {totalPages > 1 && (
+              {total > 0 && (
                 <div className="dash-card-footer d-flex align-items-center justify-content-between p-3 border-top bg-white companies-dash-footer">
                   <div className="text-muted small fw-500">
                     Showing <b>{startIndex}</b> to <b>{endIndex}</b> of <b>{total}</b> entries

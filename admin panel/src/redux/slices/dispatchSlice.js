@@ -95,7 +95,7 @@ export const fetchDispatchVariantOptions = createAsyncThunk(
   }
 );
 
-export const fetchDispatch = createAsyncThunk('dispatch/fetchDispatch', async ({ page = 1, limit = 10, search = '', searchPrinting = '', dateFrom = '', dateTo = '', pagination, companyId, plainBottleName = '' }, { rejectWithValue }) => {
+export const fetchDispatch = createAsyncThunk('dispatch/fetchDispatch', async ({ page = 1, limit = 10, search = '', searchPrinting = '', dateFrom = '', dateTo = '', pagination, companyId, plainBottleName = '', financialYear }, { rejectWithValue }) => {
   try {
     const params = new URLSearchParams();
     if (page) params.append('page', page);
@@ -107,6 +107,7 @@ export const fetchDispatch = createAsyncThunk('dispatch/fetchDispatch', async ({
     if (pagination !== undefined) params.append('pagination', pagination);
     if (companyId) params.append('companyId', companyId);
     if (plainBottleName) params.append('plainBottleName', plainBottleName);
+    if (financialYear) params.append('financialYear', financialYear);
     
     const res = await API.get(`/dispatch?${params.toString()}`);
     return res.data;
@@ -162,6 +163,8 @@ const dispatchSlice = createSlice({
     currentDispatch: null,
     loading: false,
     error: null,
+    availableFinancialYears: [],
+    financialYear: null,
     plainBottleOptionsByCompany: {},
     variantOptionsByCompanyBottle: {},
   },
@@ -178,6 +181,8 @@ const dispatchSlice = createSlice({
         state.page = action.payload.page;
         state.limit = action.payload.limit || 10;
         state.totalPages = action.payload.totalPages;
+        state.availableFinancialYears = action.payload.availableFinancialYears || [];
+        state.financialYear = action.payload.financialYear;
       })
       .addCase(fetchDispatch.rejected, (state, action) => { state.loading = false; state.error = action.payload; })
       .addCase(fetchDispatchById.pending, (state) => { state.loading = true; state.error = null; })

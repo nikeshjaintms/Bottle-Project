@@ -24,6 +24,7 @@ router.put("/:id", lacquerPlanController.updatePlan);
 router.delete("/:id", lacquerPlanController.deletePlan);
 
 // Quantity entry endpoints
+router.post("/:id/preview-coated-qty", lacquerPlanController.previewCoatedQty);
 router.post("/:id/add-order-qty", lacquerPlanController.addOrderQty);
 router.post("/:id/add-coated-qty", lacquerPlanController.addCoatedQty);
 router.delete("/:id/entries/:entryId", lacquerPlanController.deleteQtyEntry);

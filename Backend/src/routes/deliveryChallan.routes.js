@@ -8,6 +8,8 @@ const {
   deleteChallan,
   renderChallanHtml,
   downloadChallanPdf,
+  getReadyPlanOptions,
+  getLineAvailableQuantity,
 } = require("../controllers/deliveryChallan.controller");
 
 const { auth } = require("../middleware/auth.middleware");
@@ -33,6 +35,8 @@ const checkChallanAbility = (action) => {
   };
 };
 
+router.get("/plan-options", auth, checkChallanAbility("read"), getReadyPlanOptions);
+router.get("/line-available-qty", auth, checkChallanAbility("read"), getLineAvailableQuantity);
 router.get("/next-no", auth, checkChallanAbility("read"), getNextChallanNo);
 router.post("/", auth, checkChallanAbility("create"), createChallan);
 router.get("/", auth, checkChallanAbility("read"), getChallans);

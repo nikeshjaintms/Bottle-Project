@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import Swal from 'sweetalert2';
 import API from '../services/api';
 import { getBalanceToMake, getCoatedQty } from '../utils/lacquerPlanUtils';
@@ -157,280 +157,216 @@ export function OrderQtyModal({ show, plan, onClose, onSave }) {
 }
 
 /**
- * Coating Completed Qty Modal - for adding to coating completed quantity
+ * Coating Completed Qty Modal - for adding to coating completed quantity (Prompt BT)
+ * Supports per-source and per-bottle lines (Shayona and connected bottles),
+ * and single-line mode for bottles without connections or Shayona stock.
  */
 export function CoatingQtyModal({ show, plan, onClose, onSave }) {
-  const [coatQty, setCoatQty] = useState('');
-  const [rejectionQty, setRejectionQty] = useState('');
-  const [rejectionBoxes, setRejectionBoxes] = useState('');
   const [entryDate, setEntryDate] = useState(() => getIndiaDateInput(plan?.planDate ? new Date(plan.planDate) : new Date()));
-  const [availableStock, setAvailableStock] = useState(null);
-  const [sourcesList, setSourcesList] = useState([]);
-  const [splitAlloc, setSplitAlloc] = useState([]);
-  const [splitError, setSplitError] = useState('');
+  const [singleCoatQty, setSingleCoatQty] = useState('');
+  const [singleRejectionBoxes, setSingleRejectionBoxes] = useState('');
+  const [singleRejectionQty, setSingleRejectionQty] = useState('');
+
+  const hasMultipleSourcesOrConnections = Boolean(
+    (plan?.stockAllocation && plan.stockAllocation.length > 1) ||
+    (plan?.stockSources && plan.stockSources.length > 1) ||
+    (plan?.bottleBreakdown && plan.bottleBreakdown.length > 1) ||
+    (plan?.connectedBottles && plan.connectedBottles.length > 0)
+  );
+  const [lines, setLines] = useState([]);
+  const [isMultiLine, setIsMultiLine] = useState(hasMultipleSourcesOrConnections);
+  const [serverPreview, setServerPreview] = useState(null);
+
   const [loading, setLoading] = useState(false);
+  const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
 
-  const planSources = (plan?.stockSources && plan.stockSources.length > 0)
-    ? plan.stockSources.map(s => (s._id || s).toString())
-    : [plan?.companyId?._id || plan?.companyId].filter(Boolean).map(id => id.toString());
+  const requestIdRef = useRef(0);
+  const debounceTimerRef = useRef(null);
 
-  const ownCompId = (plan?.companyId?._id || plan?.companyId)?.toString();
-  const boxSize = Number(plan?.boxQty) || 0;
-  const currentCoated = getCoatedQty(plan);
-  const currentRejectedStockQty = (plan?.qtyEntries || [])
-    .filter(entry =>
-      !entry.isDeleted &&
-      entry.subType !== 'carried' &&
-      (entry.subType === 'coated' || entry.type === 'coatedQty' || entry.type === 'added' ||
-        (entry.type === 'edit-adjustment' && entry.subType === 'coated')) &&
-      (Number(entry.qty) || 0) > 0
-    )
-    .reduce((sum, entry) => {
-      const rejected = entry.rejectionQty !== undefined && entry.rejectionQty !== null
-        ? Number(entry.rejectionQty) || 0
-        : (Number(entry.rejectionBoxes) || 0) * boxSize + (Number(entry.rejectionLooseQty) || 0);
-      return sum + rejected;
-    }, 0);
-  const rejectedQuantity = (Number(rejectionBoxes) || 0) * boxSize + (Number(rejectionQty) || 0);
-  const maxAdditionalQty = availableStock === null
-    ? null
-    : Math.max(0, Number(availableStock) - currentCoated - currentRejectedStockQty - rejectedQuantity);
+  // Debounced preview requester
+  const requestServerPreview = useCallback((dateVal, linesVal, singleQtyVal, singleRBoxesVal, singleRLooseVal) => {
+    if (!plan?._id) return;
+    if (debounceTimerRef.current) {
+      clearTimeout(debounceTimerRef.current);
+    }
 
-  const validateSplit = (allocArray, targetTotal, availMap) => {
-    let sum = 0;
-    let err = '';
-    for (const a of allocArray) {
-      const sId = (a.companyId?._id || a.companyId)?.toString();
-      const q = Number(a.qty) || 0;
-      const maxAv = availMap.get(sId) ?? 0;
-      const sObj = (sourcesList || []).find(s => s.companyId === sId);
-      const sName = sObj?.companyName || 'Company';
-      if (q > maxAv && !err) {
-        err = `Only ${maxAv} bottles available for ${sName}`;
+    debounceTimerRef.current = setTimeout(async () => {
+      const currentReqId = ++requestIdRef.current;
+      try {
+        const payload = {
+          entryDate: dateVal,
+          lines: (linesVal || []).map(l => ({
+            key: l.key,
+            companyId: l.companyId,
+            bottleId: l.bottleId,
+            bottleName: l.bottleName,
+            checked: Boolean(l.checked),
+            coatQty: l.coatQty,
+            rejectionBoxes: l.rejectionBoxes,
+            rejectionLooseQty: l.rejectionLooseQty
+          })),
+          singleCoatQty: singleQtyVal,
+          singleRejectionBoxes: singleRBoxesVal,
+          singleRejectionQty: singleRLooseVal,
+          requestId: currentReqId
+        };
+
+        const res = await API.post(`/lacquer-plan/${plan._id}/preview-coated-qty`, payload);
+        if (res.data?.success && res.data?.requestId === requestIdRef.current) {
+          const data = res.data.data;
+          setIsMultiLine(Boolean(data.isMultiLine));
+          setServerPreview(data);
+
+          setLines(prevLines => {
+            if (!prevLines || prevLines.length === 0) {
+              return data.lines || [];
+            }
+            // Update line metadata from server while preserving user inputs
+            return (data.lines || []).map(serverLine => {
+              const existing = prevLines.find(p => p.key === serverLine.key);
+              return {
+                ...serverLine,
+                checked: existing ? existing.checked : serverLine.checked,
+                coatQty: existing ? existing.coatQty : serverLine.coatQty,
+                rejectionBoxes: existing ? existing.rejectionBoxes : serverLine.rejectionBoxes,
+                rejectionLooseQty: existing ? existing.rejectionLooseQty : serverLine.rejectionLooseQty
+              };
+            });
+          });
+
+          setError(data.error || '');
+        }
+      } catch (err) {
+        if (currentReqId === requestIdRef.current) {
+          setError(err.response?.data?.message || err.message || 'Failed to calculate preview');
+        }
+      } finally {
+        setLoading(false);
       }
-      sum += q;
-    }
-    if (!err && sum !== targetTotal) {
-      err = `Split must add up to ${targetTotal} (now ${sum})`;
-    }
-    setSplitError(err);
-    return !err;
-  };
+    }, 200);
+  }, [plan]);
 
-  const updateCoatingSplit = quantity => {
-    if (quantity <= 0) {
-      setSplitAlloc([]);
-      setSplitError('');
-      return;
-    }
-    if (planSources.length >= 2) {
-      const availMap = new Map();
-      (sourcesList || []).forEach(s => availMap.set(s.companyId, Number(s.available) || 0));
-      const sorted = [...planSources].sort((a, b) => {
-        if (a === ownCompId) return -1;
-        if (b === ownCompId) return 1;
-        return 0;
-      });
-      let rem = quantity;
-      const initial = [];
-      for (const sId of sorted) {
-        const av = availMap.get(sId) ?? 0;
-        const part = Math.min(rem, Math.max(0, av));
-        initial.push({ companyId: sId, qty: part });
-        rem -= part;
-      }
-      if (rem > 0 && initial.length > 0) initial[initial.length - 1].qty += rem;
-      setSplitAlloc(initial);
-      validateSplit(initial, quantity, availMap);
-    }
-  };
-
-  const handleCoatQtyChange = (val) => {
-    setError('');
-    let nextQty = Number(val) || 0;
-    if (maxAdditionalQty !== null && nextQty > 0 && nextQty > maxAdditionalQty) {
-      nextQty = maxAdditionalQty;
-      setError(`Cannot exceed available plain stock. Maximum additional quantity: ${maxAdditionalQty}.`);
-    } else if (nextQty < 0 && rejectedQuantity > 0) {
-      setError('Rejection Qty cannot be added when subtracting quantity.');
-    } else {
-      setError('');
-    }
-    setCoatQty(val === '' ? '' : String(nextQty));
-    updateCoatingSplit(nextQty);
-  };
-
-  const updateRejectedTotal = requestedTotal => {
-    let total = Math.max(0, Number(requestedTotal) || 0);
-    const stockLimitedRejected = availableStock === null
-      ? total
-      : Math.max(0, Number(availableStock) - currentCoated - currentRejectedStockQty - Math.max(0, Number(coatQty) || 0));
-    const allowedRejected = stockLimitedRejected;
-    if (total > allowedRejected) {
-      total = allowedRejected;
-      setError(`Coating and rejected quantities exceed available stock. Maximum additional rejection quantity: ${allowedRejected}.`);
-    } else {
-      setError('');
-    }
-    setRejectionBoxes(boxSize > 0 ? String(Math.floor(total / boxSize)) : '');
-    setRejectionQty(boxSize > 0 ? String(total % boxSize || '') : String(total || ''));
-  };
-
-  const handleRejectionQtyChange = value => {
-    const looseQty = Number(value);
-    if (boxSize > 0 && value !== '' && Number.isInteger(looseQty) && looseQty >= 0) {
-      const totalRejected = (Number(rejectionBoxes) || 0) * boxSize + looseQty;
-      updateRejectedTotal(totalRejected);
-      return;
-    }
-    updateRejectedTotal((Number(rejectionBoxes) || 0) * boxSize + (Number(value) || 0));
-  };
-
-  const handleRejectionBoxesChange = value => {
-    updateRejectedTotal((Number(value) || 0) * boxSize + (Number(rejectionQty) || 0));
-  };
-
-  const handleModalSplitChange = (sourceId, val) => {
-    const quantity = Math.max(0, Number(coatQty) || 0);
-    const parsedVal = val === '' ? '' : Math.max(0, parseInt(val, 10) || 0);
-    const availMap = new Map();
-    (sourcesList || []).forEach(s => availMap.set(s.companyId, Number(s.available) || 0));
-
-    let updated = [...splitAlloc];
-    planSources.forEach(sId => {
-      if (!updated.some(a => (a.companyId?._id || a.companyId)?.toString() === sId)) {
-        updated.push({ companyId: sId, qty: 0 });
-      }
-    });
-
-    if (planSources.length === 2) {
-      const otherSourceId = planSources.find(id => id !== sourceId);
-      const thisQty = typeof parsedVal === 'number' ? parsedVal : 0;
-      const otherQty = Math.max(0, quantity - thisQty);
-      updated = [
-        { companyId: sourceId, qty: parsedVal },
-        { companyId: otherSourceId, qty: otherQty }
-      ];
-    } else {
-      updated = updated.map(a => {
-        const aId = (a.companyId?._id || a.companyId)?.toString();
-        if (aId === sourceId) return { companyId: aId, qty: parsedVal };
-        return a;
-      });
-    }
-    setSplitAlloc(updated);
-    validateSplit(updated, quantity, availMap);
-  };
-
+  // Initial load when modal opens or plan changes
   useEffect(() => {
     if (!show || !plan) return undefined;
+    const initialDate = getIndiaDateInput(plan.planDate ? new Date(plan.planDate) : new Date());
+    setEntryDate(initialDate);
+    setSingleCoatQty('');
+    setSingleRejectionBoxes('');
+    setSingleRejectionQty('');
+    setLines([]);
+    setIsMultiLine(hasMultipleSourcesOrConnections);
+    setServerPreview(null);
+    setError('');
+    setLoading(true);
 
-    let cancelled = false;
-    const companyId = plan.companyId?._id || plan.companyId;
-
-    const fetchAvailableStock = async () => {
-      try {
-        if (!plan.bottleName || !companyId) {
-          throw new Error('Unable to determine plain bottle stock for this plan.');
-        }
-
-        const sourcesParam = (plan.stockSources && plan.stockSources.length > 0)
-          ? plan.stockSources.map(s => (s._id || s).toString()).join(',')
-          : companyId;
-        const response = await API.get('/lacquer-plan/stats/computed', {
-          params: {
-            bottleName: plan.bottleName,
-            companyId,
-            planDate: plan.planDate,
-            stockSources: sourcesParam,
-            excludePlanIds: plan._id
-          }
-        });
-        const stock = response.data?.data?.plainStock ?? response.data?.data?.openingStock;
-        if (!response.data?.success || stock === null || stock === undefined || !Number.isFinite(Number(stock))) {
-          throw new Error('Unable to load available plain bottle stock.');
-        }
-
-        if (!cancelled) {
-          setAvailableStock(Number(stock));
-          setSourcesList(response.data?.data?.sources || []);
-        }
-      } catch (fetchError) {
-        if (!cancelled) {
-          setError(fetchError.response?.data?.message || fetchError.message || 'Failed to load available plain bottle stock.');
-        }
-      }
-    };
-
-    fetchAvailableStock();
+    requestServerPreview(initialDate, [], '', '', '');
 
     return () => {
-      cancelled = true;
+      if (debounceTimerRef.current) {
+        clearTimeout(debounceTimerRef.current);
+      }
     };
-  }, [show, plan]);
+  }, [show, plan, requestServerPreview]);
 
+  // Handle entry date change
+  const handleEntryDateChange = (newDate) => {
+    setEntryDate(newDate);
+    requestServerPreview(newDate, lines, singleCoatQty, singleRejectionBoxes, singleRejectionQty);
+  };
+
+  // Handlers for multi-line mode
+  const handleToggleLine = (lineKey, checked) => {
+    const updated = (lines || []).map(l => l.key === lineKey ? { ...l, checked } : l);
+    setLines(updated);
+    requestServerPreview(entryDate, updated, singleCoatQty, singleRejectionBoxes, singleRejectionQty);
+  };
+
+  const handleLineQtyChange = (lineKey, val) => {
+    const updated = (lines || []).map(l => l.key === lineKey ? { ...l, coatQty: val } : l);
+    setLines(updated);
+    requestServerPreview(entryDate, updated, singleCoatQty, singleRejectionBoxes, singleRejectionQty);
+  };
+
+  const handleLineRejectionBoxesChange = (lineKey, val) => {
+    const updated = (lines || []).map(l => l.key === lineKey ? { ...l, rejectionBoxes: val } : l);
+    setLines(updated);
+    requestServerPreview(entryDate, updated, singleCoatQty, singleRejectionBoxes, singleRejectionQty);
+  };
+
+  const handleLineRejectionLooseChange = (lineKey, val) => {
+    const updated = (lines || []).map(l => l.key === lineKey ? { ...l, rejectionLooseQty: val } : l);
+    setLines(updated);
+    requestServerPreview(entryDate, updated, singleCoatQty, singleRejectionBoxes, singleRejectionQty);
+  };
+
+  // Handlers for single-line mode
+  const handleSingleCoatQtyChange = (val) => {
+    setSingleCoatQty(val);
+    requestServerPreview(entryDate, lines, val, singleRejectionBoxes, singleRejectionQty);
+  };
+
+  const handleSingleRejectionBoxesChange = (val) => {
+    setSingleRejectionBoxes(val);
+    requestServerPreview(entryDate, lines, singleCoatQty, val, singleRejectionQty);
+  };
+
+  const handleSingleRejectionQtyChange = (val) => {
+    setSingleRejectionQty(val);
+    requestServerPreview(entryDate, lines, singleCoatQty, singleRejectionBoxes, val);
+  };
+
+  // Save handler
   const handleSave = async () => {
-    const wholeQuantity = Number(coatQty) || 0;
-    const rejectedBoxes = Number(rejectionBoxes) || 0;
-    const rejectedLooseQty = Number(rejectionQty) || 0;
-    const rejectedQuantity = rejectedBoxes * boxSize + rejectedLooseQty;
-    const quantity = wholeQuantity;
-    if ((!coatQty && !rejectionQty && !rejectionBoxes) || !Number.isInteger(wholeQuantity) || !Number.isInteger(rejectedBoxes) || rejectedBoxes < 0 || !Number.isInteger(rejectedLooseQty) || rejectedLooseQty < 0 || (rejectedBoxes > 0 && boxSize <= 0) || quantity === 0) {
-      setError('Enter a non-zero whole coating quantity and valid rejection quantities.');
-      return;
-    }
-    if (wholeQuantity < 0 && (rejectedQuantity > 0 || rejectedBoxes > 0 || rejectedLooseQty > 0)) {
-      setError('Rejection Qty cannot be added when subtracting quantity.');
+    if (!serverPreview?.canSave) {
+      if (serverPreview?.error) setError(serverPreview.error);
       return;
     }
     if (!entryDate) {
-      setError('Please select a date');
+      setError('Please select an entry date.');
       return;
     }
 
-    if (availableStock === null) {
-      setError('Available plain bottle stock is not loaded yet.');
-      return;
-    }
-
-    const newCoatedTotal = currentCoated + quantity;
-    if (newCoatedTotal < 0) {
-      setError('Coating quantity cannot reduce the total below zero.');
-      return;
-    }
-
-    const totalStockUse = newCoatedTotal + currentRejectedStockQty + rejectedQuantity;
-    if (quantity > 0 && totalStockUse > availableStock) {
-      setError(`Coating and rejected quantities use ${totalStockUse} bottles, exceeding available stock ${availableStock}.`);
-      return;
-    }
-
-    setLoading(true);
+    setSaving(true);
     setError('');
+
     try {
-      if (quantity > 0 && planSources.length >= 2) {
-        const availMap = new Map();
-        (sourcesList || []).forEach(s => availMap.set(s.companyId, Number(s.available) || 0));
-        const ok = validateSplit(splitAlloc, quantity, availMap);
-        if (!ok) {
-          setError(splitError || 'Invalid split allocation');
-          setLoading(false);
-          return;
-        }
+      let response;
+      if (isMultiLine) {
+        const activeLinesToSave = (lines || []).filter(l => l.checked && (Number(l.coatQty) !== 0 || Number(l.rejectionBoxes) > 0 || Number(l.rejectionLooseQty) > 0));
+        const payload = {
+          date: getEntryDateTime(entryDate),
+          note: '',
+          lines: activeLinesToSave.map(l => ({
+            key: l.key,
+            companyId: l.companyId,
+            companyName: l.companyName,
+            bottleId: l.bottleId,
+            bottleName: l.bottleName,
+            label: l.label,
+            qty: Number(l.coatQty) || 0,
+            rejectionBoxes: Number(l.rejectionBoxes) || 0,
+            rejectionLooseQty: Number(l.rejectionLooseQty) || 0
+          }))
+        };
+        response = await API.post(`/lacquer-plan/${plan._id}/add-coated-qty`, payload);
+      } else {
+        const boxSize = serverPreview?.lines?.[0]?.bottlePerBox || Number(plan.boxQty) || 0;
+        const rBoxes = Number(singleRejectionBoxes) || 0;
+        const rLoose = Number(singleRejectionQty) || 0;
+        const rQty = rBoxes * boxSize + rLoose;
+        response = await API.post(`/lacquer-plan/${plan._id}/add-coated-qty`, {
+          qty: Number(singleCoatQty) || 0,
+          rejectionBoxes: rBoxes,
+          rejectionLooseQty: rLoose,
+          rejectionQty: rQty,
+          date: getEntryDateTime(entryDate),
+          note: ''
+        });
       }
 
-      const response = await API.post(`/lacquer-plan/${plan._id}/add-coated-qty`, {
-        qty: quantity,
-        rejectionQty: rejectedQuantity,
-        rejectionBoxes: rejectedBoxes,
-        rejectionLooseQty: rejectedLooseQty,
-        date: getEntryDateTime(entryDate),
-        note: '',
-        stockAllocation: planSources.length >= 2 ? splitAlloc.map(a => ({ companyId: a.companyId?._id || a.companyId, qty: Number(a.qty) || 0 })) : undefined
-      });
-
-      if (response.data.success) {
+      if (response?.data?.success) {
         onSave(response.data.data);
         Swal.fire({
           icon: 'success',
@@ -444,36 +380,31 @@ export function CoatingQtyModal({ show, plan, onClose, onSave }) {
         onClose();
       }
     } catch (err) {
-      const msg = err.response?.data?.message || 'Failed to add coated qty';
+      const msg = err.response?.data?.message || err.message || 'Failed to add coated qty';
       setError(msg);
     } finally {
-      setLoading(false);
+      setSaving(false);
     }
   };
 
   if (!show || !plan) return null;
 
-  const wholeQuantity = Number(coatQty) || 0;
-  const newCoatedTotal = currentCoated + wholeQuantity;
-  const newBalance = getBalanceToMake(plan.orderQty, newCoatedTotal);
-  const openingPoolStock = availableStock === null ? null : availableStock + currentCoated;
-  const maxAdditionalRejected = availableStock === null
-    ? undefined
-    : Math.max(0, availableStock - currentCoated - currentRejectedStockQty - Math.max(0, wholeQuantity));
-  const newPoolStock = openingPoolStock === null
-    ? null
-    : openingPoolStock - newCoatedTotal - currentRejectedStockQty - rejectedQuantity;
+  const boxSize = Number(plan?.boxQty) || serverPreview?.lines?.[0]?.bottlePerBox || '-';
+  const availableStockDisplay = serverPreview?.availablePlainStock ?? '-';
 
   return (
     <div className="modal show lacquer-quantity-modal" style={{ display: 'block', backgroundColor: 'rgba(0,0,0,0.5)' }} onClick={onClose}>
-      <div className="modal-dialog lacquer-quantity-dialog lacquer-compact-quantity-dialog" onClick={e => e.stopPropagation()}>
+      <div
+        className={`modal-dialog lacquer-quantity-dialog ${isMultiLine ? 'lacquer-multiline-quantity-dialog' : 'lacquer-compact-quantity-dialog'}`}
+        onClick={e => e.stopPropagation()}
+      >
         <div className="modal-content lacquer-quantity-content">
           <div className="modal-header lacquer-quantity-header">
             <h5 className="modal-title">Add Coating Completed Qty</h5>
             <button type="button" className="btn-close btn-close-white" onClick={onClose}></button>
           </div>
           <div className="modal-body lacquer-quantity-body">
-            <div className="lacquer-order-plan-summary">
+            <div className="lacquer-order-plan-summary mb-3">
               <div className="lacquer-order-summary-item">
                 <span className="lacquer-order-summary-label">Plain Bottle</span>
                 <span className="lacquer-order-summary-value">{plan.bottleName || '-'}</span>
@@ -483,117 +414,229 @@ export function CoatingQtyModal({ show, plan, onClose, onSave }) {
                 <span className="lacquer-order-summary-value">{plan.variantId?.variantName || plan.variantName || '-'}</span>
               </div>
             </div>
+
             <div className="mb-3">
-              <label className="form-label">Entry Date</label>
+              <label className="form-label fw-bold small">Entry Date</label>
               <input
                 type="date"
                 className="form-control"
                 value={entryDate}
-                onChange={e => setEntryDate(e.target.value)}
-                disabled={loading}
+                onChange={e => handleEntryDateChange(e.target.value)}
+                disabled={saving}
               />
             </div>
-            <div className="mb-3">
-              <label className="form-label">Qty coated now (Add or Subtract)</label>
-              <input
-                type="number"
-                className="form-control"
-                value={coatQty}
-                onChange={e => handleCoatQtyChange(e.target.value)}
-                max={maxAdditionalQty === null ? undefined : maxAdditionalQty}
-                placeholder="Enter whole quantity coated"
-                disabled={loading}
-              />
-              <div className="row g-2 mt-2 align-items-end">
-                <div className="col-6">
-                  <label className="form-label">Rejection Boxes</label>
-                  <input
-                    type="number"
-                    className="form-control"
-                    min="0"
-                    step="1"
-                    value={rejectionBoxes}
-                    onChange={e => handleRejectionBoxesChange(e.target.value)}
-                    max={boxSize > 0 && maxAdditionalRejected !== undefined ? Math.floor(maxAdditionalRejected / boxSize) : undefined}
-                    placeholder="Boxes"
-                    disabled={loading || boxSize <= 0}
-                  />
+
+            {loading && !serverPreview ? (
+              <div className="text-center py-4 text-muted small">Loading line stock details...</div>
+            ) : isMultiLine ? (
+              /* MULTI-LINE MODE (Prompt BT) */
+              <div className="mb-3">
+                <div className="d-flex justify-content-between align-items-center mb-2">
+                  <span className="small fw-bold text-muted text-uppercase" style={{ fontSize: '11px' }}>
+                    Available Plain Stock for this entry: <b>{availableStockDisplay}</b>
+                  </span>
                 </div>
-                <div className="col-6">
-                  <label className="form-label">Rejection Qty</label>
-                  <input
-                    type="number"
-                    className="form-control"
-                    min="0"
-                    step="1"
-                    value={rejectionQty}
-                    onChange={e => handleRejectionQtyChange(e.target.value)}
-                    max={maxAdditionalRejected === undefined ? undefined : Math.max(0, maxAdditionalRejected - (Number(rejectionBoxes) || 0) * boxSize)}
-                    placeholder="Loose bottles"
-                    disabled={loading}
-                  />
-                </div>
-              </div>
-              <small className="text-muted d-block mt-1">Bottle per box: {boxSize || '-'}</small>
-              {availableStock !== null && (
-                <small className="text-muted d-block">Available plain stock for this entry: {maxAdditionalQty}</small>
-              )}
-              {planSources.length >= 2 && wholeQuantity > 0 && (
-                <div className="mt-2 p-2 bg-light border rounded">
-                  <div className="small fw-bold text-muted mb-1 text-uppercase" style={{ fontSize: '11px' }}>Per-Source Split:</div>
-                  <div className="d-flex flex-wrap gap-2 align-items-center">
-                    {planSources.map(sId => {
-                      const sObj = (sourcesList || []).find(s => s.companyId === sId);
-                      const sName = sObj?.companyName || (sId === ownCompId ? 'Own Company' : 'Supplier');
-                      const partObj = splitAlloc.find(a => (a.companyId?._id || a.companyId)?.toString() === sId);
-                      const partQty = partObj !== undefined ? partObj.qty : '';
-                      return (
-                        <div key={sId} className="d-flex align-items-center gap-1">
-                          <span className="badge bg-secondary">{sName}</span>
-                          <input
-                            type="number"
-                            className="form-control form-control-sm text-center"
-                            style={{ width: '80px' }}
-                            value={partQty}
-                            onChange={e => handleModalSplitChange(sId, e.target.value)}
-                            min="0"
-                            disabled={loading}
-                          />
+
+                <div className="d-flex flex-column gap-2 mb-3">
+                  {(lines || []).map(line => {
+                    const hasMaster = line.hasMaster !== false && Boolean(line.bottlePerBox);
+                    const isChecked = Boolean(line.checked);
+
+                    return (
+                      <div
+                        key={line.key}
+                        className={`p-2 border rounded ${isChecked ? 'bg-white shadow-sm' : 'bg-light text-muted'}`}
+                        style={{ borderLeft: isChecked ? '4px solid #0d6efd' : '1px solid #dee2e6' }}
+                      >
+                        <div className="d-flex align-items-center justify-content-between flex-wrap gap-2">
+                          <div className="form-check mb-0 d-flex align-items-center gap-2">
+                            <input
+                              className="form-check-input mt-0"
+                              type="checkbox"
+                              id={`check_${line.key}`}
+                              checked={isChecked}
+                              onChange={e => handleToggleLine(line.key, e.target.checked)}
+                              disabled={saving}
+                            />
+                            <label className="form-check-label fw-bold small cursor-pointer" htmlFor={`check_${line.key}`}>
+                              {line.label}
+                            </label>
+                          </div>
+                          <div className="d-flex align-items-center gap-2 small">
+                            <span className="badge bg-soft-primary text-primary border" title="Available stock for this entry">
+                              Stock: <b>{line.available}</b>
+                            </span>
+                            <span className="badge bg-light text-dark border" title="Bottle Per Box from master">
+                              BPB: <b>{line.bottlePerBox || '-'}</b>
+                            </span>
+                          </div>
                         </div>
-                      );
-                    })}
+
+                        {line.coatedSoFar > 0 && (
+                          <div className="text-muted small mt-1" style={{ fontSize: '11px' }}>
+                            This row already coated: <b>{line.coatedSoFar}</b>
+                          </div>
+                        )}
+
+                        {!hasMaster && (
+                          <div className="text-danger small mt-1 fw-semibold" style={{ fontSize: '0.75rem' }}>
+                            <i className="bi bi-exclamation-triangle-fill me-1"></i>
+                            Missing Bottle Per Box master
+                          </div>
+                        )}
+
+                        {isChecked && (
+                          <div className="mt-2 pt-2 border-top">
+                            <div className="row g-2 align-items-end">
+                              <div className="col-4">
+                                <label className="form-label small text-muted mb-1" style={{ fontSize: '11px' }}>Qty Coated</label>
+                                <input
+                                  type="number"
+                                  className="form-control form-control-sm text-center"
+                                  placeholder="Coated qty"
+                                  value={line.coatQty !== undefined ? line.coatQty : ''}
+                                  onChange={e => handleLineQtyChange(line.key, e.target.value)}
+                                  disabled={saving || !hasMaster}
+                                />
+                              </div>
+                              <div className="col-4">
+                                <label className="form-label small text-muted mb-1" style={{ fontSize: '11px' }}>Rej Boxes</label>
+                                <input
+                                  type="number"
+                                  min="0"
+                                  step="1"
+                                  className="form-control form-control-sm text-center"
+                                  placeholder="Boxes"
+                                  value={line.rejectionBoxes !== undefined ? line.rejectionBoxes : ''}
+                                  onChange={e => handleLineRejectionBoxesChange(line.key, e.target.value)}
+                                  disabled={saving || !hasMaster || !line.bottlePerBox}
+                                />
+                              </div>
+                              <div className="col-4">
+                                <label className="form-label small text-muted mb-1" style={{ fontSize: '11px' }}>Rej Loose</label>
+                                <input
+                                  type="number"
+                                  min="0"
+                                  step="1"
+                                  className="form-control form-control-sm text-center"
+                                  placeholder="Loose"
+                                  value={line.rejectionLooseQty !== undefined ? line.rejectionLooseQty : ''}
+                                  onChange={e => handleLineRejectionLooseChange(line.key, e.target.value)}
+                                  disabled={saving || !hasMaster}
+                                />
+                              </div>
+                            </div>
+                            {line.lineError && (
+                              <div className="text-danger small mt-1 fw-bold" style={{ fontSize: '0.75rem' }}>
+                                <i className="bi bi-exclamation-circle-fill me-1"></i>
+                                {line.lineError}
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {/* Summary Lines */}
+                <div className="bg-light p-2 border rounded">
+                  <div className="small fw-bold text-dark mb-1">
+                    Qty coated now total: <strong>{serverPreview?.totalCoatedNow ?? 0}</strong>
                   </div>
-                  {splitError && (
-                    <div className="text-danger fw-bold mt-1" style={{ fontSize: '0.75rem' }}>
-                      <i className="bi bi-exclamation-circle-fill me-1"></i>
-                      {splitError}
+                  <small className="text-muted d-block">{serverPreview?.rejectedSummaryText || 'Rejected total = 0'}</small>
+                  <small className="text-muted d-block">{serverPreview?.newTotalText || 'New total = 0'}</small>
+                  <small className="text-muted d-block">{serverPreview?.balanceText || 'Balance to make = 0'}</small>
+                  <small className="text-muted d-block">
+                    {serverPreview?.plainStockSummaryText ? (
+                      serverPreview.plainStockSummaryText
+                    ) : (
+                      'Plain Stock = 0'
+                    )}
+                  </small>
+                  {serverPreview?.lineStockLines && serverPreview.lineStockLines.length > 0 && (
+                    <div className="mt-2 pt-1 border-top">
+                      <span className="small fw-bold text-muted d-block mb-1" style={{ fontSize: '10px' }}>STOCK PER LINE AFTER THIS ENTRY:</span>
+                      {serverPreview.lineStockLines.map((formula, idx) => (
+                        <div key={idx} className="small text-muted font-monospace" style={{ fontSize: '11px' }}>
+                          {formula}
+                        </div>
+                      ))}
                     </div>
                   )}
                 </div>
-              )}
-              <small className="text-muted mt-2 d-block">
-                Rejected total = {rejectionBoxes || 0} × {boxSize || 0} + {rejectionQty || 0} = <strong>{rejectedQuantity}</strong>
-              </small>
-              <small className="text-muted d-block">
-                New total = {currentCoated} + {wholeQuantity} = <strong>{newCoatedTotal}</strong>
-              </small>
-              <small className="text-muted d-block">
-                Balance to make = {plan.orderQty || 0} − {newCoatedTotal} = <strong>{newBalance}</strong>
-              </small>
-              <small className="text-muted d-block">
-                {availableStock === null && !error ? 'Loading available pool stock...' : availableStock === null ? 'Available pool stock unavailable' : (
-                  <>Plain Stock = {openingPoolStock} − {newCoatedTotal} − {currentRejectedStockQty + rejectedQuantity} rejected = <strong className={newPoolStock < 0 ? 'text-danger' : 'text-success'}>{newPoolStock}</strong></>
-                )}
-              </small>
-            </div>
-            {error && <div className="alert alert-danger mb-3">{error}</div>}
+              </div>
+            ) : (
+              /* SINGLE LINE MODE (exact behavior as before) */
+              <div className="mb-3">
+                <label className="form-label">Qty coated now (Add or Subtract)</label>
+                <input
+                  type="number"
+                  className="form-control"
+                  value={singleCoatQty}
+                  onChange={e => handleSingleCoatQtyChange(e.target.value)}
+                  placeholder="Enter whole quantity coated"
+                  disabled={saving}
+                />
+                <div className="row g-2 mt-2 align-items-end">
+                  <div className="col-6">
+                    <label className="form-label">Rejection Boxes</label>
+                    <input
+                      type="number"
+                      className="form-control"
+                      min="0"
+                      step="1"
+                      value={singleRejectionBoxes}
+                      onChange={e => handleSingleRejectionBoxesChange(e.target.value)}
+                      placeholder="Boxes"
+                      disabled={saving || !boxSize}
+                    />
+                  </div>
+                  <div className="col-6">
+                    <label className="form-label">Rejection Qty</label>
+                    <input
+                      type="number"
+                      className="form-control"
+                      min="0"
+                      step="1"
+                      value={singleRejectionQty}
+                      onChange={e => handleSingleRejectionQtyChange(e.target.value)}
+                      placeholder="Loose bottles"
+                      disabled={saving}
+                    />
+                  </div>
+                </div>
+                <small className="text-muted d-block mt-1">Bottle per box: {boxSize}</small>
+                <small className="text-muted d-block">Available plain stock for this entry: {availableStockDisplay}</small>
+
+                <small className="text-muted mt-2 d-block">
+                  {serverPreview?.rejectedSummaryText || 'Rejected total = 0'}
+                </small>
+                <small className="text-muted d-block">
+                  {serverPreview?.newTotalText || 'New total = 0'}
+                </small>
+                <small className="text-muted d-block">
+                  {serverPreview?.balanceText || 'Balance to make = 0'}
+                </small>
+                <small className="text-muted d-block">
+                  {serverPreview?.plainStockSummaryText || 'Plain Stock = 0'}
+                </small>
+              </div>
+            )}
+
+            {error && <div className="alert alert-danger mb-3 py-1 px-2 small">{error}</div>}
           </div>
           <div className="modal-footer lacquer-quantity-footer">
-            <button type="button" className="btn btn-secondary" onClick={onClose} disabled={loading}>
+            <button type="button" className="btn btn-secondary" onClick={onClose} disabled={saving}>
               Cancel
             </button>
-            <button type="button" className="btn btn-primary" onClick={handleSave} disabled={loading || availableStock === null || !coatQty || !!error || !!splitError}>
-              {loading ? 'Saving...' : 'Save'}
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={handleSave}
+              disabled={saving || loading || !serverPreview?.canSave}
+            >
+              {saving ? 'Saving...' : 'Save'}
             </button>
           </div>
         </div>

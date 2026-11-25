@@ -94,14 +94,56 @@ const printingPlanSchema = new mongoose.Schema({
         type: mongoose.Schema.Types.ObjectId,
         ref: "Company"
       },
+      bottleId: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: "BottlePerBox"
+      },
       qty: {
         type: Number,
         default: 0
       }
     }],
+    bottleId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "BottlePerBox"
+    },
+    bottleName: {
+      type: String,
+      trim: true
+    },
     isDeleted: { type: Boolean, default: false },
     deletedAt: Date,
     deletedBy: String
+  }],
+  bottleSplits: [{
+    bottleId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "BottlePerBox"
+    },
+    bottleName: {
+      type: String,
+      trim: true
+    },
+    qty: {
+      type: Number,
+      default: 0
+    },
+    bottlePerBox: {
+      type: Number,
+      default: null
+    },
+    readyBoxes: {
+      type: Number,
+      default: null
+    },
+  looseQty: {
+    type: Number,
+    default: 0
+  },
+    looseQty: {
+      type: Number,
+      default: null
+    }
   }],
   orderQtyInitial: {
     type: Number,
@@ -115,6 +157,10 @@ const printingPlanSchema = new mongoose.Schema({
     companyId: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "Company"
+    },
+    bottleId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "BottlePerBox"
     },
     qty: {
       type: Number,
@@ -173,6 +219,45 @@ const printingPlanSchema = new mongoose.Schema({
     type: mongoose.Schema.Types.Mixed,
     default: null
   },
+  importedFromId: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'PrintingPlan',
+    default: null
+  },
+  importedFromDate: {
+    type: Date,
+    default: null
+  },
+  carriedProducedQty: {
+    type: Number,
+    default: 0
+  },
+  carriedFromProducedQty: {
+    type: Number,
+    default: 0
+  },
+  carriedStockAllocation: [{
+    companyId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Company"
+    },
+    bottleId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "BottlePerBox"
+    },
+    bottleName: {
+      type: String,
+      trim: true
+    },
+    bottlePerBox: {
+      type: Number,
+      default: null
+    },
+    qty: {
+      type: Number,
+      default: 0
+    }
+  }],
   // Mark indicating row has been sent to Ready To Dispatch
   // Contains reference to the dispatch sheet and line, plus timestamp of send action
   readyToDispatch: {
@@ -184,18 +269,34 @@ const printingPlanSchema = new mongoose.Schema({
       sentAt: Date
     }
   },
+  sentToReadyQty: {
+    type: Number,
+    default: 0,
+    min: 0
+  },
   stockSources: [{
-    type: mongoose.Schema.Types.ObjectId,
-    ref: "Company"
+    type: mongoose.Schema.Types.Mixed
   }],
   stockAllocation: [{
     companyId: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "Company"
     },
+    bottleId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "BottlePerBox"
+    },
+    bottleName: {
+      type: String,
+      trim: true
+    },
     qty: {
       type: Number,
       default: 0
+    },
+    bottlePerBox: {
+      type: Number,
+      default: null
     }
   }],
   allocationShortfall: {
@@ -212,5 +313,8 @@ const printingPlanSchema = new mongoose.Schema({
 printingPlanSchema.index({ companyId: 1, isDeleted: 1, bottleId: 1 });
 printingPlanSchema.index({ companyId: 1, coatingShade: 1, isDeleted: 1 });
 printingPlanSchema.index({ companyId: 1, createdAt: -1 });
+printingPlanSchema.index({ planDate: 1, isDeleted: 1 });
+printingPlanSchema.index({ companyId: 1, planDate: 1, isDeleted: 1 });
+printingPlanSchema.index({ coatingShade: 1, companyId: 1, planDate: 1, isDeleted: 1 });
 
 module.exports = mongoose.model("PrintingPlan", printingPlanSchema);

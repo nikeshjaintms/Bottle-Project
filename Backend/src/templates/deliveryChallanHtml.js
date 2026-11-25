@@ -86,7 +86,18 @@ function buildMetaGridHtml(c) {
 
 function buildFooterHtml(c, isLastPage) {
   const formattedDate = formatDate(c.challanDate);
-  const totalBoxes = c.totalBoxes || 0;
+  const totalBoxes = c.totalBoxes || (c.items || []).reduce((acc, it) => {
+    const looseQty = Number(it.loose) || 0;
+    const fullBoxes = Number(it.boxes) || 0;
+    let bCount = Number(it.boxCount);
+    if (!bCount && it.box) {
+      const match = String(it.box).match(/^(\d+)\s*\+\s*\((\d+)\s*\*\s*(\d+)\)$/);
+      if (match) bCount = parseInt(match[1]) + parseInt(match[2]);
+    }
+    if (!bCount) bCount = fullBoxes + (looseQty > 0 ? 1 : 0);
+    if (looseQty > 0 && bCount <= fullBoxes) bCount = fullBoxes + 1;
+    return acc + (bCount || 0);
+  }, 0);
   const totalQty = (c.totalQuantity !== undefined && c.totalQuantity !== null) ? Number(c.totalQuantity).toLocaleString('en-IN') : 0;
 
   return `

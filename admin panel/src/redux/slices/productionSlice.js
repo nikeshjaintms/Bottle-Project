@@ -206,8 +206,8 @@ const productionSlice = createSlice({
     totalPages: 1,
 
     total: 0,
-
-
+    availableFinancialYears: [],
+    financialYear: null,
   },
 
   reducers: {

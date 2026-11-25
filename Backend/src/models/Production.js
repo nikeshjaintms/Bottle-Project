@@ -42,5 +42,6 @@ const productionSchema = new mongoose.Schema({
   }
 }, { timestamps: true });
 
+productionSchema.index({ isDeleted: 1, date: -1 });
 
 module.exports = mongoose.model("Production", productionSchema);

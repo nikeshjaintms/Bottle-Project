@@ -3,7 +3,9 @@ const renderUsedFrom = (allocation) => {
   const parts = allocation
     .filter(a => Number(a.qty) !== 0)
     .map(a => {
-      const name = a.companyName || a.companyId?.name || (typeof a.companyId === 'string' ? a.companyId : 'Company');
+      const cName = a.companyName || a.companyId?.name || (typeof a.companyId === 'string' ? a.companyId : 'Company');
+      const bName = a.bottleName || '';
+      const name = bName ? `${cName} · ${bName}` : cName;
       const q = a.qty > 0 ? `+${a.qty}` : `${a.qty}`;
       return `${name} ${q}`;
     });
@@ -55,6 +57,34 @@ export default function ViewPrintingPlan() {
     return () => dispatch(clearCurrentPlan());
   }, [dispatch, id]);
 
+  const renderBottleQtyCell = (breakdown, totalPieces) => {
+    if (totalPieces === null || totalPieces === undefined) {
+      return '-';
+    }
+    if (!breakdown || breakdown.length === 0) {
+      return totalPieces === 0 ? 0 : totalPieces;
+    }
+    if (totalPieces === 0 && breakdown.length <= 1) {
+      return 0;
+    }
+    return (
+      <>
+        {breakdown.map((item, idx) => (
+          <div key={idx} className="mb-1 text-center">
+            <div className="small fw-semibold">{item.boxes}</div>
+            <div className="small text-muted">Loose: {item.loose}</div>
+            {item.bottleName && (
+              <div className="small text-muted text-nowrap" style={{ fontSize: '0.65rem', lineHeight: 1.1 }}>
+                ({item.bottleName})
+              </div>
+            )}
+            <div className="small text-muted" style={{ fontSize: '0.65rem' }}>{item.pieces} pcs</div>
+          </div>
+        ))}
+      </>
+    );
+  };
+
   if (loading || !currentPlan) {
     return <div className="text-center py-5">Loading...</div>;
   }
@@ -90,19 +120,26 @@ export default function ViewPrintingPlan() {
             </div>
 
             <div className="bg-white border border-light-subtle rounded-3 p-4 mb-4 shadow-sm position-relative printing-plan-section">
-              <div className="row g-4 mb-4 bg-light p-3 rounded mx-0">
-                <div className="col-md-6">
+              <div className="row g-4 mb-4 bg-light p-3 rounded mx-0 align-items-center">
+                <div className="col-md-4">
                   <label className="form-label fw-bold small text-primary">{labels.company}</label>
                   <input type="text" className="form-control shadow-none bg-white" disabled value={currentPlan.companyName || currentPlan.companyId?.name || '-'} />
                 </div>
-                <div className="col-md-6">
+                <div className="col-md-4">
                   <label className="form-label fw-bold small text-primary">{labels.brand}</label>
                   <input type="text" className="form-control shadow-none bg-white" disabled value={currentPlan.brandName || currentPlan.brandId?.name || '-'} />
+                </div>
+                <div className="col-md-4">
+                  <label className="form-label fw-bold small text-primary">Sent to Ready To Dispatch</label>
+                  <input type="text" className="form-control shadow-none bg-white fw-bold" disabled value={currentPlan.sentToReadyQty || 0} />
                 </div>
               </div>
 
               <div className="d-flex align-items-center justify-content-between mb-3 mt-2">
                 <h6 className="fw-bold text-muted mb-0">PLAN ENTRIES FOR <span className="text-primary">{currentPlan.plainBottleName || currentPlan.plainBottle || currentPlan.bottleName || 'BOTTLE'}</span></h6>
+                <div className="badge bg-info bg-opacity-10 text-info border border-info border-opacity-25 px-3 py-2 fs-6">
+                  Sent to Ready To Dispatch: {currentPlan.sentToReadyQty || 0}
+                </div>
               </div>
 
               <div className="table-responsive mb-4 printing-plan-view-table">
@@ -163,19 +200,54 @@ export default function ViewPrintingPlan() {
                       <input type="text" className={`form-control form-control-sm shadow-none bg-light text-center fw-bold ${Number(currentPlan.balanceToMake) > 0 ? 'text-danger' : 'text-success'}`} disabled value={currentPlan.balanceToMake ?? '0'} />
                     </td>
                     <td>
-                      <input type="text" className="form-control form-control-sm shadow-none bg-light text-center" disabled value={currentPlan.boxQty || '0'} />
+                      {currentPlan.bottlePerBoxLines
+                        && (currentPlan.bottlePerBoxLines.length > 1 || currentPlan.bottleBreakdown?.some(line => !line.bottlePerBox)) ? (
+                        currentPlan.bottleBreakdown?.length > 0
+                          ? currentPlan.bottleBreakdown.map((line, idx) => (
+                            <div key={idx} className="mb-1 text-center">
+                              {line.bottlePerBox
+                                ? <>
+                                  <div className="small fw-semibold">{line.bottlePerBox}</div>
+                                  <div className="small text-muted text-nowrap" style={{ fontSize: '0.65rem', lineHeight: 1.1 }}>({line.bottleName})</div>
+                                </>
+                                : <div className="small text-danger">Missing Bottle Per Box master ({line.bottleName})</div>}
+                            </div>
+                          ))
+                          : currentPlan.bottlePerBoxLines.map((line, idx) => (
+                            <div key={idx} className="small text-nowrap fw-semibold text-center">{line}</div>
+                          ))
+                      ) : (
+                        <input type="text" className="form-control form-control-sm shadow-none bg-light text-center" disabled value={currentPlan.boxQty || '0'} />
+                      )}
                     </td>
                     <td>
                       <input type="text" className="form-control form-control-sm shadow-none bg-light text-center" disabled value={currentPlan.noOfBoxes || '0'} />
                     </td>
                     <td>
-                      <input type="text" className="form-control form-control-sm shadow-none bg-light text-center" disabled value={currentPlan.readyBoxes || '0'} />
+                      {currentPlan.bottleBreakdown
+                        && (currentPlan.bottleBreakdown.length > 1 || currentPlan.bottleBreakdown.some(line => !line.bottlePerBox)) ? (
+                        <>
+                          {currentPlan.bottleBreakdown.map((line, idx) => (
+                            <div key={idx} className="mb-1">
+                              {line.readyBoxes === null
+                                ? <div className="small text-danger">Missing Bottle Per Box master ({line.bottleName})</div>
+                                : <>
+                                  <div className="small fw-semibold text-center">{line.readyBoxes}</div>
+                                  <div className="small text-muted text-center">Loose: {line.looseQty}</div>
+                                  <div className="small text-muted text-nowrap text-center" style={{ fontSize: '0.65rem', lineHeight: 1.1 }}>({line.bottleName})</div>
+                                </>}
+                            </div>
+                          ))}
+                        </>
+                      ) : (
+                        <input type="text" className="form-control form-control-sm shadow-none bg-light text-center" disabled value={currentPlan.readyBoxes || '0'} />
+                      )}
                     </td>
                     <td>
-                      <input type="text" className="form-control form-control-sm shadow-none bg-light text-center" disabled value={currentPlan.dispatchBalance || '0'} />
-                    </td>
-                    <td>
-                      <input type="text" className="form-control form-control-sm shadow-none bg-light text-center" disabled value={currentPlan.soldQty || '0'} />
+                      <div className="text-center">{renderBottleQtyCell(currentPlan.pendingBreakdown, currentPlan.dispatchPendingQty !== undefined ? currentPlan.dispatchPendingQty : currentPlan.dispatchBalance)}</div>
+                                    </td>
+                                    <td>
+                                        <div className="text-center">{renderBottleQtyCell(currentPlan.soldBreakdown, currentPlan.soldQty)}</div>
                     </td>
                     {(currentPlan.componentHeadersList || []).map((headerName, hIdx) => {
                       const compData = currentPlan.components?.find(c => c.itemType === headerName || c.componentType === headerName);

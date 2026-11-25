@@ -20,7 +20,7 @@ export const parseInvoice = createAsyncThunk(
   async (imageFile, { rejectWithValue }) => {
     try {
       const formData = new FormData();
-      formData.append('image', imageFile);
+      formData.append('images', imageFile);
       const response = await API.post('/invoice-vision/parse', formData);
       return response.data;
     } catch (err) {

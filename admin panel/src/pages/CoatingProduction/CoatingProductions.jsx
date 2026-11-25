@@ -1,5 +1,7 @@
+import { useFinancialYear } from '../../context/FinancialYearContext';
 import { useState, useEffect, useMemo } from 'react';
 import Select from 'react-select';
+import FinancialYearDropdown from '../../components/FinancialYearDropdown';
 import { Link, useSearchParams } from 'react-router-dom';
 import { Can } from '../../context/AbilityContext.js';
 import { useDispatch, useSelector } from 'react-redux';
@@ -48,6 +50,17 @@ const toIsoDate = (date) => {
   return `${y}-${m}-${d}`;
 };
 
+
+function formatFYDisplay(fy) {
+  if (!fy || String(fy).toLowerCase() === 'all') return 'All years';
+  const match = String(fy).match(/(\d{4})/);
+  if (match) {
+    const startYear = parseInt(match[1], 10);
+    return `FY ${startYear}-${startYear + 1}`;
+  }
+  return String(fy);
+}
+
 export default function CoatingProductions() {
   const { unit } = useParams();
   const dispatch = useDispatch();
@@ -56,7 +69,7 @@ export default function CoatingProductions() {
     loading,
     page,
     totalPages,
-    total, searchTerm } = useSelector((state) => state.coatingProductions);
+    total, searchTerm, availableFinancialYears = [] } = useSelector((state) => state.coatingProductions);
 
   const { brands } = useSelector((state) => state.brands);
   const { companies } = useSelector((state) => state.companies);
@@ -72,6 +85,7 @@ export default function CoatingProductions() {
   const [selectedSpec, setSelectedSpec] = useState('');
   const [selectedVariant, setSelectedVariant] = useState('');
   const [selectedShift, setSelectedShift] = useState('');
+    const { selectedFY: financialYear, setFinancialYear } = useFinancialYear();
   // Initialize unit filter from URL param so the correct unit is pre-selected on load
   const [selectedUnit, setSelectedUnit] = useState(unit || '');
 
@@ -108,8 +122,9 @@ export default function CoatingProductions() {
       search,
       startDate,
       endDate,
+      financialYear,
     }));
-  }, [dispatch, urlPage, limit, search, startDate, endDate, selectedCompany, selectedBrand, selectedSpec, selectedVariant, selectedShift, selectedUnit]);
+  }, [dispatch, urlPage, limit, search, startDate, endDate, selectedCompany, selectedBrand, selectedSpec, selectedVariant, selectedShift, selectedUnit, financialYear]);
 
   useEffect(() => {
     dispatch(fetchBrands({ pagination: 'false' }));
@@ -316,6 +331,17 @@ export default function CoatingProductions() {
       <div className="dash-card mb-4">
         <div className="dash-card-body p-3">
           <div className="row g-3 align-items-end productions-filters-panel">
+            <div className="col-12 col-sm-6 col-md-4 col-lg-3">
+              <label className="small text-muted fw-bold mb-1 d-block">Financial Year</label>
+              <FinancialYearDropdown
+                module="coating-production"
+                value={financialYear}
+                onChange={(val) => {
+                  setFinancialYear(val);
+                  setSearchParams({ page: 1 });
+                }}
+              />
+            </div>
             <div className="col-12 col-sm-6 col-md-4 col-lg-3">
               <label className="small text-muted fw-bold mb-1 d-block">From</label>
               <input

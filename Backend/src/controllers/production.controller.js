@@ -119,7 +119,39 @@ const getAllProduction = async (req, res) => {
       startDate,
       endDate,
       pagination = "true",
+      financialYear
     } = req.query;
+
+    const {
+      getFinancialYearRange,
+      getCurrentFinancialYear,
+      getAvailableFinancialYears,
+      parseFinancialYearParam
+    } = require('../utils/financialYear');
+
+    const fyParsed = parseFinancialYearParam(financialYear);
+    if (!fyParsed.isValid) {
+      return res.status(400).json({ success: false, message: fyParsed.message });
+    }
+
+    const fyRange = fyParsed.fyRange;
+    const activeFY = fyParsed.activeFY;
+
+    let effectiveStartStr = null;
+    let effectiveEndStr = null;
+
+    if (fyRange) {
+      effectiveStartStr = fyRange.startDateStr;
+      effectiveEndStr = fyRange.endDateStr;
+    }
+
+    if (startDate) {
+      effectiveStartStr = effectiveStartStr ? (startDate > effectiveStartStr ? startDate : effectiveStartStr) : startDate;
+    }
+
+    if (endDate) {
+      effectiveEndStr = effectiveEndStr ? (endDate < effectiveEndStr ? endDate : effectiveEndStr) : endDate;
+    }
 
     let parsedPage = 1;
     if (page && page !== '') {
@@ -157,24 +189,21 @@ const getAllProduction = async (req, res) => {
       filter.bottleSpecId = bottleSpecId;
     }
 
-    // Single Date Filter
+    // Date Filter (Single date or FY / effective range)
     if (date) {
-      filter.date = date;
-    }
-
-    // Date Range Filter
-    if (startDate || endDate) {
-
+      if ((effectiveStartStr && date < effectiveStartStr) || (effectiveEndStr && date > effectiveEndStr)) {
+        filter.date = "__NO_MATCH__";
+      } else {
+        filter.date = date;
+      }
+    } else if (effectiveStartStr || effectiveEndStr) {
       filter.date = {};
-
-      if (startDate) {
-        filter.date.$gte = startDate;
+      if (effectiveStartStr) {
+        filter.date.$gte = effectiveStartStr;
       }
-
-      if (endDate) {
-        filter.date.$lte = endDate;
+      if (effectiveEndStr) {
+        filter.date.$lte = effectiveEndStr;
       }
-
     }
 
     // ================= DATABASE QUERY =================
@@ -253,6 +282,7 @@ const getAllProduction = async (req, res) => {
     // ================= TOTAL COUNT & PAGINATION =================
 
     const total = productions.length;
+    const availableFYs = await getAvailableFinancialYears('productions');
 
     // No pagination — return all records
     if (pagination === "false") {
@@ -260,6 +290,8 @@ const getAllProduction = async (req, res) => {
         success: true,
         data: productions,
         total,
+        financialYear: activeFY,
+        availableFinancialYears: availableFYs,
       });
     }
 
@@ -273,6 +305,8 @@ const getAllProduction = async (req, res) => {
       page: parsedPage,
       totalPages: Math.ceil(total / parsedLimit),
       total,
+      financialYear: activeFY,
+      availableFinancialYears: availableFYs,
     });
 
   } catch (err) {
@@ -399,10 +433,21 @@ const deleteProduction = async (req, res) => {
 };
 
 
+const getFinancialYears = async (req, res) => {
+  try {
+    const { getFinancialYearsForModule } = require('../utils/financialYear');
+    const data = await getFinancialYearsForModule('production');
+    res.json(data);
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+};
+
 module.exports = {
   addProduction,
   getAllProduction,
   getProductionById,
   updateProduction,
   deleteProduction,
+  getFinancialYears,
 };

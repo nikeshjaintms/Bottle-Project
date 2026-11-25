@@ -44,6 +44,34 @@ const deliveryChallanItemSchema = new mongoose.Schema({
     default: "",
     trim: true,
   },
+  planId: {
+    type: mongoose.Schema.Types.ObjectId,
+    default: null,
+    index: true,
+  },
+  planType: {
+    type: String,
+    enum: ["LacquerPlan", "PrintingPlan", null],
+    default: null,
+  },
+  bottleId: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: "BottlePerBox",
+    default: null,
+  },
+  bottleName: {
+    type: String,
+    default: "",
+    trim: true,
+  },
+  boxes: {
+    type: Number,
+    default: 0,
+  },
+  loose: {
+    type: Number,
+    default: 0,
+  },
   hsn: {
     type: String,
     default: "",
@@ -258,5 +286,8 @@ const deliveryChallanSchema = new mongoose.Schema(
   },
   { timestamps: true }
 );
+
+deliveryChallanSchema.index({ 'items.planId': 1, isDeleted: 1 });
+deliveryChallanSchema.index({ companyId: 1, isDeleted: 1, dispatchDate: -1 });
 
 module.exports = mongoose.model("DeliveryChallan", deliveryChallanSchema);

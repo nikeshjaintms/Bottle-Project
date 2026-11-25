@@ -4,6 +4,13 @@ const summaryController = require("../controllers/summary.controller");
 const { auth } = require("../middleware/auth.middleware");
 const checkAbility = require("../middleware/checkAbility");
 
+// Test endpoint to verify API is working
+router.get("/test", (req, res) => {
+  res.json({ success: true, message: "API is working" });
+});
+
+router.get("/financial-years", auth, checkAbility("read", "summary"), summaryController.getFinancialYears);
+
 // Paginated endpoints for infinite scroll
 router.get("/incoming-paginated", auth, checkAbility("read", "summary"), summaryController.getIncomingPaginated);
 router.get("/dispatch-paginated", auth, checkAbility("read", "summary"), summaryController.getDispatchPaginated);
@@ -22,5 +29,13 @@ router.get("/companies", auth, checkAbility("read", "summary"), summaryControlle
 router.get("/bottles", auth, checkAbility("read", "summary"), summaryController.getSummaryBottles);
 router.get("/overview", auth, checkAbility("read", "summary"), summaryController.getSummaryOverview);
 router.get("/logs", auth, checkAbility("read", "summary"), summaryController.getSummaryLogs);
+
+// Stock Positions endpoints
+router.get("/company/:companyId/bottle/:bottleId/stock-positions", auth, checkAbility("read", "summary"), summaryController.getBottleStockPositions);
+router.post("/company/:companyId/bottle/:bottleId/stock-positions", auth, checkAbility("update", "summary"), summaryController.updateBottleStockPositions);
+router.post("/company/:companyId/stock-positions", auth, checkAbility("update", "summary"), summaryController.updateStockPositions);
+
+// Export Company Summary Excel
+router.get("/company/:companyId/export-excel", auth, checkAbility("read", "summary"), summaryController.exportCompanyExcel);
 
 module.exports = router;

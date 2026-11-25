@@ -7,6 +7,8 @@ const Incoming = require('../models/Incoming');
 const Dispatch = require('../models/Dispatch');
 const Brand = require('../models/Brand');
 const BottleSpec = require('../models/Bottlespecs');
+const OpeningStock = require('../models/OpeningStock');
+const { recomputePlainStock } = require('../utils/stockRecompute');
 const { matchBottleNameFromMaster, normalizeBottleForMatching, levenshteinDistance, getSimilarityScore, normalizeBottle } = require('../utils/bottleMatching');
 
 /**
@@ -283,14 +285,6 @@ const parseTppIncoming = (rowData, rowIndex, allBottles, sheetName = null, sheet
 
     record.isOpeningBalance = false;
 
-    // Bottle identity comes from sheet name (outer) or row text (inner fallback)
-    // sheetBottleId is pre-resolved and passed in; use it directly
-    record.bottleNameRaw = (sheetBottleId && sheetBottleId !== 'MISSING') ? sheetBottleId : (sheetName || bottleNameText || 'MISSING');
-
-    if (!sheetBottleId || sheetBottleId === 'MISSING') {
-        record.errors.push(`Sheet "${sheetName}": bottle not found in master`);
-    }
-
     // CRITICAL: PO fields (poDate, poNo, poOrderQty) are NOT supported in DEFAULT/TPP format
     // They are only for SHRENO imports. Set them explicitly to null.
     record.poDate = null;
@@ -313,9 +307,14 @@ const parseTppIncoming = (rowData, rowIndex, allBottles, sheetName = null, sheet
         record.noOfBox = 0;
         record.qty = 0;
         record.totalQty = !isNaN(parseFloat(totalQty)) ? parseFloat(totalQty) : 0;
+
+        // Keep today's behaviour exactly for OLD STOCK:
+        record.bottleNameRaw = (sheetBottleId && sheetBottleId !== 'MISSING') ? sheetBottleId : (sheetName || 'MISSING');
+        if (!sheetBottleId || sheetBottleId === 'MISSING') {
+            record.errors.push(`Sheet "${sheetName}": bottle not found in master`);
+        }
     } else {
         // Normal challan-based incoming row
-        // Note: bottleNameText in column D is descriptive only, not used for matching
         record.incomingDate = parseDate(date);
         record.challanNo = challanNo || null;
         record.noOfBox = !isNaN(parseFloat(box)) ? parseFloat(box) : 0;
@@ -342,6 +341,43 @@ const parseTppIncoming = (rowData, rowIndex, allBottles, sheetName = null, sheet
 
         if (totalQtyRaw !== null && totalQtyRaw !== undefined && String(totalQtyRaw).trim() !== '' && isNaN(parseFloat(totalQtyRaw))) {
             record.errors.push("INVALID TOTAL QTY");
+        }
+
+        // BOTTLE RESOLUTION:
+        // For each data row, read the bottle name from column D (trim and ignore case and extra spaces, exact name only, no fuzzy matching)
+        // If column D is empty, keep today's behaviour exactly
+        if (bottleNameText) {
+            const rowBottleText = bottleNameText.trim().replace(/\s+/g, ' ');
+            const targetNorm = rowBottleText.toUpperCase();
+
+            // Match against allBottles (plain bottle master for this company)
+            // Exact name only (ignoring case and extra spaces, no fuzzy matching)
+            const matchedBottle = allBottles.find(b => {
+                const pName = String(b.plainBottleName || '').trim().replace(/\s+/g, ' ').toUpperCase();
+                if (pName === targetNorm) return true;
+                const bName = String(b.bottleName || '').trim().replace(/\s+/g, ' ').toUpperCase();
+                if (bName === targetNorm) return true;
+                if (Array.isArray(b.bottleNames)) {
+                    return b.bottleNames.some(alias => String(alias || '').trim().replace(/\s+/g, ' ').toUpperCase() === targetNorm);
+                }
+                return false;
+            });
+
+            if (matchedBottle) {
+                // Exact bottle exists in master
+                record.bottleNameRaw = matchedBottle.plainBottleName || matchedBottle.bottleName || rowBottleText;
+                record.bottleId = matchedBottle._id ? String(matchedBottle._id) : null;
+            } else {
+                // Bottle does not exist in master
+                record.bottleNameRaw = rowBottleText;
+                record.errors.push(`Bottle "${rowBottleText}": bottle not found in master`);
+            }
+        } else {
+            // Column D is empty: keep today's behaviour exactly
+            record.bottleNameRaw = (sheetBottleId && sheetBottleId !== 'MISSING') ? sheetBottleId : (sheetName || 'MISSING');
+            if (!sheetBottleId || sheetBottleId === 'MISSING') {
+                record.errors.push(`Sheet "${sheetName}": bottle not found in master`);
+            }
         }
     }
 
@@ -387,14 +423,6 @@ const parseShrenoIncoming = (rowData, rowIndex, allBottles, sheetName = null, sh
     const isOldStock = description.toUpperCase() === 'OLD STOCK';
     record.isOpeningBalance = isOldStock;
 
-    // Bottle identity comes from sheet name (outer) or row text (inner fallback)
-    // sheetBottleId is pre-resolved and passed in; use it directly
-    record.bottleNameRaw = (sheetBottleId && sheetBottleId !== 'MISSING') ? sheetBottleId : (sheetName || description || 'MISSING');
-
-    if (!sheetBottleId || sheetBottleId === 'MISSING') {
-        record.errors.push(`Sheet "${sheetName}": bottle not found in master`);
-    }
-
     // Validate SR.NO (serial number) - only error if provided and not a number
     if (srNo && isNaN(parseInt(srNo))) {
         record.errors.push("INVALID SR.NO");
@@ -410,9 +438,14 @@ const parseShrenoIncoming = (rowData, rowIndex, allBottles, sheetName = null, sh
         record.noOfBox = 0;
         record.qty = 0;
         record.totalQty = !isNaN(parseFloat(incomingQty)) ? parseFloat(incomingQty) : 0;
+
+        // Keep today's behaviour exactly for OLD STOCK:
+        record.bottleNameRaw = (sheetBottleId && sheetBottleId !== 'MISSING') ? sheetBottleId : (sheetName || 'MISSING');
+        if (!sheetBottleId || sheetBottleId === 'MISSING') {
+            record.errors.push(`Sheet "${sheetName}": bottle not found in master`);
+        }
     } else {
         // Normal challan-based incoming row
-        // Note: description in column E is descriptive text for this record
         record.poDate = parseDate(poDate);
         record.poNo = poNo || null;
         record.poOrderQty = !isNaN(parseFloat(poOrderQty)) ? parseFloat(poOrderQty) : null;
@@ -422,6 +455,36 @@ const parseShrenoIncoming = (rowData, rowIndex, allBottles, sheetName = null, sh
         record.noOfBox = !isNaN(parseFloat(noOfBox)) ? parseFloat(noOfBox) : 0;
         record.qty = !isNaN(parseFloat(qty)) ? parseFloat(qty) : 0;
         record.totalQty = !isNaN(parseFloat(incomingQty)) ? parseFloat(incomingQty) : (record.noOfBox * record.qty);
+
+        // BOTTLE RESOLUTION:
+        if (description) {
+            const rowBottleText = description.trim().replace(/\s+/g, ' ');
+            const targetNorm = rowBottleText.toUpperCase();
+
+            const matchedBottle = allBottles.find(b => {
+                const pName = String(b.plainBottleName || '').trim().replace(/\s+/g, ' ').toUpperCase();
+                if (pName === targetNorm) return true;
+                const bName = String(b.bottleName || '').trim().replace(/\s+/g, ' ').toUpperCase();
+                if (bName === targetNorm) return true;
+                if (Array.isArray(b.bottleNames)) {
+                    return b.bottleNames.some(alias => String(alias || '').trim().replace(/\s+/g, ' ').toUpperCase() === targetNorm);
+                }
+                return false;
+            });
+
+            if (matchedBottle) {
+                record.bottleNameRaw = matchedBottle.plainBottleName || matchedBottle.bottleName || rowBottleText;
+                record.bottleId = matchedBottle._id ? String(matchedBottle._id) : null;
+            } else {
+                record.bottleNameRaw = rowBottleText;
+                record.errors.push(`Bottle "${rowBottleText}": bottle not found in master`);
+            }
+        } else {
+            record.bottleNameRaw = (sheetBottleId && sheetBottleId !== 'MISSING') ? sheetBottleId : (sheetName || 'MISSING');
+            if (!sheetBottleId || sheetBottleId === 'MISSING') {
+                record.errors.push(`Sheet "${sheetName}": bottle not found in master`);
+            }
+        }
 
         // Validation checks for PO fields: optional, only error if provided but invalid
         const poDatRaw = rowData[1];
@@ -466,6 +529,91 @@ const parseShrenoIncoming = (rowData, rowIndex, allBottles, sheetName = null, sh
 /**
  * Import Preview
  */
+
+/**
+ * Parse cell number from Excel value
+ */
+const parseCellNumber = (val) => {
+    if (val === null || val === undefined || val === '') return null;
+    if (typeof val === 'number') return isNaN(val) ? null : val;
+    const cleaned = String(val).replace(/,/g, '').trim();
+    const num = Number(cleaned);
+    return isNaN(num) ? null : num;
+};
+
+/**
+ * Extract 8-line stock position block from an Excel sheet
+ * TPP format: Column D has labels, Column E has values. PLAIN BOTTLE AVL = opening live stock.
+ * SHRENO format: Column M has labels, Column N has values. Opening stock = TOTAL INCOMING - TOTAL DISPATCH.
+ */
+const extractStockPositionBlock = (sheet, sheetFormat = 'DEFAULT') => {
+    if (!sheet) return null;
+    const rows = xlsx.utils.sheet_to_json(sheet, { header: 1, defval: null });
+    const block = {
+        totalDispatch: null,
+        coated: null,
+        readyToDispatch: null,
+        pendingOrders: null,
+        shayonaUse: null,
+        plainBottleAvailable: null,
+        plainRejectionBroken: null,
+        processRejectionBroken: null,
+        totalIncoming: null,
+        cellsUsed: {}
+    };
+
+    let foundAny = false;
+    for (let r = 0; r < rows.length; r++) {
+        const row = rows[r];
+        if (!row || !Array.isArray(row)) continue;
+        for (let c = 0; c < row.length; c++) {
+            const rawText = String(row[c] || '').trim().toUpperCase();
+            if (!rawText) continue;
+
+            let key = null;
+            if (rawText === 'TOTAL DISPATCH') key = 'totalDispatch';
+            else if (rawText === 'COATED') key = 'coated';
+            else if (rawText === 'READY TO DISPATCH') key = 'readyToDispatch';
+            else if (rawText === 'PENDING ORDER' || rawText === 'PENDING ORDERS') key = 'pendingOrders';
+            else if (rawText === 'SHAYONA USE') key = 'shayonaUse';
+            else if (rawText === 'PLAIN BOTTLE AVL' || rawText === 'PLAIN BOTTLE AVAILABLE') key = 'plainBottleAvailable';
+            else if (rawText === 'PLAIN REJECTION/BROKEN' || rawText.includes('PLAIN REJECTION')) key = 'plainRejectionBroken';
+            else if (rawText === 'PROCESS REJECTION/BROKEN' || rawText.includes('PROCESS REJECTION')) key = 'processRejectionBroken';
+            else if (rawText === 'TOTAL INCOMING') key = 'totalIncoming';
+
+            if (key && block[key] === null) {
+                // In both formats the value is immediately in the next column (c + 1)
+                const cellVal = row[c + 1];
+                const parsed = parseCellNumber(cellVal);
+                block[key] = parsed !== null ? parsed : 0;
+                const colLetter = xlsx.utils.encode_col(c + 1);
+                block.cellsUsed[key] = colLetter + (r + 1);
+                foundAny = true;
+            }
+        }
+    }
+
+    let openingQty = null;
+    if (sheetFormat === 'SHRENO') {
+        if (block.plainBottleAvailable !== null && block.plainBottleAvailable > 0) {
+            openingQty = block.plainBottleAvailable;
+        } else if (block.totalIncoming !== null || block.totalDispatch !== null) {
+            openingQty = (block.totalIncoming || 0) - (block.totalDispatch || 0);
+        }
+    } else {
+        if (block.plainBottleAvailable !== null) {
+            openingQty = block.plainBottleAvailable;
+        }
+    }
+
+    return {
+        block,
+        openingQty,
+        foundAny,
+        cellsUsed: block.cellsUsed
+    };
+};
+
 exports.importPreview = async (req, res) => {
 
     try {
@@ -731,71 +879,126 @@ exports.importPreview = async (req, res) => {
             }
 
             if (incomingRecords.length > 0) {
+                // Resolve all candidate bottle names for this sheet
+                const candidateBottleNames = new Set();
+                if (sheetName) candidateBottleNames.add(sheetName.trim());
+                if (sheetBottleId && sheetBottleId !== 'MISSING') candidateBottleNames.add(sheetBottleId.trim());
 
-                
-                // CHECK EXISTING PLANS: For each record, count how many matching records exist in database
-                // This helps users see what duplicates already exist
-                const bottleNameToId = new Map();
-                for (const bottle of allBottles) {
-                    bottleNameToId.set(bottle.bottleName, bottle._id);
+                // Find matching bottle document from allBottles
+                const matchedBottleMaster = allBottles.find(b => 
+                    (b.bottleName && candidateBottleNames.has(b.bottleName)) ||
+                    (b.plainBottleName && candidateBottleNames.has(b.plainBottleName)) ||
+                    (Array.isArray(b.bottleNames) && b.bottleNames.some(alias => candidateBottleNames.has(alias)))
+                );
+
+                if (matchedBottleMaster) {
+                    if (matchedBottleMaster.plainBottleName) candidateBottleNames.add(matchedBottleMaster.plainBottleName);
+                    if (matchedBottleMaster.bottleName) candidateBottleNames.add(matchedBottleMaster.bottleName);
+                    if (Array.isArray(matchedBottleMaster.bottleNames)) {
+                        matchedBottleMaster.bottleNames.forEach(n => { if (n) candidateBottleNames.add(n); });
+                    }
                 }
 
-                let checkedCount = 0;
-                let foundCount = 0;
-                
+                // Also check if any record in incomingRecords has a resolved bottleNameRaw
+                for (const r of incomingRecords) {
+                    if (r.bottleNameRaw && r.bottleNameRaw !== 'MISSING') {
+                        candidateBottleNames.add(r.bottleNameRaw);
+                    }
+                }
+
+                // Collect bottle ObjectIds for querying existing INCOMING records (not lacquer/printing plans)
+                const bottleDocIds = [];
+                if (matchedBottleMaster?._id) bottleDocIds.push(matchedBottleMaster._id);
+                for (const b of allBottles) {
+                    if (candidateBottleNames.has(b.bottleName) || candidateBottleNames.has(b.plainBottleName)) {
+                        if (b._id && !bottleDocIds.some(id => String(id) === String(b._id))) {
+                            bottleDocIds.push(b._id);
+                        }
+                    }
+                }
+
+                const Incoming = require('../models/Incoming');
+                let existingIncomings = [];
+                try {
+                    const incomingQuery = { isDeleted: false };
+                    if (bottleDocIds.length > 0) {
+                        incomingQuery['items.bottleId'] = { $in: bottleDocIds };
+                    }
+                    if (resolvedCompany?._id) {
+                        incomingQuery.billToId = resolvedCompany._id;
+                    }
+                    existingIncomings = await Incoming.find(incomingQuery).lean();
+                } catch (e) {
+                    console.error('[INCOMING IMPORT PREVIEW] Error fetching existing incomings:', e.message);
+                }
+
+                let existingRecordsCount = 0;
+
+                // For each record, check if it ALREADY exists in the Incoming database (duplicate check)
                 for (const record of incomingRecords) {
-                    // Default: no existing plans
                     record.existingPlans = '-';
+                    record.isAlreadyImported = false;
 
-                    // Only check for valid records and non-OLD-STOCK records
                     if (!record.isValid || record.isOpeningBalance) {
-                        record.existingPlans = '-';
                         continue;
                     }
 
-                    // Get bottle ID - use bottle master to get bottleName for plan lookup
-                    const bottleId = bottleNameToId.get(record.bottleNameRaw);
-                    if (!bottleId) {
-                        record.existingPlans = '-';
-                        continue;
+                    let isMatch = false;
+                    const challan = record.challanNo ? String(record.challanNo).trim().toUpperCase() : null;
+                    const recDate = record.incomingDate instanceof Date && !isNaN(record.incomingDate.getTime()) ? record.incomingDate : null;
+                    const recTotal = Number(record.totalQty) || 0;
+                    const recBottleId = record.bottleId ? String(record.bottleId) : (allBottles.find(b => {
+                        const targetNorm = String(record.bottleNameRaw || '').trim().replace(/\s+/g, ' ').toUpperCase();
+                        const pName = String(b.plainBottleName || '').trim().replace(/\s+/g, ' ').toUpperCase();
+                        if (pName === targetNorm) return true;
+                        const bName = String(b.bottleName || '').trim().replace(/\s+/g, ' ').toUpperCase();
+                        if (bName === targetNorm) return true;
+                        if (Array.isArray(b.bottleNames)) {
+                            return b.bottleNames.some(alias => String(alias || '').trim().replace(/\s+/g, ' ').toUpperCase() === targetNorm);
+                        }
+                        return false;
+                    })?._id?.toString() || null);
+
+                    for (const inc of existingIncomings) {
+                        const incChallan = inc.deliveryNumber ? String(inc.deliveryNumber).trim().toUpperCase() : null;
+
+                        const hasMatchingBottle = Array.isArray(inc.items) && inc.items.some(it => {
+                            const itBottle = String(it.bottleId?._id || it.bottleId || '');
+                            return recBottleId && String(recBottleId) === itBottle;
+                        });
+
+                        // Match Rule 1: Same challan / delivery number (when provided) and matching bottle
+                        if (challan && incChallan && challan === incChallan && hasMatchingBottle) {
+                            isMatch = true;
+                            break;
+                        }
+
+                        // Match Rule 2: Same date and matching bottle totalQty
+                        if (recDate && inc.documentDate) {
+                            const incDate = new Date(inc.documentDate);
+                            const sameDay = recDate.getUTCFullYear() === incDate.getUTCFullYear() &&
+                                            recDate.getUTCMonth() === incDate.getUTCMonth() &&
+                                            recDate.getUTCDate() === incDate.getUTCDate();
+                            if (sameDay) {
+                                const hasMatchingItem = Array.isArray(inc.items) && inc.items.some(it => {
+                                    const itBottle = String(it.bottleId?._id || it.bottleId || '');
+                                    const isSameBottle = recBottleId && String(recBottleId) === itBottle;
+                                    return isSameBottle && Number(it.totalQty) === recTotal;
+                                });
+                                if (hasMatchingItem) {
+                                    isMatch = true;
+                                    break;
+                                }
+                            }
+                        }
                     }
 
-                    // Find the bottle name from master for plan lookup
-                    const bottleMaster = allBottles.find(b => b._id?.toString() === bottleId?.toString());
-                    const bottleNameForPlan = bottleMaster ? (bottleMaster.bottleName || bottleMaster.plainBottleName) : record.bottleNameRaw;
-
-                    // Check for existing LACQUER PLANS on the same date - not duplicate incoming!
-                    const planDate = record.incomingDate;
-                    const planStartDate = new Date(planDate);
-                    planStartDate.setHours(0, 0, 0, 0);
-                    const planEndDate = new Date(planDate);
-                    planEndDate.setHours(23, 59, 59, 999);
-
-                    // Count LacquerPlan rows for this bottle on this date
-                    const LacquerPlan = require('../models/LacquerPlan');
-                    const lacquerPlans = await LacquerPlan.countDocuments({
-                        companyId: new mongoose.Types.ObjectId(record.companyId),
-                        bottleName: bottleNameForPlan,
-                        planDate: {
-                            $gte: planStartDate,
-                            $lte: planEndDate
-                        },
-                        isDeleted: false
-                    });
-
-                    // If Lacquer plans exist, show count
-                    if (lacquerPlans > 0) {
-                        record.existingPlans = lacquerPlans.toString();
-                        foundCount++;
-                    } else {
-                        record.existingPlans = '-';
+                    if (isMatch) {
+                        record.isAlreadyImported = true;
+                        record.existingPlans = '1';
+                        existingRecordsCount++;
                     }
-
-                    checkedCount++;
-
                 }
-                
-
 
                 const sheetSummary = {
                     sheetName,
@@ -803,18 +1006,8 @@ exports.importPreview = async (req, res) => {
                     totalRows: incomingRecords.length,
                     validRows: incomingRecords.filter(r => r.isValid).length,
                     invalidRows: incomingRecords.filter(r => !r.isValid).length,
-                    existingPlansCount: incomingRecords.reduce((sum, r) => {
-                        // Count records with existing plans (not "-")
-                        // Only sum up numeric values (actual counts)
-                        if (r.existingPlans && r.existingPlans !== '-') {
-                            const count = parseInt(r.existingPlans);
-                            if (!isNaN(count)) {
-
-                                return sum + count;
-                            }
-                        }
-                        return sum;
-                    }, 0),
+                    existingRecordsCount: existingRecordsCount,
+                    existingPlansCount: existingRecordsCount,
                     detectedFormat: sheetFormat,  // ADD: Format detected from row 1 marker
                     invalidReasons: {},
                     bottleMatchDetails: null,
@@ -889,17 +1082,102 @@ exports.importPreview = async (req, res) => {
 
 
 
+        // Opening stock preview collection
+        const openingStockItems = [];
+        const unmatchedSheets = [];
+        const unreadableSheets = [];
+        const defaultAsOfDate = new Date().toISOString().split('T')[0];
+
+        for (const sheetName of workbook.SheetNames) {
+            const sheet = workbook.Sheets[sheetName];
+            const sheetSummary = allRecords.find(s => s.sheetName === sheetName);
+            const sheetFormat = sheetSummary ? sheetSummary.detectedFormat : 'DEFAULT';
+            const spResult = extractStockPositionBlock(sheet, sheetFormat);
+
+            if (!spResult || !spResult.foundAny) {
+                // If it was a skipped/empty sheet (like Sheet1 or empty), record as unreadable only if it had data
+                if (sheetSummary) {
+                    unreadableSheets.push({ sheetName, reason: 'Stock position block not found' });
+                }
+                continue;
+            }
+
+            // Find matched bottle for this sheet
+            // Sheet's opening stock position belongs to the sheet's master bottle
+            let matchedBottleDoc = null;
+            const sheetMatch = matchBottleNameFromMaster(sheetName, allBottles);
+            if (!sheetMatch.unmatched && sheetMatch.bottleName && sheetMatch.bottleName !== 'MISSING') {
+                matchedBottleDoc = allBottles.find(b => b.bottleName === sheetMatch.bottleName);
+            }
+
+            if (!matchedBottleDoc && sheetSummary && sheetSummary.incomingRecords && sheetSummary.incomingRecords.length > 0) {
+                const firstWithBottle = sheetSummary.incomingRecords.find(r => r.bottleNameRaw && r.bottleNameRaw !== 'MISSING');
+                if (firstWithBottle) {
+                    matchedBottleDoc = allBottles.find(b =>
+                        b.bottleName === firstWithBottle.bottleNameRaw ||
+                        b.plainBottleName === firstWithBottle.bottleNameRaw ||
+                        (Array.isArray(b.bottleNames) && b.bottleNames.includes(firstWithBottle.bottleNameRaw))
+                    );
+                }
+            }
+
+            if (!matchedBottleDoc) {
+                unmatchedSheets.push({
+                    sheetName,
+                    format: sheetFormat,
+                    openingQty: spResult.openingQty,
+                    stockPosition: spResult.block,
+                    reason: 'Sheet does not match any master bottle'
+                });
+                continue;
+            }
+
+            // Check if active OpeningStock already exists
+            const existingActive = resolvedCompany._id ? await OpeningStock.findOne({
+                company: resolvedCompany._id,
+                bottleId: matchedBottleDoc._id,
+                isActive: true
+            }).lean() : null;
+
+            openingStockItems.push({
+                sheetName,
+                bottleId: matchedBottleDoc._id.toString(),
+                bottleName: matchedBottleDoc.bottleName,
+                plainBottleName: matchedBottleDoc.plainBottleName || matchedBottleDoc.bottleName,
+                format: sheetFormat,
+                openingQty: spResult.openingQty,
+                stockPosition: spResult.block,
+                cellsUsed: spResult.cellsUsed,
+                currentActiveOpening: existingActive ? {
+                    _id: existingActive._id.toString(),
+                    qty: existingActive.qty,
+                    asOfDate: existingActive.asOfDate,
+                    createdAt: existingActive.createdAt,
+                    sourceFileName: existingActive.sourceFileName
+                } : null,
+                hasExisting: Boolean(existingActive),
+                replace: !existingActive, // Skipped by default if already has an active record
+                status: existingActive ? 'EXISTS_SKIPPED' : 'READY'
+            });
+        }
+
         return res.status(200).json({
             success: true,
             data: {
                 fileName: req.file.originalname,
                 companyName: resolvedCompany.name,
                 companyId: resolvedCompany._id ? resolvedCompany._id.toString() : null,
-                detectedCompanies: detectedFormatsList.length > 0 ? detectedFormatsList : ['TPP'],  // Summary of detected formats
+                detectedCompanies: detectedFormatsList.length > 0 ? detectedFormatsList : ['TPP'],
                 totalRows: allRecords.reduce((acc, s) => acc + s.totalRows, 0),
                 validRows: allRecords.reduce((acc, s) => acc + s.validRows, 0),
                 invalidRows: allRecords.reduce((acc, s) => acc + s.invalidRows, 0),
-                sheets: allRecords
+                sheets: allRecords,
+                openingStockPreview: {
+                    asOfDate: defaultAsOfDate,
+                    items: openingStockItems,
+                    unmatchedSheets,
+                    unreadableSheets
+                }
             }
         });
     } catch (error) {
@@ -964,11 +1242,23 @@ exports.commitImport = async (req, res) => {
             
             for (const record of validRecords) {
                 if (!bottleNameToId.has(record.bottleNameRaw)) {
-                    const bottle = allBottles.find(b => 
-                        b.bottleName === record.bottleNameRaw ||
-                        b.plainBottleName === record.bottleNameRaw ||
-                        (Array.isArray(b.bottleNames) && b.bottleNames.includes(record.bottleNameRaw))
-                    );
+                    let bottle = null;
+                    if (record.bottleId) {
+                        bottle = allBottles.find(b => String(b._id) === String(record.bottleId));
+                    }
+                    if (!bottle) {
+                        const targetNorm = String(record.bottleNameRaw || '').trim().replace(/\s+/g, ' ').toUpperCase();
+                        bottle = allBottles.find(b => {
+                            const pName = String(b.plainBottleName || '').trim().replace(/\s+/g, ' ').toUpperCase();
+                            if (pName === targetNorm) return true;
+                            const bName = String(b.bottleName || '').trim().replace(/\s+/g, ' ').toUpperCase();
+                            if (bName === targetNorm) return true;
+                            if (Array.isArray(b.bottleNames)) {
+                                return b.bottleNames.some(alias => String(alias || '').trim().replace(/\s+/g, ' ').toUpperCase() === targetNorm);
+                            }
+                            return false;
+                        });
+                    }
                     if (!bottle) {
                         console.warn(`[INCOMING IMPORT COMMIT] Bottle name "${record.bottleNameRaw}" not found in master. Available bottles:`, allBottles.map(b => b.bottleName));
                     }
@@ -1112,6 +1402,62 @@ exports.commitImport = async (req, res) => {
             // stockBulkOps omitted to satisfy Prompt AW requirement
         }
 
+        // --- OPENING STOCK COMMIT ---
+        const openingItems = req.body.openingStockData?.items || req.body.openingStockItems || [];
+        const fileAsOfDate = req.body.openingStockData?.asOfDate || req.body.asOfDate || new Date();
+        let totalOpeningsSaved = 0;
+        let totalOpeningsReplaced = 0;
+        let totalOpeningsSkipped = 0;
+
+        for (const opItem of openingItems) {
+            if (!opItem.bottleId || opItem.openingQty === null || opItem.openingQty === undefined) {
+                continue;
+            }
+
+            const commitCompanyId = req.body.companyId || (sheetsToImport.length > 0 && sheetsToImport[0].incomingRecords?.[0]?.companyId);
+            if (!commitCompanyId) continue;
+
+            const existingActive = await OpeningStock.findOne({
+                company: new mongoose.Types.ObjectId(commitCompanyId),
+                bottleId: new mongoose.Types.ObjectId(opItem.bottleId),
+                isActive: true
+            });
+
+            if (existingActive) {
+                if (opItem.replace === true) {
+                    // Mark old record as replaced / inactive
+                    existingActive.isActive = false;
+                    existingActive.replacedAt = new Date();
+                    existingActive.replacedBy = req.user?._id || null;
+                    await existingActive.save();
+                    totalOpeningsReplaced++;
+                } else {
+                    totalOpeningsSkipped++;
+                    continue; // Skip without overwriting
+                }
+            }
+
+            // Create new active OpeningStock record
+            const newOpening = new OpeningStock({
+                company: new mongoose.Types.ObjectId(commitCompanyId),
+                bottleId: new mongoose.Types.ObjectId(opItem.bottleId),
+                bottleName: opItem.bottleName,
+                canonicalPlainBottle: opItem.plainBottleName || opItem.bottleName,
+                qty: Number(opItem.openingQty) || 0,
+                asOfDate: new Date(fileAsOfDate),
+                sourceFileName: req.body.fileName || 'EXCEL_IMPORT',
+                snapshot: opItem.stockPosition || opItem.snapshot || {},
+                createdBy: req.user?._id || null,
+                isActive: true
+            });
+
+            await newOpening.save();
+            totalOpeningsSaved++;
+
+            // Recompute live plain stock for this bottle immediately
+            await recomputePlainStock(opItem.bottleId, commitCompanyId, req.user?._id, req);
+        }
+
         // Build response message with skip details
         let message = `Imported ${totalIncomingImported} of ${totalValidRecordsInPayload} valid incoming records`;
         if (totalSkipped > 0) {
@@ -1141,3 +1487,9 @@ exports.commitImport = async (req, res) => {
         res.status(500).json({ success: false, message: error.message });
     }
 };
+
+
+// Aliases for incoming import workflow
+exports.previewImportExcel = exports.importPreview;
+exports.commitImportExcel = exports.commitImport;
+exports.extractStockPositionBlock = extractStockPositionBlock;
