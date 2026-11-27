@@ -278,7 +278,8 @@ function buildSourceBottleLines({
 
     // A source has connection lines if it has more than 1 bottle in breakdown,
     // or multiple bottles have stock/incoming/carried usage
-    const isSourceConnected = bBreakdown.length > 1;
+    const isRowConnected = Array.isArray(connectedBottles) && connectedBottles.length > 1;
+    const isSourceConnected = isRowConnected || bBreakdown.length > 1;
     const activeBottles = isSourceConnected
       ? [...bBreakdown]
       : bBreakdown.filter(b => {
@@ -320,7 +321,9 @@ function buildSourceBottleLines({
           boxWeight: Number(b.boxWeight) || null,
           hasMaster: Boolean(Number(b.bottlePerBox) > 0),
           isConnected: true,
-          isDefault
+          isDefault,
+          noTrackingStart: Boolean(b.noTrackingStart),
+          hasTrackingStart: b.hasTrackingStart !== false
         });
       }
     } else {
@@ -346,7 +349,9 @@ function buildSourceBottleLines({
         boxWeight: Number(b0.boxWeight) || null,
         hasMaster: bPerBox ? bPerBox > 0 : true,
         isConnected: false,
-        isDefault
+        isDefault,
+        noTrackingStart: Boolean(src.noTrackingStart),
+        hasTrackingStart: src.hasTrackingStart !== false
       });
     }
   }

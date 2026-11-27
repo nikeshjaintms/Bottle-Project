@@ -1,9 +1,8 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { useNavigate, Link } from 'react-router-dom';
 import { useDispatch, useSelector } from 'react-redux';
 import {
   createDeliveryChallan,
-  fetchNextChallanNo,
 } from '../../../redux/slices/deliveryChallanSlice';
 import { fetchCompanies } from '../../../redux/slices/companySlice';
 import API from '../../../services/api';
@@ -14,7 +13,12 @@ import {
   withTrailingEmptyVariantLine,
   getEffectiveLineAvailability,
   capChallanLineQuantity,
+  buildBottleLinesFromAvailability,
+  updateBottleSubRow,
+  serializeBottleLinesForPayload,
+  getChallanAvailabilityError,
 } from '../challanVariantLines';
+import BottleSubRowsEditor from '../BottleSubRowsEditor';
 
 async function submitChallanWithMaterialCodeConfirmation({ payload, submit, onReject }) {
   let response = await submit(payload);
@@ -49,10 +53,11 @@ export default function AddShernoChallan() {
   const dispatch = useDispatch();
 
   const { companies = [] } = useSelector((state) => state.companies);
-  const { nextNo = '944', loading } = useSelector((state) => state.deliveryChallans);
+  const { loading } = useSelector((state) => state.deliveryChallans);
 
   // Form states
   const [challanNo, setChallanNo] = useState('');
+  const hasEditedChallanNoRef = useRef(false);
   const [challanDate, setChallanDate] = useState(new Date().toISOString().split('T')[0]);
   const [challanTime, setChallanTime] = useState(
     new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: true })
@@ -137,7 +142,15 @@ export default function AddShernoChallan() {
   // Initial loading: Fetch companies, nextNo for sherno, and bottlePerBox master
   useEffect(() => {
     dispatch(fetchCompanies({ pagination: 'false' }));
-    dispatch(fetchNextChallanNo('sherno'));
+
+    let cancelled = false;
+    API.get('/delivery-challan/next-no', { params: { challanType: 'sherno' } })
+      .then((res) => {
+        if (!cancelled && !hasEditedChallanNoRef.current) {
+          setChallanNo(res.data?.nextNo ?? '');
+        }
+      })
+      .catch((err) => console.error('Failed to load next challan number:', err));
 
     // Automatically load Shreno addresses and specs
     handleCompanyChange('6a17d6d3e933dc474615eb92');
@@ -149,6 +162,10 @@ export default function AddShernoChallan() {
         }
       })
       .catch((err) => console.error('Failed to load BottlePerBox master:', err));
+
+    return () => {
+      cancelled = true;
+    };
   }, [dispatch]);
 
   // Auto-detect and ensure SHRENO company is selected
@@ -162,13 +179,6 @@ export default function AddShernoChallan() {
       }
     }
   }, [companies]);
-
-  // Set default challan number
-  useEffect(() => {
-    if (nextNo && !challanNo) {
-      setChallanNo(nextNo);
-    }
-  }, [nextNo]);
 
   // Fetch addresses and bottle specs when company changes
   async function handleCompanyChange(selectedId) {
@@ -359,6 +369,7 @@ export default function AddShernoChallan() {
           targetLine.availableBoxes = d.availableBoxes;
           targetLine.availableLoose = d.availableLoose;
           targetLine.bottleName = d.bottleName;
+          targetLine.bottleLines = buildBottleLinesFromAvailability(d.bottleLines, targetLine.bottleLines) || undefined;
           if (d.bottlePerBox && (!targetLine.unit || targetLine.unit === 1)) {
             targetLine.unit = d.bottlePerBox;
           }
@@ -593,6 +604,7 @@ export default function AddShernoChallan() {
           payloadItems.push({
             bottleSpecId: g.bottleSpecId || undefined,
             plainBottleId: g.plainBottleId || undefined,
+            ...(serializeBottleLinesForPayload(vl) ? { bottleLines: serializeBottleLinesForPayload(vl) } : {}),
             variantId: vl.variantId || undefined,
             title: g.title,
             materialCode: String(vl.materialCode || '').trim(),
@@ -611,6 +623,11 @@ export default function AddShernoChallan() {
 
     if (payloadItems.length === 0) {
       return Swal.fire('Error', 'Please add at least one item description', 'warning');
+    }
+
+    const availErr = getChallanAvailabilityError(specGroups);
+    if (availErr) {
+      return Swal.fire('Stock Limit Exceeded', availErr, 'warning');
     }
 
     const payload = {
@@ -769,7 +786,10 @@ export default function AddShernoChallan() {
                   type="text"
                   className="form-control custom-input-field font-monospace fw-bold"
                   value={challanNo}
-                  onChange={(e) => setChallanNo(e.target.value)}
+                  onChange={(e) => {
+                    hasEditedChallanNoRef.current = true;
+                    setChallanNo(e.target.value);
+                  }}
                   placeholder="e.g. 943"
                   required
                   style={{ borderRadius: 12 }}
@@ -1166,6 +1186,15 @@ export default function AddShernoChallan() {
                         {/* Box Details */}
                         <td>
                           <div className="d-flex flex-column gap-1">
+                            {Array.isArray(line.bottleLines) && line.bottleLines.length > 1 ? (
+                              <BottleSubRowsEditor
+                                bottleLines={line.bottleLines}
+                                onChange={(subIdx, field, val) =>
+                                  setSpecGroups((prev) => updateBottleSubRow(prev, gIdx, lIdx, subIdx, field, val))
+                                }
+                              />
+                            ) : (
+                              <>
                             <div className="d-flex gap-1 align-items-center">
                               <input
                                 type="number"
@@ -1211,6 +1240,8 @@ export default function AddShernoChallan() {
                                 </>
                               );
                             })()}
+                              </>
+                            )}
                             {line.box && (
                               <div
                                 className="font-monospace text-primary fw-bold text-center"
@@ -1231,7 +1262,7 @@ export default function AddShernoChallan() {
                               value={line.unit}
                               onChange={(e) => handleGroupUnitChange(gIdx, e.target.value)}
                               title="BottlePerBox for this plain bottle group"
-                              required
+                              required={Boolean(group.plainBottle || line.description)}
                               style={{ height: 38, fontSize: 13, borderRadius: 8 }}
                             />
                           </td>

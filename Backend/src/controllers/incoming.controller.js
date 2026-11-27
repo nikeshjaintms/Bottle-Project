@@ -11,6 +11,10 @@ const mongoose = require("mongoose");
 
 const normalizeBottleName = (value) => String(value || "").trim().toUpperCase().replace(/\s+/g, " ");
 const normalizeRollOnBottleName = (value) => normalizeBottleName(value).replace(/ROLL\s*ON|ROLL-ON/g, "ROLLON");
+const normalizeVehicleNo = (value) => {
+  if (value === undefined || value === null) return "";
+  return String(value).trim().toUpperCase();
+};
 const bottleCreationLocks = new Map();
 
 const withBottleCreationLock = async (key, operation) => {
@@ -161,27 +165,55 @@ exports.getAllIncoming = async (req, res) => {
       const dateCondition = {};
       if (effectiveFrom) dateCondition.$gte = effectiveFrom;
       if (effectiveTo) dateCondition.$lte = effectiveTo;
-      andClauses.push({ documentDate: dateCondition });
-    }
-
-    let connectedInfo = null;
-    if (bottleName) {
-      connectedInfo = await getConnectedBottleInfo(companyId, bottleName);
-      if (connectedInfo && connectedInfo.bottleIds && connectedInfo.bottleIds.length > 0) {
+      if (!fromDate && !toDate) {
         andClauses.push({
           $or: [
-            { "items.bottleId": { $in: connectedInfo.bottleIds } },
-            { "items.bottleName": { $in: connectedInfo.bottleNames } }
+            { documentDate: dateCondition },
+            { documentDate: null },
+            { documentDate: { $exists: false } }
           ]
         });
       } else {
-        andClauses.push({ "items.bottleId": bottleName });
+        andClauses.push({ documentDate: dateCondition });
+      }
+    }
+
+    let connectedInfo = null;
+    let unmatchedBottleTarget = null;
+    if (bottleName) {
+      if (String(bottleName).startsWith('unmatched_')) {
+        unmatchedBottleTarget = decodeURIComponent(String(bottleName).replace('unmatched_', '')).trim().toLowerCase();
+      } else {
+        connectedInfo = await getConnectedBottleInfo(companyId, bottleName);
+        if (connectedInfo && connectedInfo.bottleIds && connectedInfo.bottleIds.length > 0) {
+          const matchingSpecs = await BottleSpec.find({
+            bottleName: { $in: connectedInfo.bottleNames },
+            isDeleted: { $ne: true }
+          }).select('_id').lean();
+          const allMatchIds = [...connectedInfo.bottleIds, ...matchingSpecs.map(s => s._id)];
+          andClauses.push({
+            $or: [
+              { "items.bottleId": { $in: allMatchIds } },
+              { "items.bottleName": { $in: connectedInfo.bottleNames } }
+            ]
+          });
+        } else {
+          andClauses.push({
+            $or: [
+              { "items.bottleId": bottleName },
+              { "items.bottleName": bottleName }
+            ]
+          });
+        }
       }
     }
 
     if (search) {
+      const searchTrimmed = String(search).trim();
+      const escapedSearch = searchTrimmed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       const searchOr = [
         { deliveryNumber: { $regex: search, $options: "i" } },
+        { vehicleNo: { $regex: escapedSearch, $options: "i" } },
         { "items.bottleName": { $regex: search, $options: "i" } }
       ];
       const BottlePerBox = mongoose.model('BottlePerBox');
@@ -207,15 +239,14 @@ exports.getAllIncoming = async (req, res) => {
 
     const query = andClauses.length === 1 ? andClauses[0] : { $and: andClauses };
 
-    const total = await Incoming.countDocuments(query);
-    const parsedPage = parseInt(page) || 1;
-    const parsedLimit = parseInt(limit) || 10;
+    const parsedPage = Math.max(1, parseInt(page) || 1);
+    const parsedLimit = Math.max(1, parseInt(limit) || 10);
 
     // OLD STOCK Row Calculation (Page 1 only, no challan search, FY active, fromDate <= FY start)
     let oldStockRows = [];
     const isSearchActive = Boolean(search && search.trim());
     const isFromAfterFyStart = fromDate && fyRange && new Date(fromDate).getTime() > fyRange.utcStartDate.getTime();
-    const showOldStock = parsedPage === 1 && !isSearchActive && fyRange && !isFromAfterFyStart && companyId;
+    const showOldStock = parsedPage === 1 && !isSearchActive && fyRange && !isFromAfterFyStart && companyId && !unmatchedBottleTarget;
 
     if (showOldStock) {
       let targetBottles = [];
@@ -308,28 +339,125 @@ exports.getAllIncoming = async (req, res) => {
       isOldStock: { $ne: true }
     };
 
-    if (pagination === "false") {
-      const oldStockDocs = await Incoming.find(oldStockQuery)
+    const [oldStockDocsAll, regularDocsAll, allBottleSpecs, allBottlePerBoxes] = await Promise.all([
+      Incoming.find(oldStockQuery)
         .populate("billToId", "name")
-        .populate("items.bottleId", "plainBottleName bottleName")
-        .lean();
-
-      const regularDocs = await Incoming.find(regularQuery)
+        .lean(),
+      Incoming.find(regularQuery)
         .populate("billToId", "name")
-        .populate("items.bottleId", "plainBottleName bottleName")
         .lean()
-        .sort({ date: -1, createdAt: -1 });
+        .sort({ documentDate: 1, date: 1, createdAt: 1, _id: 1 }),
+      BottleSpec.find({ isDeleted: { $ne: true } }).select('_id bottleName').lean(),
+      BottlePerBox.find({ isDeleted: { $ne: true } }).select('_id bottleName plainBottleName').lean()
+    ]);
 
-      const incomings = [...oldStockDocs, ...regularDocs];
+    const bpbById = new Map(allBottlePerBoxes.map(b => [String(b._id), b]));
+    const specMap = new Map(allBottleSpecs.map(s => [String(s._id), s]));
+    const bpbByName = new Map();
+    for (const b of allBottlePerBoxes) {
+      if (b.bottleName) bpbByName.set(b.bottleName.trim().toLowerCase(), b);
+      if (b.plainBottleName) bpbByName.set(b.plainBottleName.trim().toLowerCase(), b);
+    }
 
-      if (connectedInfo && connectedInfo.bottleIds && connectedInfo.bottleIds.length > 0) {
-        incomings.forEach(inc => {
-          if (inc.items && Array.isArray(inc.items)) {
-            inc.items = inc.items.filter(item => itemMatchesConnectedBottles(item, connectedInfo));
-          }
-        });
+    const resolveIncomingItemBottle = (item) => {
+      if (!item) return null;
+      if (item.bottleId && typeof item.bottleId === 'object' && (item.bottleId.bottleName || item.bottleId.plainBottleName)) {
+        return item;
+      }
+      const refStr = item.bottleId ? String(item.bottleId) : '';
+      if (refStr && bpbById.has(refStr)) {
+        const b = bpbById.get(refStr);
+        return { ...item, bottleId: { _id: b._id, bottleName: b.bottleName, plainBottleName: b.plainBottleName } };
+      }
+      let resolvedName = item.bottleName || '';
+      let resolvedId = refStr;
+      if (specMap.has(refStr)) {
+        resolvedName = specMap.get(refStr).bottleName || resolvedName;
+      }
+      const matchedBpb = resolvedName ? bpbByName.get(resolvedName.trim().toLowerCase()) : null;
+      if (matchedBpb) {
+        return { ...item, bottleId: { _id: matchedBpb._id, bottleName: matchedBpb.bottleName, plainBottleName: matchedBpb.plainBottleName } };
+      }
+      if (resolvedName) {
+        return { ...item, bottleId: { _id: resolvedId || resolvedName, bottleName: resolvedName, plainBottleName: resolvedName } };
+      }
+      if (refStr) {
+        return { ...item, bottleId: { _id: refStr, bottleName: refStr, plainBottleName: refStr } };
+      }
+      return item;
+    };
+
+    const allOrderedDocs = [...oldStockDocsAll, ...regularDocsAll];
+    const searchLower = search ? String(search).trim().toLowerCase() : '';
+    const flatRows = [];
+
+    for (const inc of allOrderedDocs) {
+      const fullItems = (inc.items || []).map(resolveIncomingItemBottle);
+      const docMatchesChallanOrVeh = searchLower && (
+        String(inc.deliveryNumber || '').toLowerCase().includes(searchLower) ||
+        String(inc.vehicleNo || '').toLowerCase().includes(searchLower)
+      );
+
+      if (fullItems.length === 0) {
+        if (!bottleName && (!searchLower || docMatchesChallanOrVeh)) {
+          flatRows.push({ doc: inc, item: null, originalItemIdx: -1, fullItemCount: 0 });
+        }
+        continue;
       }
 
+      fullItems.forEach((item, origIdx) => {
+        if (unmatchedBottleTarget) {
+          const itemBName = String(item.bottleId?.bottleName || item.bottleId?.plainBottleName || item.bottleName || item.bottleId || '').trim().toLowerCase();
+          if (itemBName !== unmatchedBottleTarget) return;
+        } else if (connectedInfo && connectedInfo.bottleIds && connectedInfo.bottleIds.length > 0) {
+          const idMatch = itemMatchesConnectedBottles(item, connectedInfo);
+          const resolvedBName = String(item.bottleId?.bottleName || item.bottleId?.plainBottleName || item.bottleName || '').trim().toLowerCase();
+          const nameMatch = connectedInfo.bottleNames.some(bn => bn && bn.trim().toLowerCase() === resolvedBName);
+          if (!idMatch && !nameMatch) return;
+        } else if (bottleName) {
+          const idStr = String(item.bottleId?._id || item.bottleId || '');
+          const bNameStr = String(item.bottleId?.bottleName || item.bottleId?.plainBottleName || item.bottleName || '').trim().toLowerCase();
+          if (idStr !== String(bottleName) && bNameStr !== String(bottleName).trim().toLowerCase()) return;
+        }
+
+        if (searchLower && !docMatchesChallanOrVeh) {
+          const bNameStr = String(item.bottleId?.bottleName || item.bottleId?.plainBottleName || item.bottleName || '').toLowerCase();
+          if (!bNameStr.includes(searchLower)) return;
+        }
+
+        flatRows.push({
+          doc: inc,
+          item: { ...item, _originalItemIndex: origIdx },
+          originalItemIdx: origIdx,
+          fullItemCount: fullItems.length
+        });
+      });
+    }
+
+    const regroupRows = (rowsSlice) => {
+      const grouped = [];
+      let current = null;
+      for (const entry of rowsSlice) {
+        const docIdStr = String(entry.doc._id);
+        if (!current || String(current._id) !== docIdStr) {
+          current = {
+            ...entry.doc,
+            _fullItemCount: entry.fullItemCount,
+            items: []
+          };
+          grouped.push(current);
+        }
+        if (entry.item) {
+          current.items.push(entry.item);
+        }
+      }
+      return grouped;
+    };
+
+    const total = flatRows.length;
+
+    if (pagination === "false") {
+      const incomings = regroupRows(flatRows);
       const availableFYs = await getAvailableFinancialYears();
       return res.json({
         data: incomings,
@@ -341,44 +469,8 @@ exports.getAllIncoming = async (req, res) => {
     }
 
     const skip = (parsedPage - 1) * parsedLimit;
-    const oldStockCount = await Incoming.countDocuments(oldStockQuery);
-
-    let incomings = [];
-    if (parsedPage === 1) {
-      const oldStockDocs = await Incoming.find(oldStockQuery)
-        .populate("billToId", "name")
-        .populate("items.bottleId", "plainBottleName bottleName")
-        .lean();
-
-      const remainingLimit = Math.max(0, parsedLimit - oldStockDocs.length);
-      const regularDocs = remainingLimit > 0
-        ? await Incoming.find(regularQuery)
-            .populate("billToId", "name")
-            .populate("items.bottleId", "plainBottleName bottleName")
-            .lean()
-            .sort({ date: -1, createdAt: -1 })
-            .limit(remainingLimit)
-        : [];
-
-      incomings = [...oldStockDocs, ...regularDocs];
-    } else {
-      const regularSkip = Math.max(0, skip - oldStockCount);
-      incomings = await Incoming.find(regularQuery)
-        .populate("billToId", "name")
-        .populate("items.bottleId", "plainBottleName bottleName")
-        .lean()
-        .sort({ date: -1, createdAt: -1 })
-        .skip(regularSkip)
-        .limit(parsedLimit);
-    }
-
-    if (connectedInfo && connectedInfo.bottleIds && connectedInfo.bottleIds.length > 0) {
-      incomings.forEach(inc => {
-        if (inc.items && Array.isArray(inc.items)) {
-          inc.items = inc.items.filter(item => itemMatchesConnectedBottles(item, connectedInfo));
-        }
-      });
-    }
+    const pagedSlice = flatRows.slice(skip, skip + parsedLimit);
+    const incomings = regroupRows(pagedSlice);
 
     const availableFYs = await getAvailableFinancialYears();
     res.json({
@@ -386,7 +478,8 @@ exports.getAllIncoming = async (req, res) => {
       oldStockRows,
       total,
       page: parsedPage,
-      totalPages: Math.ceil(total / parsedLimit),
+      limit: parsedLimit,
+      totalPages: Math.max(1, Math.ceil(total / parsedLimit)),
       financialYear: activeFY,
       availableFinancialYears: availableFYs
     });
@@ -424,7 +517,7 @@ exports.getIncomingById = async (req, res) => {
 
 exports.createIncoming = async (req, res) => {
   try {
-    const { date, deliveryNumber, billToId, items: rawItems, poDate, poNo, poOrderQty } = req.body;
+    const { date, deliveryNumber, vehicleNo, billToId, items: rawItems, poDate, poNo, poOrderQty } = req.body;
     
     let items = [];
     if (rawItems) {
@@ -523,6 +616,7 @@ exports.createIncoming = async (req, res) => {
       imageUrls = req.files.map(file => `/uploads/${file.filename}`);
     }
 
+    const normalizedVehicleNo = normalizeVehicleNo(vehicleNo);
     const payload = {
       date: new Date(date),
       documentDate: new Date(date),
@@ -533,6 +627,7 @@ exports.createIncoming = async (req, res) => {
       createdBy: req.user._id
     };
 
+    if (normalizedVehicleNo) payload.vehicleNo = normalizedVehicleNo;
     if (poDate) payload.poDate = new Date(poDate);
     if (poNo) payload.poNo = poNo;
     if (poOrderQty) payload.poOrderQty = Number(poOrderQty);
@@ -767,7 +862,7 @@ exports.reconcileStock = async (req, res) => {
 exports.updateIncoming = async (req, res) => {
   try {
     const { id } = req.params;
-    const { date, deliveryNumber, billToId, items: rawItems, poDate, poNo, poOrderQty } = req.body;
+    const { date, deliveryNumber, vehicleNo, billToId, items: rawItems, poDate, poNo, poOrderQty } = req.body;
     
     let items = [];
     if (rawItems) {
@@ -815,6 +910,11 @@ exports.updateIncoming = async (req, res) => {
     incoming.deliveryNumber = deliveryNumber;
     incoming.billToId = billToId;
     incoming.items = items;
+
+    if (vehicleNo !== undefined) {
+      const normalizedVehicleNo = normalizeVehicleNo(vehicleNo);
+      incoming.vehicleNo = normalizedVehicleNo || undefined;
+    }
     
     if (poDate) incoming.poDate = new Date(poDate);
     if (poNo !== undefined) incoming.poNo = poNo;

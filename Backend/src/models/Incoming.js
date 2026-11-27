@@ -14,6 +14,12 @@ const incomingSchema = new mongoose.Schema(
       // REMOVED unique: true to allow multiple records with null/blank deliveryNumber
       // Duplicate detection is now done via application logic in import handlers
     },
+    vehicleNo: {
+      type: String,
+      required: false,
+      trim: true,
+      uppercase: true,
+    },
     billToId: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "Company",

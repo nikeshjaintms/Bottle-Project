@@ -72,6 +72,41 @@ const deliveryChallanItemSchema = new mongoose.Schema({
     type: Number,
     default: 0,
   },
+  bottleLines: [
+    {
+      bottleId: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: "BottlePerBox",
+        default: null,
+      },
+      bottleName: {
+        type: String,
+        default: "",
+        trim: true,
+      },
+      boxes: {
+        type: Number,
+        default: 0,
+      },
+      loose: {
+        type: Number,
+        default: 0,
+      },
+      bottlePerBox: {
+        type: Number,
+        default: 1,
+      },
+      qty: {
+        type: Number,
+        default: 0,
+      },
+      box: {
+        type: String,
+        default: "",
+        trim: true,
+      },
+    },
+  ],
   hsn: {
     type: String,
     default: "",
@@ -153,6 +188,11 @@ const deliveryChallanSchema = new mongoose.Schema(
       type: String,
       required: true,
       trim: true,
+      index: true,
+    },
+    numberSetAt: {
+      type: Date,
+      default: null,
       index: true,
     },
     challanDate: {

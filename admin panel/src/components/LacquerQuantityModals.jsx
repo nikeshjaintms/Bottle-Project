@@ -463,8 +463,8 @@ export function CoatingQtyModal({ show, plan, onClose, onSave }) {
                             </label>
                           </div>
                           <div className="d-flex align-items-center gap-2 small">
-                            <span className="badge bg-soft-primary text-primary border" title="Available stock for this entry">
-                              Stock: <b>{line.available}</b>
+                            <span className="badge bg-soft-primary text-primary border" title="Available stock after this entry">
+                              Stock: <b>{line.afterStock ?? line.available}</b>
                             </span>
                             <span className="badge bg-light text-dark border" title="Bottle Per Box from master">
                               BPB: <b>{line.bottlePerBox || '-'}</b>

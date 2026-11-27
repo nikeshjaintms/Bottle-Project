@@ -116,7 +116,14 @@ export default function ShrenoIncomingImportModal({ show, onClose, onImportCompl
       setLoading(true);
       try {
         const res = await API.post('/shreno-incoming/import/commit', { 
-          sheetsToImport: previewData.sheets
+          sheetsToImport: previewData.sheets,
+          fileName: file?.name || previewData.fileName,
+          openingStockData: previewData.openingStockPreview
+            ? {
+                asOfDate: previewData.openingStockPreview.asOfDate,
+                items: previewData.openingStockPreview.items || []
+              }
+            : undefined
         });
         if (res.data.success) {
           Swal.fire('Success', `Imported ${res.data.data.incomingImported} SHRENO records.`, 'success');
@@ -356,7 +363,14 @@ export default function ShrenoIncomingImportModal({ show, onClose, onImportCompl
             <tbody>
               {previewData.sheets.map((sheet, idx) => (
                 <tr key={idx}>
-                  <td className="fw-bold">{sheet.sheetName}</td>
+                  <td className="fw-bold">
+                    <div>{sheet.sheetName}</div>
+                    {sheet.matchNotes && sheet.matchNotes.length > 0 && (
+                      <div className="text-info fw-normal small" style={{ fontSize: '11px' }}>
+                        {sheet.matchNotes.join('; ')}
+                      </div>
+                    )}
+                  </td>
                   <td className="text-center">{sheet.totalRows}</td>
                   <td className="text-center text-success fw-bold">{sheet.validRows}</td>
                   <td className="text-center text-danger">{sheet.invalidRows > 0 ? sheet.invalidRows : '-'}</td>

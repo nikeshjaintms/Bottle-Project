@@ -172,10 +172,12 @@ export default function EditVariant() {
   };
 
   const selectedSpec = bottleSpecs.find(s => s._id === formData.bottleSpecId);
-  const selectableBottleSpecs = bottleSpecs.filter(s =>
-    (s.isPrinting === true || s.isCoating !== true || s._id === formData.bottleSpecId) &&
-    ((s.status && s.brandId?.status) || s._id === formData.bottleSpecId)
-  );
+  const selectableBottleSpecs = bottleSpecs
+    .filter(s =>
+      (s.isPrinting === true || s.isCoating !== true || s._id === formData.bottleSpecId) &&
+      ((s.status && s.brandId?.status) || s._id === formData.bottleSpecId)
+    )
+    .sort((a, b) => (a.bottleName || '').localeCompare(b.bottleName || '', undefined, { numeric: true, sensitivity: 'base' }));
 
   return (
     <div className="page-content">

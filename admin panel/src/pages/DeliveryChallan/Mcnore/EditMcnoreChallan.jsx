@@ -14,7 +14,12 @@ import {
   withTrailingEmptyVariantLine,
   getEffectiveLineAvailability,
   capChallanLineQuantity,
+  buildBottleLinesFromAvailability,
+  updateBottleSubRow,
+  serializeBottleLinesForPayload,
+  getChallanAvailabilityError,
 } from '../challanVariantLines';
+import BottleSubRowsEditor from '../BottleSubRowsEditor';
 
 async function submitChallanWithMaterialCodeConfirmation({ payload, submit, onReject }) {
   let response = await submit(payload);
@@ -260,6 +265,13 @@ export default function EditMcnoreChallan() {
               taxableValue: it.taxableValue || '',
               jobWorkRate: it.jobWorkRate || '',
               jobWorkTaxableValue: it.jobWorkTaxableValue || '',
+              bottleLines: Array.isArray(it.bottleLines) && it.bottleLines.length > 0
+                ? it.bottleLines.map((bl) => ({
+                    ...bl,
+                    fullBox: bl.boxes !== undefined && bl.boxes !== null ? String(bl.boxes) : '',
+                    looseQty: bl.loose !== undefined && bl.loose !== null ? String(bl.loose) : '',
+                  }))
+                : undefined,
             });
           }
 
@@ -358,6 +370,7 @@ export default function EditMcnoreChallan() {
           targetLine.availableBoxes = d.availableBoxes;
           targetLine.availableLoose = d.availableLoose;
           targetLine.bottleName = d.bottleName;
+          targetLine.bottleLines = buildBottleLinesFromAvailability(d.bottleLines, targetLine.bottleLines) || undefined;
           if (d.bottlePerBox && (!targetLine.unit || targetLine.unit === 1)) {
             targetLine.unit = d.bottlePerBox;
           }
@@ -699,6 +712,7 @@ export default function EditMcnoreChallan() {
             taxableValue: Number(vl.taxableValue) || 0,
             jobWorkRate: Number(vl.jobWorkRate) || 0,
             jobWorkTaxableValue: Number(vl.jobWorkTaxableValue) || 0,
+            ...(serializeBottleLinesForPayload(vl) ? { bottleLines: serializeBottleLinesForPayload(vl) } : {}),
           });
         }
       });
@@ -706,6 +720,11 @@ export default function EditMcnoreChallan() {
 
     if (payloadItems.length === 0) {
       return Swal.fire('Error', 'Please add at least one item description', 'warning');
+    }
+
+    const availErr = getChallanAvailabilityError(specGroups);
+    if (availErr) {
+      return Swal.fire('Stock Limit Exceeded', availErr, 'warning');
     }
 
     const payload = {
@@ -1351,6 +1370,15 @@ export default function EditMcnoreChallan() {
                                 />
                               </td>
                               <td data-label="Boxes Calculation">
+                                {Array.isArray(vl.bottleLines) && vl.bottleLines.length > 1 ? (
+                                  <BottleSubRowsEditor
+                                    bottleLines={vl.bottleLines}
+                                    onChange={(subIdx, field, val) =>
+                                      setSpecGroups((prev) => updateBottleSubRow(prev, grpIdx, lineIdx, subIdx, field, val))
+                                    }
+                                  />
+                                ) : (
+                                  <>
                                 <div
                                   className="mcnore-box-calculation"
                                   style={{
@@ -1404,6 +1432,8 @@ export default function EditMcnoreChallan() {
                                     </>
                                   );
                                 })()}
+                                  </>
+                                )}
                               </td>
                               {lineIdx === 0 && (
                                 <td data-label="BottlePerBox" rowSpan={variantLines.length}>
@@ -1652,7 +1682,7 @@ export default function EditMcnoreChallan() {
 
         {/* Actions Bar */}
         <div className="d-flex gap-2 mt-4 user-form-actions border-top pt-4 mb-5">
-          <button type="submit" className="btn-accent px-5 py-3 flex-grow-1" disabled={loading || hasLineAvailabilityError}>
+          <button type="submit" className="btn-accent px-5 py-3 flex-grow-1" disabled={loading}>
             {loading ? (
               <>
                 <span className="spinner-border spinner-border-sm me-2" />

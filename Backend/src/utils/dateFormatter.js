@@ -36,7 +36,7 @@ function formatDateDDMMYYYY(d) {
   return `${day}/${month}/${year}`;
 }
 
-export {
+module.exports = {
   formatDateDDMMYY,
   formatDateDDMMYYYY
 };

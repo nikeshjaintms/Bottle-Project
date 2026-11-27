@@ -1,9 +1,8 @@
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo, useRef } from 'react';
 import { useNavigate, Link } from 'react-router-dom';
 import { useDispatch, useSelector } from 'react-redux';
 import {
   createDeliveryChallan,
-  fetchNextChallanNo,
 } from '../../../redux/slices/deliveryChallanSlice';
 import { fetchCompanies } from '../../../redux/slices/companySlice';
 import API from '../../../services/api';
@@ -14,7 +13,12 @@ import {
   withTrailingEmptyVariantLine,
   getEffectiveLineAvailability,
   capChallanLineQuantity,
+  buildBottleLinesFromAvailability,
+  updateBottleSubRow,
+  serializeBottleLinesForPayload,
+  getChallanAvailabilityError,
 } from '../challanVariantLines';
+import BottleSubRowsEditor from '../BottleSubRowsEditor';
 
 async function submitChallanWithMaterialCodeConfirmation({ payload, submit, onReject }) {
   let response = await submit(payload);
@@ -49,13 +53,14 @@ export default function AddMcnoreChallan() {
   const dispatch = useDispatch();
 
   const { companies = [] } = useSelector((state) => state.companies);
-  const { nextNo = '955', loading } = useSelector((state) => state.deliveryChallans);
+  const { loading } = useSelector((state) => state.deliveryChallans);
 
   // Mode: 'without_po' or 'with_po' (Default to 'with_po' as per Mcnore standard)
   const [poMode, setPoMode] = useState('with_po');
 
   // Form states
   const [challanNo, setChallanNo] = useState('');
+  const hasEditedChallanNoRef = useRef(false);
   const [challanDate, setChallanDate] = useState(new Date().toISOString().split('T')[0]);
   const [challanTime, setChallanTime] = useState(
     new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: true })
@@ -151,7 +156,15 @@ export default function AddMcnoreChallan() {
   // Initial Load: Companies, Next DC No for Mcnore, BottlePerBox
   useEffect(() => {
     dispatch(fetchCompanies({ pagination: 'false' }));
-    dispatch(fetchNextChallanNo('mcnore'));
+
+    let cancelled = false;
+    API.get('/delivery-challan/next-no', { params: { challanType: 'mcnore' } })
+      .then((res) => {
+        if (!cancelled && !hasEditedChallanNoRef.current) {
+          setChallanNo(res.data?.nextNo ?? '');
+        }
+      })
+      .catch((err) => console.error('Failed to load next challan number:', err));
 
     API.get('/bottle-per-box', { params: { pagination: 'false' } })
       .then((res) => {
@@ -160,14 +173,11 @@ export default function AddMcnoreChallan() {
         }
       })
       .catch((err) => console.error('Failed to load BottlePerBox master:', err));
-  }, [dispatch]);
 
-  // Set default challan number
-  useEffect(() => {
-    if (nextNo && !challanNo) {
-      setChallanNo(nextNo);
-    }
-  }, [nextNo]);
+    return () => {
+      cancelled = true;
+    };
+  }, [dispatch]);
 
   // Auto-detect and select Mcnore company on load
   useEffect(() => {
@@ -315,6 +325,7 @@ export default function AddMcnoreChallan() {
           targetLine.availableBoxes = d.availableBoxes;
           targetLine.availableLoose = d.availableLoose;
           targetLine.bottleName = d.bottleName;
+          targetLine.bottleLines = buildBottleLinesFromAvailability(d.bottleLines, targetLine.bottleLines) || undefined;
           if (d.bottlePerBox && (!targetLine.unit || targetLine.unit === 1)) {
             targetLine.unit = d.bottlePerBox;
           }
@@ -648,6 +659,7 @@ export default function AddMcnoreChallan() {
           payloadItems.push({
             title: g.title,
             plainBottleId: g.plainBottleId || null,
+            ...(serializeBottleLinesForPayload(vl) ? { bottleLines: serializeBottleLinesForPayload(vl) } : {}),
             hsn: g.hsn || (poMode === 'with_po' ? '70109000' : '7010'),
             materialCode: String(vl.materialCode || '').trim(),
             variantId: vl.variantId || null,
@@ -669,6 +681,11 @@ export default function AddMcnoreChallan() {
 
     if (payloadItems.length === 0) {
       return Swal.fire('Error', 'Please add at least one item description', 'warning');
+    }
+
+    const availErr = getChallanAvailabilityError(specGroups);
+    if (availErr) {
+      return Swal.fire('Stock Limit Exceeded', availErr, 'warning');
     }
 
     const payload = {
@@ -999,7 +1016,10 @@ export default function AddMcnoreChallan() {
                   type="text"
                   className="form-control form-control-sm shadow-none fw-bold"
                   value={challanNo}
-                  onChange={(e) => setChallanNo(e.target.value)}
+                  onChange={(e) => {
+                    hasEditedChallanNoRef.current = true;
+                    setChallanNo(e.target.value);
+                  }}
                   placeholder="e.g. 955"
                   required
                 />
@@ -1394,6 +1414,15 @@ export default function AddMcnoreChallan() {
                                 />
                               </td>
                               <td data-label="Boxes Calculation">
+                                {Array.isArray(vl.bottleLines) && vl.bottleLines.length > 1 ? (
+                                  <BottleSubRowsEditor
+                                    bottleLines={vl.bottleLines}
+                                    onChange={(subIdx, field, val) =>
+                                      setSpecGroups((prev) => updateBottleSubRow(prev, grpIdx, lineIdx, subIdx, field, val))
+                                    }
+                                  />
+                                ) : (
+                                  <>
                                 <div
                                   className="mcnore-box-calculation"
                                   style={{
@@ -1447,6 +1476,8 @@ export default function AddMcnoreChallan() {
                                     </>
                                   );
                                 })()}
+                                  </>
+                                )}
                               </td>
                               {lineIdx === 0 && (
                                 <td data-label="BottlePerBox" rowSpan={variantLines.length}>
@@ -1702,7 +1733,7 @@ export default function AddMcnoreChallan() {
 
         {/* Actions Bar */}
         <div className="d-flex gap-2 mt-4 user-form-actions border-top pt-4 mb-5">
-          <button type="submit" className="btn-accent px-5 py-3 flex-grow-1" disabled={loading || hasLineAvailabilityError}>
+          <button type="submit" className="btn-accent px-5 py-3 flex-grow-1" disabled={loading}>
             {loading ? (
               <>
                 <span className="spinner-border spinner-border-sm me-2" />

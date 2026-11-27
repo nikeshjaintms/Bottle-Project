@@ -14,6 +14,7 @@ exports.parseChallan = async (req, res) => {
 
     let finalData = {
       deliveryNumber: null,
+      vehicleNo: null,
       documentDate: null,
       billToId: null,
       billToName: null,
@@ -53,6 +54,7 @@ exports.parseChallan = async (req, res) => {
       const parsedData = parseChallanData(ocrResult, companies, bottlePerBoxes);
 
       if (parsedData.deliveryNumber && !finalData.deliveryNumber) finalData.deliveryNumber = parsedData.deliveryNumber;
+      if (parsedData.vehicleNo && !finalData.vehicleNo) finalData.vehicleNo = parsedData.vehicleNo;
       if (parsedData.documentDate && !finalData.documentDate) finalData.documentDate = parsedData.documentDate;
       if (parsedData.billToId && !finalData.billToId) finalData.billToId = parsedData.billToId;
       if (parsedData.billToName && !finalData.billToName) finalData.billToName = parsedData.billToName;

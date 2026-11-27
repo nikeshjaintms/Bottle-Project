@@ -27,7 +27,7 @@ export default function ShrenoIncomingList() {
 
   const [searchTerm, setSearchTerm] = useState('');
   const [selectedBottleId, setSelectedBottleId] = useState('');
-  const [itemsPerPage, setItemsPerPage] = useState(10);
+  const itemsPerPage = 10;
   const [showImportModal, setShowImportModal] = useState(false);
   const [bottleOptions, setBottleOptions] = useState([]);
   const [initializedDefaultBottle, setInitializedDefaultBottle] = useState(false);
@@ -124,8 +124,8 @@ export default function ShrenoIncomingList() {
 
   const filteredIncomings = sortedIncomings;
 
-  // Calculate pagination
-  const filteredTotalPages = Math.ceil((filteredIncomings?.length || 0) / itemsPerPage);
+  const backendTotal = Number(total) || 0;
+  const backendTotalPages = Math.max(1, Number(totalPages) || Math.ceil(backendTotal / itemsPerPage));
   
   const handlePageChange = (newPage) => {
     setSearchParams({ page: newPage });
@@ -145,7 +145,7 @@ export default function ShrenoIncomingList() {
           if (!res.error) {
             Swal.fire('Deleted!', 'Record removed.', 'success');
             window.dispatchEvent(new CustomEvent('financialYearsRefresh'));
-            dispatch(fetchShrenoIncoming({ page: currentPage, limit: itemsPerPage, search: searchTerm }));
+            dispatch(fetchShrenoIncoming({ page: currentPage, limit: itemsPerPage, search: searchTerm, bottleId: selectedBottleId || undefined, financialYear }));
           } else {
             Swal.fire('Error!', res.payload || 'Failed to delete.', 'error');
           }
@@ -181,7 +181,7 @@ export default function ShrenoIncomingList() {
           }));
           await api.put(`/shreno-incoming/${inc._id}`, { items: formattedItems });
           Swal.fire('Removed!', 'Item removed from challan.', 'success');
-          dispatch(fetchShrenoIncoming({ page: currentPage, limit: itemsPerPage, search: searchTerm }));
+          dispatch(fetchShrenoIncoming({ page: currentPage, limit: itemsPerPage, search: searchTerm, bottleId: selectedBottleId || undefined, financialYear }));
         } catch (error) {
            Swal.fire('Error!', error.response?.data?.message || 'Failed to remove item.', 'error');
         }
@@ -223,26 +223,15 @@ export default function ShrenoIncomingList() {
         show={showImportModal} 
         onClose={() => setShowImportModal(false)}
         onImportComplete={() => {
-          dispatch(fetchShrenoIncoming({ page: currentPage, limit: itemsPerPage, search: searchTerm }));
+          dispatch(fetchShrenoIncoming({ page: 1, limit: itemsPerPage, search: searchTerm, bottleId: selectedBottleId || undefined, financialYear }));
+          setSearchParams({ page: 1 });
         }}
       />
 
       <div className="dash-card border-0 shadow-sm">
         <div className="dash-card-header d-flex align-items-center justify-content-between p-3 border-bottom bg-white companies-dash-toolbar">
           <div className="d-flex align-items-center gap-2 text-muted small fw-500">
-            <span>Show</span>
-            <select
-              className="form-select form-select-sm shadow-none border-light-subtle bg-light"
-              style={{ width: 70, borderRadius: 8, cursor: 'pointer' }}
-              value={itemsPerPage}
-              onChange={(e) => setItemsPerPage(Number(e.target.value))}
-            >
-              <option value={10}>10</option>
-              <option value={25}>25</option>
-              <option value={50}>50</option>
-              <option value={100}>100</option>
-            </select>
-            <span>entries</span>
+            <span>Showing 10 rows per page</span>
           </div>
 
           <div className="d-flex align-items-center gap-3">
@@ -505,7 +494,7 @@ export default function ShrenoIncomingList() {
 
           <div className="dash-card-footer d-flex align-items-center justify-content-between p-3 border-top bg-white companies-dash-footer">
             <div className="text-muted small fw-500">
-            Showing <b>{filteredIncomings && filteredIncomings.length === 0 ? 0 : (currentPage - 1) * itemsPerPage + 1}</b> to <b>{Math.min(currentPage * itemsPerPage, filteredIncomings?.length || 0)}</b> of <b>{filteredIncomings?.length || 0}</b> entries
+            Showing <b>{backendTotal === 0 ? 0 : (currentPage - 1) * itemsPerPage + 1}</b> to <b>{Math.min(currentPage * itemsPerPage, backendTotal)}</b> of <b>{backendTotal}</b> entries
           </div>
 
           <div className="d-flex align-items-center gap-2 flex-wrap justify-content-center">
@@ -524,9 +513,9 @@ export default function ShrenoIncomingList() {
               const right = currentPage + delta;
               pages.push(1);
               if (left > 2) pages.push('...');
-              for (let i = Math.max(2, left); i <= Math.min(filteredTotalPages - 1, right); i++) pages.push(i);
-              if (right < filteredTotalPages - 1) pages.push('...');
-              if (filteredTotalPages > 1) pages.push(filteredTotalPages);
+              for (let i = Math.max(2, left); i <= Math.min(backendTotalPages - 1, right); i++) pages.push(i);
+              if (right < backendTotalPages - 1) pages.push('...');
+              if (backendTotalPages > 1) pages.push(backendTotalPages);
               return pages.map((p, idx) =>
                 p === '...'
                   ? <span key={`e-${idx}`} className="px-1 text-muted" style={{ fontSize: 13 }}>…</span>
@@ -536,8 +525,8 @@ export default function ShrenoIncomingList() {
 
             <button
               className="btn btn-sm btn-light"
-              disabled={currentPage === filteredTotalPages || filteredTotalPages === 0}
-              onClick={() => { if (currentPage < filteredTotalPages) handlePageChange(currentPage + 1); }}
+              disabled={currentPage === backendTotalPages || backendTotal === 0}
+              onClick={() => { if (currentPage < backendTotalPages) handlePageChange(currentPage + 1); }}
             >
               Next
             </button>

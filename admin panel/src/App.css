@@ -1226,7 +1226,7 @@
   flex-direction: column;
   overflow: hidden;
   min-height: 350px;
-  max-height: 600px;
+  max-height: none;
 }
 
 .summary-stock-position {
@@ -1301,20 +1301,11 @@
 
 .summary-table-scroll {
   flex: 1 1 auto;
-  overflow-y: auto;
   overflow-x: auto;
+  overflow-y: auto;
+  max-height: 360px;
   position: relative;
   min-height: 0;
-  max-height: 440px;
-  scrollbar-gutter: stable;
-}
-
-.summary-table-scroll.dispatch-table-scroll {
-  max-height: 475px;
-}
-
-.summary-table-scroll.shreno-dispatch-table-scroll {
-  max-height: 440px;
 }
 
 .summary-table {
@@ -1528,13 +1519,12 @@
 
   .summary-block-card {
     min-height: 0;
-    max-height: 460px;
   }
 
   .summary-table-scroll,
   .summary-table-scroll.dispatch-table-scroll,
   .summary-table-scroll.shreno-dispatch-table-scroll {
-    max-height: 370px;
+    max-height: 360px;
   }
 
   .overview-table-wrapper {
@@ -1636,7 +1626,7 @@
   }
 
   .summary-block-card {
-    max-height: 420px;
+    max-height: none;
   }
 
   .summary-block-card .block-header {
@@ -1656,7 +1646,7 @@
   .summary-table-scroll,
   .summary-table-scroll.dispatch-table-scroll,
   .summary-table-scroll.shreno-dispatch-table-scroll {
-    max-height: 330px;
+    max-height: 360px;
   }
 
   .summary-table {

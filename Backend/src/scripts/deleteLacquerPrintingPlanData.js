@@ -5,8 +5,6 @@ require("dotenv").config({ path: path.join(__dirname, "../../.env") });
 const LacquerPlan = require("../models/LacquerPlan");
 const PrintingPlan = require("../models/PrintingPlan");
 const PrintingPlanComponent = require("../models/PrintingPlanComponent");
-const Production = require("../models/Production");
-const CoatingProduction = require("../models/CoatingProduction");
 const ReadyToDispatch = require("../models/ReadyToDispatch");
 
 async function deleteAllData() {
@@ -33,18 +31,6 @@ async function deleteAllData() {
       `✓ Deleted ${printingPlanComponentResult.deletedCount} records from PrintingPlanComponent collection`
     );
 
-    // Delete all Production records
-    const productionResult = await Production.deleteMany({});
-    console.log(
-      `✓ Deleted ${productionResult.deletedCount} records from Production collection`
-    );
-
-    // Delete all CoatingProduction records
-    const coatingProductionResult = await CoatingProduction.deleteMany({});
-    console.log(
-      `✓ Deleted ${coatingProductionResult.deletedCount} records from CoatingProduction collection`
-    );
-
     // Delete all ReadyToDispatch records
     const readyToDispatchResult = await ReadyToDispatch.deleteMany({});
     console.log(
@@ -56,8 +42,6 @@ async function deleteAllData() {
     console.log(`  - LacquerPlan: ${lacquerPlanResult.deletedCount}`);
     console.log(`  - PrintingPlan: ${printingPlanResult.deletedCount}`);
     console.log(`  - PrintingPlanComponent: ${printingPlanComponentResult.deletedCount}`);
-    console.log(`  - Production: ${productionResult.deletedCount}`);
-    console.log(`  - CoatingProduction: ${coatingProductionResult.deletedCount}`);
     console.log(`  - ReadyToDispatch: ${readyToDispatchResult.deletedCount}`);
 
     await mongoose.connection.close();

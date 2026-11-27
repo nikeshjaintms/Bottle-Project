@@ -38,7 +38,7 @@ export default function DispatchList() {
   const [dateTo, setDateTo] = useState('');
   const [bottleFilter, setBottleFilter] = useState('');
     const { selectedFY: financialYear, setFinancialYear } = useFinancialYear();
-  const [itemsPerPage, setItemsPerPage] = useState(10);
+  const itemsPerPage = 10;
   const [showImportModal, setShowImportModal] = useState(false);
 
   const { companyId } = useParams();
@@ -76,29 +76,35 @@ export default function DispatchList() {
   // Fetch bottle options from API instead of from page data
   const [bottleOptions, setBottleOptions] = useState([]);
 
-  useEffect(() => {
-    if (companyId) {
-      api.get('/dispatch/bottle-options', { params: { companyId } })
-        .then(res => {
-          const options = res.data.data || [];
+  const loadBottleOptions = useCallback(() => {
+    if (!companyId) return;
+    api.get('/dispatch/bottle-options', { params: { companyId } })
+      .then(res => {
+        const options = res.data.data || [];
+        const unmappedCount = Number(res.data.unmappedCount) || 0;
 
-          // Build options array with real plain bottles only (no Unmapped)
-          const allOptions = options
-            .map(b => ({ value: b.name, label: b.name }))
-            .sort((a, b) => a.label.localeCompare(b.label, undefined, { numeric: true, sensitivity: 'base' }));
+        const allOptions = options
+          .map(b => ({ value: b.name, label: b.name }))
+          .sort((a, b) => a.label.localeCompare(b.label, undefined, { numeric: true, sensitivity: 'base' }));
 
-          setBottleOptions(allOptions);
-          // Automatically select the first bottle in ascending order
-          setBottleFilter(prev => {
-            if (prev && allOptions.some(opt => opt.value === prev)) {
-              return prev;
-            }
-            return allOptions.length > 0 ? allOptions[0].value : '';
-          });
-        })
-        .catch(err => console.error('Error fetching bottle options:', err));
-    }
+        if (unmappedCount > 0) {
+          allOptions.push({ value: 'Unmapped', label: `Unmapped (${unmappedCount})` });
+        }
+
+        setBottleOptions(allOptions);
+        setBottleFilter(prev => {
+          if (prev && allOptions.some(opt => opt.value === prev)) {
+            return prev;
+          }
+          return allOptions.length > 0 ? allOptions[0].value : '';
+        });
+      })
+      .catch(err => console.error('Error fetching bottle options:', err));
   }, [companyId]);
+
+  useEffect(() => {
+    loadBottleOptions();
+  }, [loadBottleOptions]);
 
   // Fetch data with proper pagination
   useEffect(() => {
@@ -123,21 +129,11 @@ export default function DispatchList() {
     });
   };
 
-  const handlePageSizeChange = (newSize) => {
-    setItemsPerPage(newSize);
-    setSearchParams(prev => {
-      const params = new URLSearchParams(prev);
-      params.set('page', '1');
-      return params;
-    });
-  };
-
   const handleReset = () => {
     setSearchTerm('');
     setDateFrom('');
     setDateTo('');
     setBottleFilter(bottleOptions.length > 0 ? bottleOptions[0].value : '');
-    setItemsPerPage(10);
     setSearchParams({ page: '1' });
   };
 
@@ -202,6 +198,7 @@ export default function DispatchList() {
             dateTo,
             companyId,
             plainBottleName: bottleFilter,
+            financialYear,
             pagination: 'true'
           }));
         }
@@ -237,6 +234,7 @@ export default function DispatchList() {
           dateTo,
           companyId,
           plainBottleName: bottleFilter,
+          financialYear,
           pagination: 'false'
         }
       });
@@ -470,21 +468,8 @@ export default function DispatchList() {
                 />
               </div>
             )}
-            {/* Page size selector */}
             <div className="d-flex align-items-center gap-2">
-              <label className="small text-muted fw-bold mb-0">Show</label>
-              <select
-                className="form-select form-select-sm"
-                style={{ width: 80 }}
-                value={itemsPerPage}
-                onChange={(e) => handlePageSizeChange(parseInt(e.target.value))}
-              >
-                <option value={10}>10</option>
-                <option value={25}>25</option>
-                <option value={50}>50</option>
-                <option value={100}>100</option>
-              </select>
-              <span className="small text-muted fw-bold">entries</span>
+              <span className="small text-muted fw-bold mb-0">Showing 10 rows per page</span>
             </div>
           </div>
         </div>
@@ -526,7 +511,7 @@ export default function DispatchList() {
                     {(() => {
                       const startingIndex = (currentPage - 1) * itemsPerPage;
                       const rows = [];
-                      let rowCount = 0;
+                      let rowCount = startingIndex;
 
                       dispatches.forEach((dispatchItem, idx) => {
                         const displayItems = dispatchItem.items || [];
@@ -647,7 +632,7 @@ export default function DispatchList() {
                                           row.item._id,
                                           dispatchItem.gatePassNo,
                                           row.item.plainBottleName || row.item.productName || 'this bottle',
-                                          rowIdxInGroup === groupRows.length - 1
+                                          (dispatchItem._fullItemCount || groupRows.length) === 1
                                         )}
                                         className="btn btn-sm btn-outline-danger border-0 rounded-3 shadow-none p-2"
                                         title="Delete this bottle row"
@@ -722,6 +707,7 @@ export default function DispatchList() {
         companyId={companyId}
         onClose={() => setShowImportModal(false)}
         onImportComplete={() => {
+          loadBottleOptions();
           dispatch(fetchDispatch({
             page: 1,
             limit: itemsPerPage,
@@ -730,6 +716,7 @@ export default function DispatchList() {
             dateTo,
             companyId,
             plainBottleName: bottleFilter,
+            financialYear,
             pagination: "true"
           }));
           setSearchParams({ page: '1' });

@@ -35,6 +35,7 @@ import { useDispatch, useSelector } from 'react-redux';
 import { useNavigate, useParams } from 'react-router-dom';
 import { fetchLacquerPlanById, clearCurrentPlan } from '../../redux/slices/lacquerPlanSlice';
 import { useLacquerPlanLanguage } from '../../hooks/useLacquerPlanLanguage';
+import { hasPositiveLooseQty, formatLooseText } from '../../utils/planQuantityUtils';
 
 function formatDateTime(dateStr) {
   if (!dateStr) return '-';
@@ -84,18 +85,23 @@ export default function ViewLacquerPlan() {
     if (totalPieces === 0 && breakdown.length <= 1) {
       return 0;
     }
+    const showBottleDetails = breakdown.length > 1;
     return (
       <>
         {breakdown.map((item, idx) => (
           <div key={idx} className="mb-1 text-center">
             <div className="small fw-semibold">{item.boxes}</div>
-            <div className="small text-muted">Loose: {item.loose}</div>
-            {item.bottleName && (
+            {hasPositiveLooseQty(item.loose) && (
+              <div className="small text-muted text-nowrap">{formatLooseText(item.loose)}</div>
+            )}
+            {showBottleDetails && item.bottleName && (
               <div className="small text-muted text-nowrap" style={{ fontSize: '0.65rem', lineHeight: 1.1 }}>
                 ({item.bottleName})
               </div>
             )}
-            <div className="small text-muted" style={{ fontSize: '0.65rem' }}>{item.pieces} pcs</div>
+            {showBottleDetails && (
+              <div className="small text-muted" style={{ fontSize: '0.65rem' }}>{item.pieces} pcs</div>
+            )}
           </div>
         ))}
       </>
@@ -223,7 +229,7 @@ export default function ViewLacquerPlan() {
                         return (
                           <tr key={row._id || idx}>
                             <td className="text-center">{idx + 1}</td>
-                            <td><input type="text" className="form-control form-control-sm shadow-none bg-light text-center" disabled value={row.plainBottle || row.bottleName || '-'} /></td>
+                            <td><input type="text" className="form-control form-control-sm shadow-none bg-light text-center" disabled value={row.bottleName || row.plainBottle || '-'} /></td>
                             <td><input type="text" className="form-control form-control-sm shadow-none bg-light text-center" disabled value={getVariantName(row)} /></td>
                             <td><input type="text" className="form-control form-control-sm shadow-none bg-light text-center" disabled value={row.coatingShade || row.colour || '-'} /></td>
                             <td><input type="text" className="form-control form-control-sm shadow-none bg-light text-center" disabled value={row.process || '-'} /></td>
@@ -276,7 +282,9 @@ export default function ViewLacquerPlan() {
                                         ? <div className="small text-danger">Missing Bottle Per Box master ({line.bottleName})</div>
                                         : <>
                                           <div className="small fw-semibold">{line.readyBoxes}</div>
-                                          <div className="small text-muted">Loose: {line.looseQty}</div>
+                                          {hasPositiveLooseQty(line.looseQty) && (
+                                            <div className="small text-muted">{formatLooseText(line.looseQty)}</div>
+                                          )}
                                           <div className="small text-muted text-nowrap" style={{ fontSize: '0.65rem', lineHeight: 1.1 }}>({line.bottleName})</div>
                                         </>}
                                     </div>
@@ -285,8 +293,8 @@ export default function ViewLacquerPlan() {
                               ) : (
                                 <>
                                   {row.readyBoxes !== null && row.readyBoxes !== undefined ? row.readyBoxes : '—'}
-                                  {row.showLooseQty && row.looseQty !== null && row.looseQty !== undefined && (
-                                    <div className="small text-muted">Loose: {row.looseQty}</div>
+                                  {row.showLooseQty && hasPositiveLooseQty(row.looseQty) && (
+                                    <div className="small text-muted">{formatLooseText(row.looseQty)}</div>
                                   )}
                                 </>
                               )}

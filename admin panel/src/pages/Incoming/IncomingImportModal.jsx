@@ -26,16 +26,20 @@ export default function IncomingImportModal({ show, onClose, onImportComplete, c
 
   if (!show) return null;
 
-  const handleOpenAddBottle = (bottleName) => {
+  const handleOpenAddBottle = (bottleName, rowSuggestions = null) => {
     setSelectedBottleForAdd(bottleName);
     
-    // Look for bottle match details in preview data to extract suggestions
-    let suggestions = [];
-    if (previewData && previewData.sheets) {
+    // Look for bottle match details in preview data (or row-level suggestions) to extract suggestions
+    let suggestions = Array.isArray(rowSuggestions) && rowSuggestions.length > 0 ? rowSuggestions : [];
+    if (suggestions.length === 0 && previewData && previewData.sheets) {
       for (const sheet of previewData.sheets) {
-        if (sheet.bottleMatchDetails && sheet.bottleMatchDetails.suggestedBottles) {
-          suggestions = sheet.bottleMatchDetails.suggestedBottles;
-          break; // Use the first sheet's suggestions (or customize logic as needed)
+        if (sheet.bottleMatchDetails && sheet.bottleMatchDetails.suggestedBottles && sheet.bottleMatchDetails.suggestedBottles.length > 0) {
+          const normTarget = String(bottleName || '').trim().replace(/\s+/g, ' ').toUpperCase();
+          const normSheet = String(sheet.sheetName || '').trim().replace(/\s+/g, ' ').toUpperCase();
+          if (normTarget === normSheet) {
+            suggestions = sheet.bottleMatchDetails.suggestedBottles;
+            break;
+          }
         }
       }
     }
@@ -61,6 +65,12 @@ export default function IncomingImportModal({ show, onClose, onImportComplete, c
       const res = await API.post('/incoming/import/preview', formData);
       if (res.data.success) {
         setPreviewData(res.data.data);
+        if (res.data.data.openingStockPreview) {
+          setOpeningStockItems(res.data.data.openingStockPreview.items || []);
+          if (res.data.data.openingStockPreview.asOfDate) {
+            setImportAsOfDate(res.data.data.openingStockPreview.asOfDate);
+          }
+        }
       }
     } catch (err) {
       Swal.fire('Error', 'Failed to refresh preview after adding bottle', 'error');
@@ -146,9 +156,10 @@ export default function IncomingImportModal({ show, onClose, onImportComplete, c
         });
         if (res.data.success) {
           console.log('[INCOMING IMPORT RESPONSE]', res.data.data);
-          const { incomingImported, skipped, validRowsReceived } = res.data.data;
+          const { incomingImported, skipped, validRowsReceived, companyName: committedCompanyName } = res.data.data;
           const lost = validRowsReceived - incomingImported - skipped;
-          let successMsg = `Imported ${incomingImported} of ${validRowsReceived} valid records.`;
+          const targetLabel = committedCompanyName || previewData.companyName;
+          let successMsg = `Imported ${incomingImported} of ${validRowsReceived} valid records${targetLabel ? ` into ${targetLabel}` : ''}.`;
           if (skipped > 0) {
             successMsg += ` Skipped ${skipped} duplicates.`;
           }
@@ -216,6 +227,11 @@ export default function IncomingImportModal({ show, onClose, onImportComplete, c
     const activeData = previewData.sheets.find(s => s.sheetName === activeSheetTab);
     if (!activeData) return null;
 
+    const showVehicleCol = Boolean(
+      activeData.hasVehicleNoColumn ||
+      activeData.incomingRecords?.some(r => r.vehicleNo && String(r.vehicleNo).trim())
+    );
+
     let filteredRows = activeData.incomingRecords;
     if (filterTab === 'VALID') filteredRows = filteredRows.filter(r => r.isValid);
     if (filterTab === 'INVALID') filteredRows = filteredRows.filter(r => !r.isValid);
@@ -225,6 +241,7 @@ export default function IncomingImportModal({ show, onClose, onImportComplete, c
       filteredRows = filteredRows.filter(r => 
         String(r.bottleNameRaw).toLowerCase().includes(s) ||
         String(r.challanNo).toLowerCase().includes(s) ||
+        (showVehicleCol && String(r.vehicleNo || '').toLowerCase().includes(s)) ||
         String(r.excelRowNumber).includes(s)
       );
     }
@@ -320,6 +337,7 @@ export default function IncomingImportModal({ show, onClose, onImportComplete, c
                 <th className="text-center">#</th>
                 <th>Bottle Name</th>
                 <th>Challan No</th>
+                {showVehicleCol && <th>Vehicle No</th>}
                 <th>Date</th>
                 {/* PO columns only for SHRENO format */}
                 {activeData.detectedFormat === 'SHRENO' && (
@@ -337,11 +355,19 @@ export default function IncomingImportModal({ show, onClose, onImportComplete, c
               </tr>
             </thead>
             <tbody>
-              {filteredRows.length > 0 ? filteredRows.map((r, i) => (
+              {(() => {
+                const seenAddButtons = new Set();
+                return filteredRows.length > 0 ? filteredRows.map((r, i) => (
                 <tr key={i} className={!r.isValid ? 'table-danger' : ''}>
                   <td className="text-center fw-bold">{r.excelRowNumber}</td>
-                  <td>{r.bottleNameRaw || 'N/A'}</td>
+                  <td>
+                    <div>{r.bottleNameRaw || 'N/A'}</div>
+                    {r.matchNote && (
+                      <div className="text-info small" style={{ fontSize: '11px' }}>{r.matchNote}</div>
+                    )}
+                  </td>
                   <td className="fw-bold">{r.challanNo || '-'}</td>
+                  {showVehicleCol && <td className="fw-bold">{r.vehicleNo || '-'}</td>}
                   <td>{r.incomingDate ? new Date(r.incomingDate).toLocaleDateString() : '-'}</td>
                   {/* PO columns only for SHRENO format */}
                   {activeData.detectedFormat === 'SHRENO' && (
@@ -370,15 +396,20 @@ export default function IncomingImportModal({ show, onClose, onImportComplete, c
                         <div className="small text-danger">
                           {r.errors.map((err, eidx) => {
                             const isBottleNotFound = err.includes('not found in master');
+                            const normBottleKey = String(r.bottleNameRaw || '').trim().replace(/\s+/g, ' ').toUpperCase();
+                            const showAddHere = isBottleNotFound && normBottleKey && !seenAddButtons.has(normBottleKey);
+                            if (showAddHere) {
+                              seenAddButtons.add(normBottleKey);
+                            }
                             return (
                               <div key={eidx} className="mb-2">
                                 <div className="d-flex align-items-start gap-2">
                                   <span>❌ {err}</span>
-                                  {isBottleNotFound && (
+                                  {showAddHere && (
                                     <button
                                       type="button"
                                       className="btn btn-accent btn-sm rounded-pill shadow-sm fw-bold"
-                                      onClick={() => handleOpenAddBottle(r.bottleNameRaw)}
+                                      onClick={() => handleOpenAddBottle(r.bottleNameRaw, r.suggestedBottles)}
                                       title="Add this bottle to the system"
                                       style={{ padding: '0.4rem 0.8rem', transition: 'all 0.2s ease' }}
                                       onMouseEnter={(e) => {
@@ -404,9 +435,10 @@ export default function IncomingImportModal({ show, onClose, onImportComplete, c
                 </tr>
               )) : (
                 <tr>
-                  <td colSpan={filterTab !== 'VALID' ? (activeData.detectedFormat === 'SHRENO' ? 13 : 10) : (activeData.detectedFormat === 'SHRENO' ? 12 : 9)} className="text-center py-4 text-muted">No rows match the current filters</td>
+                  <td colSpan={(filterTab !== 'VALID' ? (activeData.detectedFormat === 'SHRENO' ? 13 : 10) : (activeData.detectedFormat === 'SHRENO' ? 12 : 9)) + (showVehicleCol ? 1 : 0)} className="text-center py-4 text-muted">No rows match the current filters</td>
                 </tr>
-              )}
+              );
+              })()}
             </tbody>
           </table>
         </div>
@@ -473,21 +505,34 @@ export default function IncomingImportModal({ show, onClose, onImportComplete, c
                 <div>
                   <h5 className="fw-bold mb-4 border-bottom pb-2 text-dark" style={{ letterSpacing: '0.5px' }}>Import Summary & Verification</h5>
                   
-                  {/* Display detected companies */}
-                  {previewData.detectedCompanies && previewData.detectedCompanies.length > 0 && (
+                  {/* Display target company and detected format */}
+                  {(previewData.companyName || (previewData.detectedCompanies && previewData.detectedCompanies.length > 0)) && (
                     <div className="mb-4 p-3 rounded-3" style={{ backgroundColor: '#f0fdf4', border: '2px solid #86efac' }}>
-                      <div className="d-flex align-items-center gap-2">
-                        <i className="bi bi-info-circle-fill text-success" style={{ fontSize: '1.2rem' }}></i>
-                        <div>
-                          <span className="text-muted small fw-bold text-uppercase" style={{ letterSpacing: '0.5px' }}>Detected Format:</span>
-                          <span className="ms-2 fw-bold text-dark">
-                            {previewData.detectedCompanies.length === 1 
-                              ? previewData.detectedCompanies[0] 
-                              : `Mixed (${previewData.detectedCompanies.join(', ')})`}
-                          </span>
+                      <div className="d-flex flex-wrap align-items-center justify-content-between gap-2">
+                        <div className="d-flex align-items-center gap-2">
+                          <i className="bi bi-building-check text-success" style={{ fontSize: '1.2rem' }}></i>
+                          <div>
+                            <span className="text-muted small fw-bold text-uppercase" style={{ letterSpacing: '0.5px' }}>Target Company:</span>
+                            <span className="ms-2 badge bg-success fs-6">
+                              {previewData.companyName || 'UNKNOWN'}
+                            </span>
+                            {previewData.companyResolutionSource === 'filename' && (
+                              <span className="ms-2 small text-success fw-semibold">(from file name)</span>
+                            )}
+                          </div>
                         </div>
+                        {previewData.detectedCompanies && previewData.detectedCompanies.length > 0 && (
+                          <div>
+                            <span className="text-muted small fw-bold text-uppercase" style={{ letterSpacing: '0.5px' }}>Detected Format:</span>
+                            <span className="ms-2 fw-bold text-dark">
+                              {previewData.detectedCompanies.length === 1 
+                                ? previewData.detectedCompanies[0] 
+                                : `Mixed (${previewData.detectedCompanies.join(', ')})`}
+                            </span>
+                          </div>
+                        )}
                       </div>
-                      {previewData.detectedCompanies.length > 1 && (
+                      {previewData.detectedCompanies && previewData.detectedCompanies.length > 1 && (
                         <div className="small text-muted mt-2 ms-4">
                           ⚠️ This workbook contains multiple formats. Each sheet will be parsed according to its detected format.
                         </div>

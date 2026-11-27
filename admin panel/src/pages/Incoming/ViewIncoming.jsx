@@ -107,6 +107,14 @@ export default function ViewIncoming() {
                     <span className="fw-bold fs-6 text-primary">{incoming.deliveryNumber || '-'}</span>
                   </div>
                 </div>
+                {incoming.vehicleNo && String(incoming.vehicleNo).trim() && (
+                  <div className="col-md-6">
+                    <div className="p-3 bg-light rounded-4 border border-light-subtle h-100">
+                      <span className="text-uppercase small fw-bold text-muted d-block mb-1">Vehicle No</span>
+                      <span className="fw-bold fs-6">{incoming.vehicleNo}</span>
+                    </div>
+                  </div>
+                )}
                 <div className="col-md-6">
                   <div className="p-3 bg-light rounded-4 border border-light-subtle h-100">
                     <span className="text-uppercase small fw-bold text-muted d-block mb-1">Bill To</span>

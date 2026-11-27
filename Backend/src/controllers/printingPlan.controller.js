@@ -17,7 +17,7 @@ const {
 } = require("../utils/planChallanSync");
 const Variant = require("../models/Variant");
 const PlainBottleStock = require("../models/PlainBottleStock");
-const { deriveRowLines, resolveEffectivePlanSplits, recomputePlainStock, computeLivePlainStock, computeSelectedPlainStock, deductDraftQuantitiesFromLines, getPoolBottles, replayStockAllocations, validateStockBeforeSave, validateStockAllocation, getBottleSourcesInfo, getPrintingReadyRejectionAllocations, computePlanBottleBreakdowns, resolveBottlePerBoxDoc } = require("../utils/stockRecompute");
+const { deriveRowLines, resolveEffectivePlanSplits, recomputePlainStock, computeLivePlainStock, computeSelectedPlainStock, deductDraftQuantitiesFromLines, getPoolBottles, replayStockAllocations, validateStockBeforeSave, validateStockAllocation, getBottleSourcesInfo, getPrintingReadyRejectionAllocations, computePlanBottleBreakdowns, resolveBottlePerBoxDoc, evaluateStockWarning } = require("../utils/stockRecompute");
 const { resolveCanonicalPlainBottle } = require("../utils/lacquerGroupKey");
 const { isPrintingProcess } = require("../utils/processRouting");
 const { parseLimit } = require("../utils/keyset-pagination");
@@ -365,7 +365,7 @@ const getPrintingPlanCalculations = (plan) => {
     orderQty,
     producedQty,
     readyRejectionQty: (plan.qtyEntries || [])
-      .filter(entry => !entry.isDeleted && entry.subType === "ready")
+      .filter(entry => !entry.isDeleted && (entry.subType === "ready" || entry.subType === "carried"))
       .reduce((sum, entry) => sum + (Number(entry.rejectionQty) || 0), 0),
     balanceToMake: calculateBalanceToMake(orderQty, producedQty),
     completed: orderQty > 0 && producedQty >= orderQty,
@@ -404,6 +404,9 @@ const initializePrintingQtyHistory = (plan) => {
     if (currentAllocation.length > 0 && getQtyEntryTotal(plan, "ready") === 0) {
       plan.stockAllocationInitial = currentAllocation.map(allocation => ({
         companyId: allocation.companyId?._id || allocation.companyId,
+        ...(allocation.bottleId ? { bottleId: allocation.bottleId?._id || allocation.bottleId } : {}),
+        ...(allocation.bottleName ? { bottleName: allocation.bottleName } : {}),
+        ...(allocation.bottlePerBox ? { bottlePerBox: allocation.bottlePerBox } : {}),
         qty: Number(allocation.qty) || 0
       }));
     } else if (plan.producedQtyInitial > 0 && plan.companyId) {
@@ -531,11 +534,7 @@ const serializePrintingPlan = async (plan, context = {}) => {
   const plainStockWarning = plainStockWarnings.get(rawPlan._id.toString()) || null;
   const plainBottleStock = isPlain
     ? Number(plainStockWarning?.plainStock ?? coatedStockAvailable)
-    : (coatedStockAvailable > 0
-      ? coatedStockAvailable
-      : (Number(rawPlan.lacquerCoatingCompletedQty) > 0
-        ? Math.max(0, Number(rawPlan.lacquerCoatingCompletedQty) - Number(calculations.producedQty || 0))
-        : 0));
+    : Number(coatedStockAvailable) || 0;
   let bottleBreakdownData = context.bottleBreakdown;
   if (!bottleBreakdownData) {
     [bottleBreakdownData] = await computePlanBottleBreakdowns([{
@@ -554,11 +553,15 @@ const serializePrintingPlan = async (plan, context = {}) => {
     ...readyBoxFields,
     ...(bottleBreakdownData || {}),
     readyRejectionQty: (rawPlan.qtyEntries || [])
-      .filter(entry => !entry.isDeleted && entry.subType === "ready")
+      .filter(entry => !entry.isDeleted && (entry.subType === "ready" || entry.subType === "carried"))
       .reduce((sum, entry) => sum + (Number(entry.rejectionQty) || 0), 0),
     boxQty,
     readyQty: calculations.producedQty,
     sentToReadyQty: Number(rawPlan.sentToReadyQty || 0),
+    ...(rawPlan.isExcelViewOnly ? {} : {
+      dispatchPendingQty: Math.max(0, Number(calculations.producedQty || 0) - Number(rawPlan.soldQty || 0)),
+      dispatchBalance: Math.max(0, Number(calculations.producedQty || 0) - Number(rawPlan.soldQty || 0))
+    }),
     plainBottleStock,
     plainBottleStockDisplay: plainBottleStock,
     coatedStockAvailable: plainBottleStock,
@@ -870,12 +873,12 @@ const addPrintingQtyEntry = async (req, res, subType) => {
                 message: `Cannot subtract ${Math.abs(lQty)} from ${l.label || l.bottleName}. Only ${producedSoFar} previously printed on this line.`
               });
             }
-          } else if (lQty > 0 || lRejectionQty > 0) {
+          } else if (!stockRes?.isPriorToOpening && !stockRes?.noTrackingStart && !liveLine?.noTrackingStart && (lQty > 0 || lRejectionQty > 0)) {
             if (lQty + lRejectionQty > lineAvailable) {
               if (lockKey) releasePoolLock(lockKey);
               return res.status(400).json({
                 success: false,
-                message: `Cannot exceed available stock for ${l.label || l.bottleName}. Available: ${lineAvailable}, requested: ${lQty + lRejectionQty}.`
+                message: `Cannot exceed available stock for ${l.label || l.bottleName}. Available: ${Math.max(0, lineAvailable)}, requested: ${lQty + lRejectionQty}.`
               });
             }
           }
@@ -1093,6 +1096,10 @@ const addPrintingQtyEntry = async (req, res, subType) => {
     if (quantity === 0 && (subType !== "ready" || rejectionQty <= 0)) {
       return res.status(400).json({ success: false, message: "Enter a non-zero Ready Qty or rejection quantity." });
     }
+    const carriedQtyForStock = (Boolean(plan.importedFromId) || Number(plan.carriedProducedQty || plan.carriedFromProducedQty || 0) > 0)
+      ? (Number(plan.carriedProducedQty || plan.carriedFromProducedQty || plan.producedQtyInitial) || 0)
+      : 0;
+    const ownReadyNextTotal = Math.max(0, nextTotal - carriedQtyForStock);
     if (subType === "ready" && isPlain && (quantity > 0 || rejectionQty > 0)) {
       const requestSources = normalizeSourceIds(req.body.stockSources, plan.companyId);
       const availableStock = await computeLivePlainStock(
@@ -1103,11 +1110,11 @@ const addPrintingQtyEntry = async (req, res, subType) => {
       );
       const priorRejectedQty = getPrintingReadyRejectionAllocations(plan)
         .reduce((sum, allocation) => sum + allocation.qty, 0);
-      const stockUse = nextTotal + priorRejectedQty + rejectionQty;
-      if (stockUse > (Number(availableStock.available) || 0)) {
+      const stockUse = ownReadyNextTotal + priorRejectedQty + rejectionQty;
+      if (!availableStock?.isPriorToOpening && !availableStock?.noTrackingStart && stockUse > (Number(availableStock.available) || 0)) {
         return res.status(400).json({
           success: false,
-          message: `Ready and rejected quantities exceed available plain stock. Available for this plan: ${availableStock.available}.`
+          message: `Ready and rejected quantities exceed available plain stock. Available for this plan: ${Math.max(0, Number(availableStock.available) || 0)}.`
         });
       }
     }
@@ -1116,7 +1123,7 @@ const addPrintingQtyEntry = async (req, res, subType) => {
       const priorRejectedQty = (plan.qtyEntries || [])
         .filter(entry => !entry.isDeleted && entry.subType === "ready")
         .reduce((sum, entry) => sum + (Number(entry.rejectionQty) || 0), 0);
-      if (nextTotal + priorRejectedQty + rejectionQty > availableWithoutPlan) {
+      if (ownReadyNextTotal + priorRejectedQty + rejectionQty > availableWithoutPlan) {
         return res.status(400).json({ success: false, message: `Ready and rejected quantities exceed available coated stock. Available for this plan: ${availableWithoutPlan}.` });
       }
     }
@@ -1251,9 +1258,10 @@ const addPrintingQtyEntry = async (req, res, subType) => {
           );
         }
         for (const [companyId, used] of sourceUsage) {
+          if (sourceStock?.isPriorToOpening || sourceStock?.noTrackingStart) continue;
           const source = sourceAvailability.get(companyId);
           if (!source || used > source.available) {
-            const available = source?.available || 0;
+            const available = Math.max(0, source?.available || 0);
             const name = source?.name || "Selected stock source";
             return res.status(400).json({
               success: false,
@@ -1305,58 +1313,8 @@ const addPrintingQtyEntry = async (req, res, subType) => {
     plan.balanceToMake = calculations.balanceToMake;
     plan.noOfBoxes = calculations.noOfBoxes;
 
-    if (subType === "ready" && !isPlain) {
-      const allActiveReady = (plan.qtyEntries || []).filter(e => !e.isDeleted && e.subType === 'ready');
-      const bMap = new Map();
-      for (const e of allActiveReady) {
-        const bId = (e.bottleId?._id || e.bottleId)?.toString() || null;
-        const bName = e.bottleName || plan.bottleName;
-        const k = bId || bName;
-        if (!bMap.has(k)) {
-          bMap.set(k, {
-            bottleId: bId,
-            bottleName: bName,
-            bottlePerBox: Number(e.bottlePerBox) || Number(plan.boxQty) || null,
-            qty: 0
-          });
-        }
-        bMap.get(k).qty += Number(e.qty) || 0;
-      }
-      if (bMap.size > 0) {
-        const splits = [];
-        for (const bg of bMap.values()) {
-          let bpb = bg.bottlePerBox;
-          if (!bpb) {
-            const doc = await resolveBottlePerBoxDoc(bg.bottleId || bg.bottleName);
-            bpb = Number(doc?.bottlePerBox) || Number(plan.boxQty) || 0;
-          }
-          const rBoxes = bpb > 0 ? Math.floor(bg.qty / bpb) : 0;
-          const lQty = bpb > 0 ? (bg.qty % bpb) : bg.qty;
-          splits.push({
-            bottleId: bg.bottleId,
-            bottleName: bg.bottleName,
-            bottlePerBox: bpb || null,
-            qty: bg.qty,
-            readyBoxes: rBoxes,
-            looseQty: lQty
-          });
-        }
-        plan.bottleSplits = splits;
-        plan.readyBoxes = splits.reduce((sum, b) => sum + (b.readyBoxes || 0), 0);
-        plan.looseQty = splits.reduce((sum, b) => sum + (b.looseQty || 0), 0);
-        plan.readyBoxesLines = splits.length > 1
-          ? splits.map(b => `${b.readyBoxes} (${b.bottleName}) · Loose: ${b.looseQty}`)
-          : [];
-        plan.bottlePerBoxLines = splits.length > 1
-          ? splits.map(b => b.bottlePerBox ? `${b.bottlePerBox} (${b.bottleName})` : `Missing Bottle Per Box master (${b.bottleName})`)
-          : splits.map(b => b.bottlePerBox ? String(b.bottlePerBox) : `Missing Bottle Per Box master (${b.bottleName})`);
-      } else {
-        const readyBoxFields = getReadyBoxFields({ ...plan, boxQty: Number(plan.boxQty) || 0, producedQty: calculations.producedQty });
-        plan.readyBoxes = readyBoxFields.readyBoxes;
-      }
-    } else if (!isPlain) {
-      const readyBoxFields = getReadyBoxFields({ ...plan, boxQty: Number(plan.boxQty) || 0, producedQty: calculations.producedQty });
-      plan.readyBoxes = readyBoxFields.readyBoxes;
+    if (subType === "ready") {
+      await resolveEffectivePlanSplits(plan, null, true);
     }
     if (isPlain) plan.appliedStockDeduction = calculations.producedQty;
     plan.isEditedAfterImport = true;
@@ -1485,6 +1443,41 @@ const calculateLegacyCoatedStock = async (coatingShade, companyId, planDate = nu
   const printingRecords = await printingFind.lean();
   let totalPrintingReady = 0;
   let totalPrintingRejected = 0;
+  const addEntryToPrinted = (entry, fallbackDoc) => {
+    const qty = Number(entry.qty) || 0;
+    const rej = Number(entry.rejectionQty) || 0;
+    if (qty > 0) {
+      const allocs = Array.isArray(entry.stockAllocation) && entry.stockAllocation.length > 0 ? entry.stockAllocation : null;
+      if (allocs) {
+        let allocSum = 0;
+        for (const a of allocs) {
+          const aq = Number(a.qty) || 0;
+          if (aq <= 0) continue;
+          const matched = bottleMatchMap(a.bottleId) || bottleMatchMap(a.bottleName);
+          if (matched) {
+            const k = (matched._id?._id || matched._id)?.toString() || (matched.plainBottleName || matched.bottleName);
+            printedByBottle.set(k, (printedByBottle.get(k) || 0) + aq);
+            allocSum += aq;
+          }
+        }
+        if (qty > allocSum) {
+          const matched = bottleMatchMap(entry.bottleId) || bottleMatchMap(entry.bottleName) || bottleMatchMap(fallbackDoc.bottleName) || targetBottles[0];
+          const k = (matched._id?._id || matched._id)?.toString() || (matched.plainBottleName || matched.bottleName);
+          printedByBottle.set(k, (printedByBottle.get(k) || 0) + (qty - allocSum));
+        }
+      } else {
+        const matched = bottleMatchMap(entry.bottleId) || bottleMatchMap(entry.bottleName) || bottleMatchMap(fallbackDoc.bottleName) || targetBottles[0];
+        const k = (matched._id?._id || matched._id)?.toString() || (matched.plainBottleName || matched.bottleName);
+        printedByBottle.set(k, (printedByBottle.get(k) || 0) + qty);
+      }
+    }
+    if (rej > 0) {
+      const matched = bottleMatchMap(entry.bottleId) || bottleMatchMap(entry.bottleName) || bottleMatchMap(fallbackDoc.bottleName) || targetBottles[0];
+      const k = (matched._id?._id || matched._id)?.toString() || (matched.plainBottleName || matched.bottleName);
+      printedByBottle.set(k, (printedByBottle.get(k) || 0) + rej);
+    }
+  };
+
   for (const pp of printingRecords) {
     totalPrintingReady += getPrintingPlanCalculations(pp).producedQty;
     totalPrintingRejected += (pp.qtyEntries || [])
@@ -1588,22 +1581,24 @@ const calculateCoatedStockLines = async (plan, excludePrintingPlanId = null, ses
   }
 
   const identity = await buildLacquerPrintingIdentity(rawPlan, session);
-  if (!identity && !rawPlan.lacquerPlanId) {
+  const stripDateFromIdentity = (id) => (id ? String(id).split("|").slice(1).join("|") : null);
+  const baseIdentity = stripDateFromIdentity(identity);
+  if (!baseIdentity && !rawPlan.lacquerPlanId) {
     return { available: 0, lines: [], hasConnections: false, connectedBottles: [] };
   }
 
   const { start, end } = getLacquerPrintingDayRange(rawPlan.planDate);
   const lacquerQuery = LacquerPlan.find({
     $or: [
-      { companyId, isDeleted: { $ne: true }, planDate: { $gte: start, $lte: end } },
-      ...(rawPlan.lacquerPlanId ? [{ _id: rawPlan.lacquerPlanId, isDeleted: { $ne: true } }] : [])
+      { companyId, isDeleted: { $ne: true }, isExcelViewOnly: { $ne: true }, planDate: { $lte: end } },
+      ...(rawPlan.lacquerPlanId ? [{ _id: rawPlan.lacquerPlanId, isDeleted: { $ne: true }, isExcelViewOnly: { $ne: true }, planDate: { $lte: end } }] : [])
     ]
   });
   const printingQuery = PrintingPlan.find({
     companyId,
     isDeleted: { $ne: true },
     isExcelViewOnly: { $ne: true },
-    planDate: { $gte: start, $lte: end }
+    planDate: { $lte: end }
   });
   const excludedPlanId = (excludePrintingPlanId?._id || excludePrintingPlanId)?.toString();
   if (excludedPlanId && mongoose.Types.ObjectId.isValid(excludedPlanId)) {
@@ -1636,27 +1631,33 @@ const calculateCoatedStockLines = async (plan, excludePrintingPlanId = null, ses
     coatedByBottle.set(k, 0);
   });
 
-  // Separate same-day lacquer records from previous-day linked records
-  const sameDayRecords = lacquerRecords.filter(lp => {
-    if (!lp.planDate) return false;
-    const d = new Date(lp.planDate);
-    return d >= start && d <= end;
-  });
+  // Match all Lacquer records dated <= D for this company, bottle/pool, and shade (including standalone Process C rows)
+  const targetShade = String(rawPlan.coatingShade || "").trim().toUpperCase();
+  const targetCompanyIdStr = companyId ? String(companyId) : null;
+  const docMatchesPoolAndShade = (doc) => {
+    const docShade = String(doc.coatingShade || "").trim().toUpperCase();
+    if (!targetShade || docShade !== targetShade) return false;
+    const docCompId = (doc.companyId?._id || doc.companyId)?.toString() || null;
+    if (targetCompanyIdStr && docCompId && docCompId !== targetCompanyIdStr) return false;
+    if (bottleMatchMap(doc.bottleName) || bottleMatchMap(doc.plainBottle) || bottleMatchMap(doc.plainBottleName)) {
+      return true;
+    }
+    if (Array.isArray(doc.bottleSplits) && doc.bottleSplits.some(s => bottleMatchMap(s.bottleId) || bottleMatchMap(s.bottleName))) {
+      return true;
+    }
+    if (Array.isArray(doc.stockAllocation) && doc.stockAllocation.some(a => bottleMatchMap(a.bottleId) || bottleMatchMap(a.bottleName))) {
+      return true;
+    }
+    return false;
+  };
 
-  // Check if any same-day record matches identity or is linked to rawPlan.lacquerPlanId
-  const matchingSameDayRecords = [];
-  for (const lp of sameDayRecords) {
+  const applicableLacquerRecords = [];
+  for (const lp of lacquerRecords) {
     const isLinkedPlan = rawPlan.lacquerPlanId && String(lp._id) === String(rawPlan.lacquerPlanId);
-    if (isLinkedPlan || (identity && (await buildLacquerPrintingIdentity(lp, session) === identity))) {
-      matchingSameDayRecords.push(lp);
+    if (isLinkedPlan || docMatchesPoolAndShade(lp)) {
+      applicableLacquerRecords.push(lp);
     }
   }
-
-  // If same-day matching lacquer records exist, use ONLY those to avoid double-counting with previous-day linked plans.
-  // Otherwise, fallback to previous-day linked plan (if rawPlan.lacquerPlanId exists)
-  const applicableLacquerRecords = matchingSameDayRecords.length > 0
-    ? matchingSameDayRecords
-    : lacquerRecords.filter(lp => rawPlan.lacquerPlanId && String(lp._id) === String(rawPlan.lacquerPlanId));
 
   const seenLpIds = new Set();
   const uniqueApplicableRecords = applicableLacquerRecords.filter(lp => {
@@ -1667,6 +1668,22 @@ const calculateCoatedStockLines = async (plan, excludePrintingPlanId = null, ses
   });
 
   for (const lacquerPlan of uniqueApplicableRecords) {
+    const isImportedLp = Boolean(lacquerPlan.importedFromId) || Number(lacquerPlan.carriedFromCoatedQty || 0) > 0;
+    if (isImportedLp) {
+      // Only the good coated quantity entered on this row's own date counts (carried never counts again)
+      const { lines: lpLines } = await deriveRowLines(lacquerPlan, session, false);
+      for (const l of lpLines) {
+        const nQty = Number(l.newQty) || 0;
+        if (nQty <= 0) continue;
+        const matched = bottleMatchMap(l.bottleId) || bottleMatchMap(l.bottleName);
+        if (matched) {
+          const k = (matched._id?._id || matched._id)?.toString() || (matched.plainBottleName || matched.bottleName);
+          coatedByBottle.set(k, (coatedByBottle.get(k) || 0) + nQty);
+        }
+      }
+      continue;
+    }
+
     const planCoatedQty = getCoatingCompletedQty(lacquerPlan);
     const splits = Array.isArray(lacquerPlan.bottleSplits) && lacquerPlan.bottleSplits.length > 0
       ? lacquerPlan.bottleSplits
@@ -1682,10 +1699,6 @@ const calculateCoatedStockLines = async (plan, excludePrintingPlanId = null, ses
         const matched = bottleMatchMap(s.bottleId) || bottleMatchMap(s.bottleName);
         if (matched) {
           const k = (matched._id?._id || matched._id)?.toString() || (matched.plainBottleName || matched.bottleName);
-          coatedByBottle.set(k, (coatedByBottle.get(k) || 0) + sQty);
-          allocatedFromSplits += sQty;
-        } else if (targetBottles.length === 1) {
-          const k = (targetBottles[0]._id?._id || targetBottles[0]._id)?.toString() || (targetBottles[0].plainBottleName || targetBottles[0].bottleName);
           coatedByBottle.set(k, (coatedByBottle.get(k) || 0) + sQty);
           allocatedFromSplits += sQty;
         }
@@ -1709,9 +1722,59 @@ const calculateCoatedStockLines = async (plan, excludePrintingPlanId = null, ses
     printedByBottle.set(k, 0);
   });
 
+  const addEntryToPrinted = (entry, fallbackDoc) => {
+    const qty = Number(entry.qty) || 0;
+    const rej = Number(entry.rejectionQty) || 0;
+    if (qty > 0) {
+      const allocs = Array.isArray(entry.stockAllocation) && entry.stockAllocation.length > 0 ? entry.stockAllocation : null;
+      if (allocs) {
+        let allocSum = 0;
+        for (const a of allocs) {
+          const aq = Number(a.qty) || 0;
+          if (aq <= 0) continue;
+          const matched = bottleMatchMap(a.bottleId) || bottleMatchMap(a.bottleName);
+          if (matched) {
+            const k = (matched._id?._id || matched._id)?.toString() || (matched.plainBottleName || matched.bottleName);
+            printedByBottle.set(k, (printedByBottle.get(k) || 0) + aq);
+            allocSum += aq;
+          }
+        }
+        if (qty > allocSum) {
+          const matched = bottleMatchMap(entry.bottleId) || bottleMatchMap(entry.bottleName) || bottleMatchMap(fallbackDoc.bottleName) || targetBottles[0];
+          const k = (matched._id?._id || matched._id)?.toString() || (matched.plainBottleName || matched.bottleName);
+          printedByBottle.set(k, (printedByBottle.get(k) || 0) + (qty - allocSum));
+        }
+      } else {
+        const matched = bottleMatchMap(entry.bottleId) || bottleMatchMap(entry.bottleName) || bottleMatchMap(fallbackDoc.bottleName) || targetBottles[0];
+        const k = (matched._id?._id || matched._id)?.toString() || (matched.plainBottleName || matched.bottleName);
+        printedByBottle.set(k, (printedByBottle.get(k) || 0) + qty);
+      }
+    }
+    if (rej > 0) {
+      const matched = bottleMatchMap(entry.bottleId) || bottleMatchMap(entry.bottleName) || bottleMatchMap(fallbackDoc.bottleName) || targetBottles[0];
+      const k = (matched._id?._id || matched._id)?.toString() || (matched.plainBottleName || matched.bottleName);
+      printedByBottle.set(k, (printedByBottle.get(k) || 0) + rej);
+    }
+  };
+
   for (const pp of printingRecords) {
     const isSamePlan = rawPlan._id && String(pp._id) === String(rawPlan._id);
-    if (!isSamePlan && (!identity || (await buildLacquerPrintingIdentity(pp, session) !== identity))) continue;
+    if (!isSamePlan && !docMatchesPoolAndShade(pp)) continue;
+
+    // Only ready entries entered on this row's own date count (carried ready never counts)
+    const readyEntries = (pp.qtyEntries || []).filter(e => !e.isDeleted && e.subType === "ready");
+    if (readyEntries.length > 0) {
+      for (const e of readyEntries) {
+        addEntryToPrinted(e, pp);
+      }
+      continue;
+    }
+
+    const isImportedPp = Boolean(pp.importedFromId) || Number(pp.carriedProducedQty || pp.carriedFromProducedQty || 0) > 0;
+    if (isImportedPp) {
+      continue;
+    }
+
     const splits = Array.isArray(pp.bottleSplits) && pp.bottleSplits.length > 0
       ? pp.bottleSplits
       : (Array.isArray(pp.stockAllocation) && pp.stockAllocation.length > 0 ? pp.stockAllocation : null);
@@ -1719,7 +1782,7 @@ const calculateCoatedStockLines = async (plan, excludePrintingPlanId = null, ses
     const splitsTotal = splits ? splits.reduce((sum, s) => sum + (Number(s.qty) || 0), 0) : 0;
     const ppProducedQty = getPrintingPlanCalculations(pp).producedQty;
 
-    if (splits && splits.length > 0 && splitsTotal > 0) {
+    if (ppProducedQty > 0 && splits && splits.length > 0 && splitsTotal > 0) {
       let allocatedFromSplits = 0;
       for (const s of splits) {
         const sQty = Number(s.qty) || 0;
@@ -1727,10 +1790,6 @@ const calculateCoatedStockLines = async (plan, excludePrintingPlanId = null, ses
         const matched = bottleMatchMap(s.bottleId) || bottleMatchMap(s.bottleName);
         if (matched) {
           const k = (matched._id?._id || matched._id)?.toString() || (matched.plainBottleName || matched.bottleName);
-          printedByBottle.set(k, (printedByBottle.get(k) || 0) + sQty);
-          allocatedFromSplits += sQty;
-        } else if (targetBottles.length === 1) {
-          const k = (targetBottles[0]._id?._id || targetBottles[0]._id)?.toString() || (targetBottles[0].plainBottleName || targetBottles[0].bottleName);
           printedByBottle.set(k, (printedByBottle.get(k) || 0) + sQty);
           allocatedFromSplits += sQty;
         }
@@ -1745,16 +1804,6 @@ const calculateCoatedStockLines = async (plan, excludePrintingPlanId = null, ses
       const matched = bottleMatchMap(pp.bottleName) || targetBottles[0];
       const k = (matched._id?._id || matched._id)?.toString() || (matched.plainBottleName || matched.bottleName);
       printedByBottle.set(k, (printedByBottle.get(k) || 0) + ppProducedQty);
-    }
-
-    const rejections = (pp.qtyEntries || []).filter(e => !e.isDeleted && e.subType === "ready");
-    for (const r of rejections) {
-      const rQty = Number(r.rejectionQty) || 0;
-      if (rQty > 0) {
-        const matched = bottleMatchMap(r.bottleId) || bottleMatchMap(r.bottleName) || targetBottles[0];
-        const k = (matched._id?._id || matched._id)?.toString() || (matched.plainBottleName || matched.bottleName);
-        printedByBottle.set(k, (printedByBottle.get(k) || 0) + rQty);
-      }
     }
   }
 
@@ -1821,7 +1870,7 @@ const getLivePrintingStock = async (plan, stockCache, includeCurrentPlanRejectio
     ? `plain|${companyId}|${String(plan.bottleName || "").trim().toUpperCase()}|${sources.join(",")}|${planDate}`
     : isShreno
       ? `coated-shreno|${companyId}|${String(plan.coatingShade || "").trim().toUpperCase()}|${planDate}|${includeCurrentPlanRejections ? "all" : "exclude-current"}`
-      : `coated|${identity || String(plan._id || "")}|${includeCurrentPlanRejections ? "all" : "exclude-current"}`;
+      : `coated|${identity || String(plan._id || "")}|${planDate}|${includeCurrentPlanRejections ? "all" : "exclude-current"}`;
   if (!stockCache.has(key)) {
     const stockPromise = isPlain
       ? (async () => {
@@ -1922,7 +1971,7 @@ const getPlainStockWarnings = async (plans, stockCache, { excludePlanIds = [] } 
       { includeNonSupplierSources: true, useResolvedBottleDoc: true }
     );
     const openingStock = Number(selectedStock.openingStock) || 0;
-    if (selectedStock?.isPriorToOpening || selectedStock?.stock?.isPriorToOpening) {
+    if (selectedStock?.isPriorToOpening || selectedStock?.stock?.isPriorToOpening || selectedStock?.noTrackingStart || selectedStock?.stock?.noTrackingStart) {
       for (const { plan, index } of group.targets) {
         const rowId = plan._id ? plan._id.toString() : (plan.draftKey ?? String(index));
         warnings.set(rowId, {
@@ -1957,6 +2006,14 @@ const getPlainStockWarnings = async (plans, stockCache, { excludePlanIds = [] } 
     if (updatedLines.length > 0) {
       if (poolLineKeys.size > 0) {
         linesInUse = updatedLines.filter(l => poolLineKeys.has(l.key));
+      }
+      if (linesInUse.length === 0) {
+        const sourceIdSet = new Set(
+          warningRows.flatMap(r => Array.isArray(r.stockSources) ? r.stockSources.map(s => (s?._id || s)?.toString()).filter(Boolean) : [])
+        );
+        if (sourceIdSet.size > 0) {
+          linesInUse = updatedLines.filter(l => sourceIdSet.has(l.companyId));
+        }
       }
       if (linesInUse.length === 0) {
         linesInUse = updatedLines.filter(l => warningRows.some(r => {
@@ -2000,23 +2057,39 @@ const getPlainStockWarnings = async (plans, stockCache, { excludePlanIds = [] } 
       : (openingStock !== null ? openingStock : null);
 
     const isPriorToOpening = Boolean(selectedStock?.isPriorToOpening || selectedStock?.stock?.isPriorToOpening || (linesInUse.length > 0 && linesInUse.some(l => l.isPriorToOpening)));
+    const noTrackingStart = Boolean(selectedStock?.noTrackingStart || selectedStock?.stock?.noTrackingStart || (linesInUse.length > 0 && linesInUse.every(l => l.noTrackingStart)));
+    const skipWarning = isPriorToOpening || noTrackingStart;
 
     const distinctCompaniesInUse = Array.from(new Set(linesInUse.map(l => l.companyName).filter(Boolean)));
-    const badgeText = distinctCompaniesInUse.length > 1 ? distinctCompaniesInUse.join(' + ') : (distinctCompaniesInUse[0] || '');
+    const badgeText = updatedLines.length >= 2
+      ? (distinctCompaniesInUse.length > 1 ? distinctCompaniesInUse.join(' + ') : (distinctCompaniesInUse[0] || ''))
+      : '';
 
-    const effectiveStockLimit = Math.max(Number(poolOpeningStock) || 0, Number(poolPlainStock) || 0);
     const totalOrderQty = warningRows.reduce((total, row) => total + (Number(row.orderQty) || 0), 0);
-    const overBy = isPriorToOpening ? 0 : Math.max(0, totalOrderQty - (effectiveStockLimit || 0));
+    const totalReadyQty = warningRows.reduce((total, row) => total + (Number(row.producedQty !== undefined && row.producedQty !== '' ? row.producedQty : row.readyQty) || 0), 0);
+    const evalResult = evaluateStockWarning({
+      orderTotal: totalOrderQty,
+      completedTotal: totalReadyQty,
+      availableStock: poolPlainStock,
+      skipWarning,
+      completedLabel: "Ready qty",
+      stockLabel: "Plain stock"
+    });
     const warning = {
-      hasWarning: !isPriorToOpening && overBy > 0,
+      hasWarning: evalResult.hasWarning,
+      stockWarning: evalResult.stockWarning,
       runningOrderQty: totalOrderQty,
-      openingStock: effectiveStockLimit,
+      readyTotal: totalReadyQty,
+      need: evalResult.need,
+      openingStock: poolOpeningStock,
       plainStock: poolPlainStock,
       lines: updatedLines,
       badgeText,
       badgeCompanies: distinctCompaniesInUse,
-      overBy,
-      tooltip: `Running Order Qty: ${totalOrderQty} · Opening stock: ${effectiveStockLimit} · Over by: ${overBy}`
+      overBy: evalResult.shortBy,
+      shortBy: evalResult.shortBy,
+      tooltip: evalResult.warningMessage,
+      warningMessage: evalResult.warningMessage
     };
 
     for (const { plan, index } of group.targets) {
@@ -2025,6 +2098,12 @@ const getPlainStockWarnings = async (plans, stockCache, { excludePlanIds = [] } 
       if (updatedLines.length > 0) {
         if (rowLineKeys.length > 0) {
           checkedLines = updatedLines.filter(l => rowLineKeys.includes(l.key));
+        }
+        if (checkedLines.length === 0 && Array.isArray(plan.stockSources) && plan.stockSources.length > 0) {
+          const rowSourceSet = new Set(plan.stockSources.map(s => (s?._id || s)?.toString()).filter(Boolean));
+          if (rowSourceSet.size > 0) {
+            checkedLines = updatedLines.filter(l => rowSourceSet.has(l.companyId));
+          }
         }
         if (checkedLines.length === 0 && Array.isArray(plan.stockAllocation) && plan.stockAllocation.length > 0) {
           checkedLines = updatedLines.filter(l => plan.stockAllocation.some(a => {
@@ -2507,20 +2586,17 @@ exports.getPlans = async (req, res) => {
       const plainStockWarning = stockWarnings.get(plan._id.toString()) || null;
       const displayedPlainStock = isPlainShade
         ? Number(plainStockWarning?.plainStock ?? coatedStockAvailable)
-        : (coatedStockAvailable > 0
-          ? coatedStockAvailable
-          : (Number(plan.lacquerCoatingCompletedQty) > 0
-            ? Math.max(0, Number(plan.lacquerCoatingCompletedQty) - Number(producedQty || 0))
-            : 0));
+        : Number(coatedStockAvailable) || 0;
       return {
         ...plan,
+        ...getReadyBoxFields({ ...plan, boxQty, producedQty }),
         plainBottleStock: displayedPlainStock,
         plainBottleStockDisplay: displayedPlainStock,
         plainBottleName,
         coatedStockAvailable: displayedPlainStock,
         producedQty,
         readyRejectionQty: (plan.qtyEntries || [])
-          .filter(entry => !entry.isDeleted && entry.subType === "ready")
+          .filter(entry => !entry.isDeleted && (entry.subType === "ready" || entry.subType === "carried"))
           .reduce((sum, entry) => sum + (Number(entry.rejectionQty) || 0), 0),
         balanceToMake,
         readyQty: producedQty,
@@ -2576,12 +2652,14 @@ exports.getPlanById = async (req, res) => {
       return res.status(404).json({ success: false, message: "Plan not found" });
     }
 
+    const serialized = await serializePrintingPlan({
+      ...plan,
+      companyName: plan.companyId?.name || null
+    });
+    await attachChallanSoldAndPending([serialized], "PrintingPlan");
     res.status(200).json({
       success: true,
-      data: await serializePrintingPlan({
-        ...plan,
-        companyName: plan.companyId?.name || null
-      })
+      data: serialized
     });
   } catch (error) {
     res.status(400).json({ success: false, message: error.message });
@@ -2635,16 +2713,15 @@ exports.previewReadyQty = async (req, res) => {
         canonicalBottle,
         planSources,
         targetDate,
-        [plan._id],
+        null,
         null,
         { includeNonSupplierSources: true }
       );
       rawLines = stockRes.lines || [];
       hasConnections = Boolean(stockRes.hasConnections);
-      const hasShayonaStock = rawLines.some(l => /shayona/i.test(l.companyName) && (Number(l.available) > 0 || Number(l.openingStock) > 0));
-      isMultiLine = rawLines.length > 1 || hasConnections || hasShayonaStock || rawLines.some(l => l.isConnected);
+      isMultiLine = rawLines.length > 1;
     } else {
-      const coatedRes = await calculateCoatedStockLines(plan, plan._id);
+      const coatedRes = await calculateCoatedStockLines(plan, null);
       rawLines = coatedRes.lines || [];
       hasConnections = Boolean(coatedRes.hasConnections);
       isMultiLine = rawLines.length > 1 || hasConnections;
@@ -2726,9 +2803,9 @@ exports.previewReadyQty = async (req, res) => {
             } else if (Math.abs(coatQty) > producedSoFar) {
               lineError = `Cannot subtract ${Math.abs(coatQty)} from ${line.label}. Only ${producedSoFar} previously printed on this line.`;
             }
-          } else if (coatQty > 0 || rejectionTotal > 0) {
+          } else if (!stockRes?.isPriorToOpening && !stockRes?.noTrackingStart && !line.noTrackingStart && (coatQty > 0 || rejectionTotal > 0)) {
             if (coatQty + rejectionTotal > lineAvailable) {
-              lineError = `Quantity (${coatQty + rejectionTotal}) exceeds available stock for ${line.label} (${lineAvailable}).`;
+              lineError = `Quantity (${coatQty + rejectionTotal}) exceeds available stock for ${line.label} (${Math.max(0, lineAvailable)}).`;
             }
           }
         }
@@ -2784,8 +2861,8 @@ exports.previewReadyQty = async (req, res) => {
         lineError = 'Rejection Qty cannot be added when subtracting quantity.';
       } else if (coatQty < 0 && Math.abs(coatQty) > currentProduced) {
         lineError = 'Printed quantity cannot reduce the total below zero.';
-      } else if (coatQty > 0 && coatQty + rejectionTotal > lineAvailable) {
-        lineError = `Cannot exceed available plain stock. Maximum additional quantity: ${lineAvailable}.`;
+      } else if (!stockRes?.isPriorToOpening && !stockRes?.noTrackingStart && coatQty > 0 && coatQty + rejectionTotal > lineAvailable) {
+        lineError = `Cannot exceed available plain stock. Maximum additional quantity: ${Math.max(0, lineAvailable)}.`;
       }
 
       const afterStock = coatQty < 0 ? lineAvailable + Math.abs(coatQty) : lineAvailable - coatQty - rejectionTotal;
@@ -2840,11 +2917,11 @@ exports.previewReadyQty = async (req, res) => {
       generalError = firstLineError;
     }
 
-    const openingPoolStock = availablePlainStock + currentProduced;
+    const openingPoolStock = availablePlainStock + currentProduced + currentRejectedStockQty;
     const totalRejectedAll = currentRejectedStockQty + totalRejected;
     const newPoolStock = isMultiLine
       ? activeLines.reduce((sum, l) => sum + (Number(l.afterStock) || 0), 0)
-      : (openingPoolStock - newTotalCoated - totalRejectedAll);
+      : (linesData[0]?.afterStock ?? 0);
 
     let rejectedSummaryText = '';
     if (isMultiLine) {
@@ -2863,7 +2940,9 @@ exports.previewReadyQty = async (req, res) => {
     const stockLabel = isPlain ? 'Plain Stock' : 'Coated Stock';
     const plainStockSummaryText = isMultiLine
       ? `${stockLabel} = ${newPoolStock}`
-      : `${stockLabel} = ${openingPoolStock} − ${newTotalCoated} − ${totalRejectedAll} rejected = ${newPoolStock}`;
+      : (totalCoatedNow < 0
+        ? `${stockLabel} = ${availablePlainStock} + ${Math.abs(totalCoatedNow)} = ${newPoolStock}`
+        : `${stockLabel} = ${availablePlainStock} − ${totalCoatedNow} − ${totalRejected} rejected = ${newPoolStock}`);
     const lineStockLines = activeLines.map(l => l.afterStockFormula);
 
     const hasInput = isMultiLine
@@ -2935,8 +3014,10 @@ exports.deleteQtyEntry = async (req, res) => {
     plan.balanceToMake = calculations.balanceToMake;
     plan.noOfBoxes = calculations.noOfBoxes;
     const isPlain = (plan.coatingShade || "").trim().toUpperCase() === "PLAIN";
+    if (entry.subType === "ready") {
+      await resolveEffectivePlanSplits(plan, null, true);
+    }
     if (isPlain) {
-      plan.stockAllocation = getEntryAllocationTotals(plan, plan.stockAllocationInitial);
       plan.appliedStockDeduction = calculations.producedQty;
     }
     await plan.save();
@@ -2991,11 +3072,23 @@ exports.updatePlan = async (req, res) => {
       stockSources: [...(plan.stockSources || [])]
     };
     const updateData = { ...req.body };
-    for (const field of ["balanceToMake", "noOfBoxes", "completed", "plainBottleStock", "lacquerCoatingCompletedQty", "qtyEntries", "orderQtyInitial", "producedQtyInitial", "stockAllocationInitial", "appliedStockDeduction", "allocationShortfall", "shortfallQty", "quantityHistory", "stockContext", "isExcelViewOnly"]) {
+    for (const field of ["balanceToMake", "noOfBoxes", "completed", "plainBottleStock", "lacquerCoatingCompletedQty", "qtyEntries", "orderQtyInitial", "producedQtyInitial", "stockAllocationInitial", "appliedStockDeduction", "allocationShortfall", "shortfallQty", "quantityHistory", "stockContext", "isExcelViewOnly", "carriedProducedQty"]) {
       delete updateData[field];
     }
-    updateData.isEditedAfterImport = true;
-    updateData.lastEditedAt = new Date();
+    const contentChanged =
+      (updateData.orderQty !== undefined && Number(updateData.orderQty) !== Number(plan.orderQty)) ||
+      (updateData.producedQty !== undefined && Number(updateData.producedQty) !== Number(plan.producedQty)) ||
+      (updateData.boxQty !== undefined && Number(updateData.boxQty || 0) !== Number(plan.boxQty || 0)) ||
+      (updateData.coatingShade !== undefined && String(updateData.coatingShade || "") !== String(plan.coatingShade || "")) ||
+      (updateData.printingToBeDone !== undefined && String(updateData.printingToBeDone || "") !== String(plan.printingToBeDone || "")) ||
+      (updateData.textColor !== undefined && String(updateData.textColor || "") !== String(plan.textColor || "")) ||
+      (updateData.remarks !== undefined && String(updateData.remarks || "") !== String(plan.remarks || ""));
+    if (contentChanged || req.body.isEditedAfterImport === true) {
+      updateData.isEditedAfterImport = true;
+      updateData.lastEditedAt = new Date();
+    } else {
+      delete updateData.isEditedAfterImport;
+    }
     if (!plan.originalImportedValues) {
       updateData.originalImportedValues = {
         orderQty: plan.orderQty,
@@ -3180,9 +3273,7 @@ exports.updatePlan = async (req, res) => {
           ? splits.map(s => `${s.readyBoxes} (${s.bottleName}) · Loose: ${s.looseQty}`)
           : [];
       } else {
-        plan.stockSources = [];
-        plan.stockAllocation = [];
-        plan.stockAllocationInitial = [];
+        await resolveEffectivePlanSplits(plan, null, true);
       }
       plan.appliedStockDeduction = 0;
       if (!String(nextCompany?.name || plan.companyName || plan.companyId?.name || "").toUpperCase().includes("SHRENO")) {
@@ -3471,7 +3562,7 @@ exports.getComputedStats = async (req, res) => {
     const userBoxQty = Number(boxQtyParam) || 0;
     const boxQty = userBoxQty > 0 ? userBoxQty : (Number(bottlePerBox?.bottlePerBox) || 0);
     let plainStockWarning = null;
-    if (includeSelectedStock === "true" && isPlainShade && bottleName && effectiveCompanyId && mongoose.Types.ObjectId.isValid(effectiveCompanyId)) {
+    if (isPlainShade && bottleName && effectiveCompanyId && mongoose.Types.ObjectId.isValid(effectiveCompanyId)) {
       const warningRows = await getPlainStockWarnings([{
         companyId: effectiveCompanyId,
         brandId,
@@ -3484,55 +3575,6 @@ exports.getComputedStats = async (req, res) => {
         stockLineKeys
       }], stockCache, { excludePlanIds });
       plainStockWarning = warningRows.get("0") || null;
-    } else if (isPlainShade && bottleName && effectiveCompanyId && mongoose.Types.ObjectId.isValid(effectiveCompanyId) && orderQty > 0) {
-      const targetDate = planDate ? new Date(planDate) : new Date();
-      const startOfDay = new Date(targetDate);
-      startOfDay.setUTCHours(0, 0, 0, 0);
-      const endOfDay = new Date(targetDate);
-      endOfDay.setUTCHours(23, 59, 59, 999);
-      const excludedPlanIds = String(excludePlanIds || "")
-        .split(",")
-        .filter(mongoose.Types.ObjectId.isValid)
-        .map(id => new mongoose.Types.ObjectId(id));
-      const currentDayRows = await PrintingPlan.find({
-        isDeleted: false,
-        isExcelViewOnly: { $ne: true },
-        companyId: effectiveCompanyId,
-        coatingShade: { $regex: /^PLAIN$/i },
-        bottleName: { $regex: new RegExp(`^${String(bottleName).trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, "i") },
-        planDate: { $gte: startOfDay, $lte: endOfDay },
-        ...(excludedPlanIds.length > 0 ? { _id: { $nin: excludedPlanIds } } : {})
-      }).select('orderQty producedQty stockAllocation companyId createdAt').sort({ createdAt: 1, _id: 1 }).lean();
-      const editedPlan = excludedPlanIds.length === 1
-        ? await PrintingPlan.findById(excludedPlanIds[0]).select('createdAt _id').lean()
-        : null;
-      const sourceSet = new Set(warningSources);
-      const readyDeductedToday = currentDayRows.reduce((sum, row) => {
-        if (Array.isArray(row.stockAllocation) && row.stockAllocation.length > 0) {
-          return sum + row.stockAllocation
-            .filter(allocation => sourceSet.has((allocation.companyId?._id || allocation.companyId)?.toString()))
-            .reduce((allocated, allocation) => allocated + (Number(allocation.qty) || 0), 0);
-        }
-        return sourceSet.has((row.companyId?._id || row.companyId)?.toString())
-          ? sum + (Number(row.producedQty) || 0)
-          : sum;
-      }, 0);
-      const priorRows = editedPlan
-        ? currentDayRows.filter(row =>
-          row.createdAt < editedPlan.createdAt ||
-          (row.createdAt.getTime() === editedPlan.createdAt.getTime() && row._id.toString() < editedPlan._id.toString())
-        )
-        : currentDayRows;
-      const runningOrderQty = priorRows.reduce((sum, row) => sum + (Number(row.orderQty) || 0), orderQty);
-      const openingStock = allocationAvailable + readyDeductedToday;
-      const overBy = Math.max(0, runningOrderQty - openingStock);
-      plainStockWarning = {
-        hasWarning: overBy > 0,
-        runningOrderQty,
-        openingStock,
-        overBy,
-        tooltip: `Running Order Qty: ${runningOrderQty} · Opening stock: ${openingStock} · Over by: ${overBy}`
-      };
     }
 
     res.status(200).json({
@@ -3702,16 +3744,23 @@ exports.importPreviousDay = async (req, res) => {
       const isShreno = !isPlain && await isShrenoPrintingPlan(finalValues);
       const sourceProd = Number(finalValues.producedQty) || 0;
       const originalOrd = Number(finalValues.orderQty) || 0;
-      const soldFromChallans = Number(c.sourcePlan.soldQty || 0);
+      const sourceRejected = (c.sourcePlan.qtyEntries || [])
+        .filter(e => !e.isDeleted && (e.subType === "ready" || e.subType === "carried"))
+        .reduce((sum, e) => sum + (Number(e.rejectionQty) || 0), 0);
 
-      const carryForwardOrder = Math.max(0, originalOrd - soldFromChallans);
-      const carryForwardProduced = Math.max(0, sourceProd - soldFromChallans);
+      // Exact copy of the source row: nothing is recalculated into different numbers
+      const carryForwardOrder = originalOrd;
+      const carryForwardProduced = sourceProd;
       const prod = carryForwardProduced;
       finalValues.orderQty = carryForwardOrder;
+      finalValues.orderQtyInitial = carryForwardOrder;
       finalValues.producedQty = carryForwardProduced;
-      finalValues.soldQty = 0;
-      finalValues.dispatchBalance = carryForwardProduced;
-      finalValues.dispatchPendingQty = carryForwardProduced;
+      finalValues.producedQtyInitial = carryForwardProduced;
+      finalValues.balanceToMake = calculateBalanceToMake(carryForwardOrder, prod);
+      const boxQtyNum = Number(finalValues.boxQty) || 0;
+      if ((finalValues.noOfBoxes === undefined || finalValues.noOfBoxes === null) && boxQtyNum > 0) {
+        finalValues.noOfBoxes = carryForwardOrder > 0 ? Math.ceil(carryForwardOrder / boxQtyNum) : 0;
+      }
       if (isPlain && (!finalValues.plainBottleStock || finalValues.plainBottleStock === 0)) {
         const stockDoc = await findPlainBottleStockDoc(finalValues.bottleName, finalValues.companyId);
         finalValues.plainBottleStock = stockDoc?.availableQuantity || 0;
@@ -3824,18 +3873,20 @@ exports.importPreviousDay = async (req, res) => {
         ? carriedBottleSplits.map(b => b.readyBoxes === null ? `Missing Bottle Per Box master (${b.bottleName})` : `${b.readyBoxes} (${b.bottleName}) · Loose: ${b.looseQty}`)
         : [];
 
-      const bottleSplits = carriedBottleSplits.length > 0
-        ? carriedBottleSplits
-        : ((Array.isArray(c.sourcePlan.bottleSplits) && c.sourcePlan.bottleSplits.length > 0)
-          ? c.sourcePlan.bottleSplits.map(b => ({
-            bottleId: b.bottleId?._id || b.bottleId,
-            bottleName: b.bottleName,
-            bottlePerBox: b.bottlePerBox,
-            qty: b.qty,
-            readyBoxes: b.readyBoxes,
-            looseQty: b.looseQty
-          }))
-          : (finalValues.bottleSplits || []));
+      const bottleSplits = prod > 0
+        ? (carriedBottleSplits.length > 0
+          ? carriedBottleSplits
+          : ((Array.isArray(c.sourcePlan.bottleSplits) && c.sourcePlan.bottleSplits.length > 0)
+            ? c.sourcePlan.bottleSplits.map(b => ({
+              bottleId: b.bottleId?._id || b.bottleId,
+              bottleName: b.bottleName,
+              bottlePerBox: b.bottlePerBox,
+              qty: b.qty,
+              readyBoxes: b.readyBoxes,
+              looseQty: b.looseQty
+            }))
+            : (finalValues.bottleSplits || [])))
+        : [];
 
       const snapshot = {
         orderQty: finalValues.orderQty,
@@ -3843,9 +3894,9 @@ exports.importPreviousDay = async (req, res) => {
         balanceToMake: finalValues.balanceToMake,
         boxQty: finalValues.boxQty,
         noOfBoxes: finalValues.noOfBoxes,
-        dispatchBalance: carryForwardProduced,
-        dispatchPendingQty: carryForwardProduced,
-        soldQty: 0,
+        dispatchBalance: finalValues.dispatchBalance ?? null,
+        dispatchPendingQty: finalValues.dispatchPendingQty ?? null,
+        soldQty: finalValues.soldQty ?? null,
         readyBoxes: totalReadyBoxes,
         looseQty: totalLooseQty,
         bottleSplits,
@@ -3874,18 +3925,20 @@ exports.importPreviousDay = async (req, res) => {
         bottleSplits,
         readyBoxes: totalReadyBoxes,
         looseQty: totalLooseQty,
-        showLooseQty: isPlain ? (prod > 0) : undefined,
+        showLooseQty: isPlain ? (prod > 0) : (prod > 0 || totalLooseQty > 0),
         bottlePerBoxLines: isPlain ? bottlePerBoxLines : finalValues.bottlePerBoxLines,
         readyBoxesLines: isPlain ? readyBoxesLines : finalValues.readyBoxesLines,
         stockSources: (c.sourcePlan.stockSources && c.sourcePlan.stockSources.length > 0)
           ? c.sourcePlan.stockSources
           : (c.sourcePlan.companyId ? [c.sourcePlan.companyId] : []),
-        producedQtyInitial: prod,
         qtyEntries: [
-          ...(prod > 0 ? [{
+          ...((prod > 0 || sourceRejected > 0) ? [{
             type: 'producedQty',
             subType: 'carried',
             qty: prod,
+            rejectionQty: sourceRejected,
+            rejectionBoxes: 0,
+            rejectionLooseQty: sourceRejected,
             runningTotal: prod,
             stockAllocation: carriedSplit,
             note: `Carried from ${sourceDate || prev}`,
@@ -4404,11 +4457,7 @@ exports.getPlansPaginated = async (req, res) => {
       const plainStockWarning = stockWarnings.get(plan._id.toString()) || null;
       const displayedPlainStock = isPlainShade
         ? Number(plainStockWarning?.plainStock ?? coatedStockAvailable)
-        : (coatedStockAvailable > 0
-          ? coatedStockAvailable
-          : (Number(plan.lacquerCoatingCompletedQty) > 0
-            ? Math.max(0, Number(plan.lacquerCoatingCompletedQty) - Number(producedQty || 0))
-            : (Number(plan.plainBottleStock) || 0)));
+        : Number(coatedStockAvailable) || 0;
 
       let rowUsedFrom = [];
       let rowUsedFromTooltip = '';
@@ -4452,7 +4501,7 @@ exports.getPlansPaginated = async (req, res) => {
         producedQty: producedQty,
         readyQty: producedQty,
         readyRejectionQty: (plan.qtyEntries || [])
-          .filter(entry => !entry.isDeleted && entry.subType === "ready")
+          .filter(entry => !entry.isDeleted && (entry.subType === "ready" || entry.subType === "carried"))
           .reduce((sum, entry) => sum + (Number(entry.rejectionQty) || 0), 0),
         balanceToMake: balanceToMake,
         completed,

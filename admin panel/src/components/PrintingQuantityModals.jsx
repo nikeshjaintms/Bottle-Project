@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import Swal from 'sweetalert2';
 import API from '../services/api';
+import { hasPositiveLooseQty } from '../utils/planQuantityUtils';
 
 const isPlainPlan = plan => (plan?.coatingShade || '').trim().toUpperCase() === 'PLAIN';
 
@@ -386,7 +387,7 @@ function PrintingQuantityModal({ show, plan, subType, onClose, onSave }) {
                         const readyBoxSummary = getReadyBoxFields({ boxQty: boxSize, producedQty: nextQty });
                         return (
                           <small className="text-muted d-block">
-                            Ready Boxes = <strong>{readyBoxSummary.readyBoxes ?? 0}</strong> · Loose = <strong>{readyBoxSummary.looseQty ?? 0}</strong>
+                            Ready Boxes = <strong>{readyBoxSummary.readyBoxes ?? 0}</strong>{hasPositiveLooseQty(readyBoxSummary.looseQty) ? <> · Loose = <strong>{readyBoxSummary.looseQty}</strong></> : null}
                           </small>
                         );
                       })()}
@@ -765,8 +766,8 @@ export function PrintingPlainReadyQtyModal({ show, plan, onClose, onSave }) {
                             </label>
                           </div>
                           <div className="d-flex align-items-center gap-2 small">
-                            <span className="badge bg-soft-primary text-primary border" title="Available stock for this entry">
-                              Stock: <b>{line.available}</b>
+                            <span className="badge bg-soft-primary text-primary border" title="Available stock after this entry">
+                              Stock: <b>{line.afterStock ?? line.available}</b>
                             </span>
                             <span className="badge bg-light text-dark border" title="Bottle Per Box from master">
                               BPB: <b>{line.bottlePerBox || '-'}</b>

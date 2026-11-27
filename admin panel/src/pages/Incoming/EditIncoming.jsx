@@ -101,6 +101,7 @@ export default function EditIncoming() {
   const [formData, setFormData] = useState({
     documentDate: new Date().toISOString().split('T')[0],
     deliveryNumber: '',
+    vehicleNo: '',
     billToId: '',
     poDate: '',
     poNo: '',
@@ -146,6 +147,7 @@ export default function EditIncoming() {
               ? data.incoming.documentDate.split('T')[0] 
               : data.incoming.date ? data.incoming.date.split('T')[0] : '',
             deliveryNumber: data.incoming.deliveryNumber || '',
+            vehicleNo: data.incoming.vehicleNo || '',
             billToId,
             poDate: data.incoming.poDate ? data.incoming.poDate.split('T')[0] : '',
             poNo: data.incoming.poNo || '',
@@ -240,6 +242,10 @@ export default function EditIncoming() {
         setClearedBottleCount(cleared);
         previousCompanyId.current = '';
       }
+    }
+    if (name === 'vehicleNo') {
+      setFormData(prev => ({ ...prev, vehicleNo: String(value || '').toUpperCase() }));
+      return;
     }
     setFormData(prev => ({ ...prev, [name]: value }));
   };
@@ -493,6 +499,7 @@ export default function EditIncoming() {
     const payload = new FormData();
     payload.append('date', formData.documentDate);
     payload.append('deliveryNumber', formData.deliveryNumber);
+    payload.append('vehicleNo', String(formData.vehicleNo || '').trim().toUpperCase());
     payload.append('billToId', formData.billToId);
     
     // Conditionally append PO fields if required and present
@@ -685,6 +692,7 @@ export default function EditIncoming() {
         previousCompanyId.current = String(scannedCompanyId || '');
       }
       if (res.deliveryNumber) setFormData(prev => ({ ...prev, deliveryNumber: res.deliveryNumber }));
+      if (res.vehicleNo) setFormData(prev => ({ ...prev, vehicleNo: res.vehicleNo }));
       if (res.documentDate) setFormData(prev => ({ ...prev, documentDate: res.documentDate }));
       if (res.billToId) setFormData(prev => ({ ...prev, billToId: res.billToId }));
 
@@ -807,7 +815,7 @@ export default function EditIncoming() {
         Swal.fire({
           icon: (res.unmatchedItems && res.unmatchedItems.length > 0) ? 'warning' : 'success',
           title: 'Invoice Parsed',
-          html: `Found Delivery No: <b>${res.deliveryNumber || 'N/A'}</b>, Bill To: <b>${res.billToName || 'N/A'}</b>.<br/>Matched ${res.items?.length || 0} items! ${warningText}`,
+          html: `Found Delivery No: <b>${res.deliveryNumber || 'N/A'}</b>${res.vehicleNo ? `, Vehicle No: <b>${res.vehicleNo}</b>` : ''}, Bill To: <b>${res.billToName || 'N/A'}</b>.<br/>Matched ${res.items?.length || 0} items! ${warningText}`,
           showConfirmButton: true
         });
         setMode('manual');
@@ -936,16 +944,29 @@ export default function EditIncoming() {
             </div>
           )}
 
-          <div className="row g-4 mb-4">
-            <div className="col-md-3">
+          <div className="row g-3 g-md-4 mb-4">
+            <div className="col-12 col-md-4 col-lg-2">
               <label className="form-label fw-bold small">Date *</label>
               <input type="date" className="form-control shadow-none" name="documentDate" value={formData.documentDate} onChange={handleInputChange} style={{ borderRadius: 10 }} />
             </div>
-            <div className="col-md-3">
+            <div className="col-12 col-md-4 col-lg-2">
               <label className="form-label fw-bold small">Challan / Delivery No *</label>
               <input type="text" className="form-control shadow-none" name="deliveryNumber" value={formData.deliveryNumber} onChange={handleInputChange} placeholder="Enter delivery no." style={{ borderRadius: 10 }} />
             </div>
-            <div className="col-md-3">
+            <div className="col-12 col-md-4 col-lg-2">
+              <label className="form-label fw-bold small">Vehicle No</label>
+              <input
+                type="text"
+                className="form-control shadow-none"
+                name="vehicleNo"
+                value={formData.vehicleNo}
+                onChange={handleInputChange}
+                onBlur={(e) => setFormData(prev => ({ ...prev, vehicleNo: String(e.target.value || '').trim().toUpperCase() }))}
+                placeholder="e.g. GJ 01 AB 1234"
+                style={{ borderRadius: 10 }}
+              />
+            </div>
+            <div className="col-12 col-md-6 col-lg-3">
               <label className="form-label fw-bold small">Bill To *</label>
               <Select 
                 options={companyOptions}
@@ -964,7 +985,7 @@ export default function EditIncoming() {
               )}
               {companyBottleError && <small className="text-danger d-block mt-1">{companyBottleError}</small>}
             </div>
-            <div className="col-md-3">
+            <div className="col-12 col-md-6 col-lg-3">
               <label className="form-label fw-bold small">Upload Image</label>
               <div className="d-flex align-items-end gap-2">
                 {imageFile && (

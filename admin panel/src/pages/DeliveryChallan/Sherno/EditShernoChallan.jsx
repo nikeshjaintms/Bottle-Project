@@ -14,7 +14,12 @@ import {
   withTrailingEmptyVariantLine,
   getEffectiveLineAvailability,
   capChallanLineQuantity,
+  buildBottleLinesFromAvailability,
+  updateBottleSubRow,
+  serializeBottleLinesForPayload,
+  getChallanAvailabilityError,
 } from '../challanVariantLines';
+import BottleSubRowsEditor from '../BottleSubRowsEditor';
 
 async function submitChallanWithMaterialCodeConfirmation({ payload, submit, onReject }) {
   let response = await submit(payload);
@@ -240,6 +245,13 @@ export default function EditShernoChallan() {
           total: it.total || '',
           remarks: it.remarks || '',
           boxCount: it.boxCount || 0,
+          bottleLines: Array.isArray(it.bottleLines) && it.bottleLines.length > 0
+            ? it.bottleLines.map((bl) => ({
+                ...bl,
+                fullBox: bl.boxes !== undefined && bl.boxes !== null ? String(bl.boxes) : '',
+                looseQty: bl.loose !== undefined && bl.loose !== null ? String(bl.loose) : '',
+              }))
+            : undefined,
         };
 
         const titleKey = (it.title || '').trim();
@@ -411,6 +423,7 @@ export default function EditShernoChallan() {
           targetLine.availableBoxes = d.availableBoxes;
           targetLine.availableLoose = d.availableLoose;
           targetLine.bottleName = d.bottleName;
+          targetLine.bottleLines = buildBottleLinesFromAvailability(d.bottleLines, targetLine.bottleLines) || undefined;
           if (d.bottlePerBox && (!targetLine.unit || targetLine.unit === 1)) {
             targetLine.unit = d.bottlePerBox;
           }
@@ -657,6 +670,7 @@ export default function EditShernoChallan() {
             unit: Number(vl.unit) || 1,
             total: Number(vl.total) || 0,
             remarks: vl.remarks || '',
+            ...(serializeBottleLinesForPayload(vl) ? { bottleLines: serializeBottleLinesForPayload(vl) } : {}),
           });
         }
       });
@@ -664,6 +678,11 @@ export default function EditShernoChallan() {
 
     if (payloadItems.length === 0) {
       return Swal.fire('Error', 'Please add at least one item description', 'warning');
+    }
+
+    const availErr = getChallanAvailabilityError(specGroups);
+    if (availErr) {
+      return Swal.fire('Stock Limit Exceeded', availErr, 'warning');
     }
 
     const payload = {
@@ -1141,6 +1160,15 @@ export default function EditShernoChallan() {
                         {/* Box Details */}
                         <td>
                           <div className="d-flex flex-column gap-1">
+                            {Array.isArray(line.bottleLines) && line.bottleLines.length > 1 ? (
+                              <BottleSubRowsEditor
+                                bottleLines={line.bottleLines}
+                                onChange={(subIdx, field, val) =>
+                                  setSpecGroups((prev) => updateBottleSubRow(prev, gIdx, lIdx, subIdx, field, val))
+                                }
+                              />
+                            ) : (
+                              <>
                             <div className="d-flex gap-1 align-items-center">
                               <input
                                 type="number"
@@ -1186,6 +1214,8 @@ export default function EditShernoChallan() {
                                 </>
                               );
                             })()}
+                              </>
+                            )}
                             {line.box && (
                               <div
                                 className="font-monospace text-primary fw-bold text-center"
@@ -1206,7 +1236,7 @@ export default function EditShernoChallan() {
                               value={line.unit}
                               onChange={(e) => handleGroupUnitChange(gIdx, e.target.value)}
                               title="BottlePerBox for this plain bottle group"
-                              required
+                              required={Boolean(group.plainBottle || line.description)}
                               style={{ height: 38, fontSize: 13, borderRadius: 8 }}
                             />
                           </td>

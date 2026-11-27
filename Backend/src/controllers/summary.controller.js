@@ -13,32 +13,67 @@ const { computeLivePlainStock } = require("../utils/stockRecompute");
 const SHRENO_COMPANY_ID = "6a17d6d3e933dc474615eb92";
 
 // Pagination defaults
-const DEFAULT_LIMIT = 20;
-const MAX_LIMIT = 50;
+const DEFAULT_LIMIT = 10;
+const MAX_LIMIT = 100;
 
 /**
- * Decode cursor format: "createdAt|_id"
+ * Decode row cursor format: "docId|itemIndex"
  */
-function decodeCursor(cursor) {
-  if (!cursor) return null;
-  try {
-    const [createdAtStr, id] = cursor.split("|");
-    return {
-      createdAt: new Date(createdAtStr),
-      _id: id
-    };
-  } catch {
-    return null;
-  }
+function decodeRowCursor(cursor) {
+  if (!cursor || typeof cursor !== "string") return null;
+  const sepIdx = cursor.lastIndexOf("|");
+  if (sepIdx <= 0) return null;
+  const docId = cursor.slice(0, sepIdx);
+  const itemIndex = Number(cursor.slice(sepIdx + 1));
+  if (!docId || !Number.isFinite(itemIndex)) return null;
+  return { docId, itemIndex };
 }
 
 /**
- * Encode cursor format: "createdAt|_id"
+ * Encode row cursor format: "docId|itemIndex"
  */
-function encodeCursor(doc) {
-  if (!doc) return null;
-  const createdAt = doc.createdAt || new Date();
-  return `${createdAt.toISOString()}|${doc._id.toString()}`;
+function encodeRowCursor(row) {
+  if (!row || row.docId === undefined || row.docId === null) return null;
+  const itemIndex = Number.isFinite(Number(row.itemIndex)) ? Number(row.itemIndex) : 0;
+  return `${String(row.docId)}|${itemIndex}`;
+}
+
+/**
+ * Shared row-level cursor pagination helper for Incoming, Dispatch, and Shreno Incoming.
+ * Cuts by flattened row (document + itemIndex) so multi-item documents split cleanly across loads.
+ */
+function paginateSummaryRows(allItems, { cursor, page = 1, limit = DEFAULT_LIMIT } = {}) {
+  const parsedLimit = Math.min(Math.max(1, parseInt(limit, 10) || DEFAULT_LIMIT), MAX_LIMIT);
+  const parsedPage = Math.max(1, parseInt(page, 10) || 1);
+  const total = allItems.length;
+  const totalPages = Math.max(1, Math.ceil(total / parsedLimit));
+
+  let startIndex = 0;
+  const decoded = decodeRowCursor(cursor);
+  if (decoded) {
+    const matchIdx = allItems.findIndex(
+      (r) => String(r.docId) === decoded.docId && Number(r.itemIndex ?? 0) === decoded.itemIndex
+    );
+    startIndex = matchIdx >= 0 ? matchIdx + 1 : total;
+  } else {
+    startIndex = (parsedPage - 1) * parsedLimit;
+  }
+
+  const pagedItems = allItems.slice(startIndex, startIndex + parsedLimit);
+  const hasMore = startIndex + pagedItems.length < total;
+  const nextCursor = hasMore && pagedItems.length > 0
+    ? encodeRowCursor(pagedItems[pagedItems.length - 1])
+    : null;
+
+  return {
+    items: pagedItems,
+    total,
+    page: parsedPage,
+    limit: parsedLimit,
+    totalPages,
+    nextCursor,
+    hasMore
+  };
 }
 
 /**
@@ -52,21 +87,28 @@ function isShrenoCompany(companyId, companyDoc) {
 }
 
 /**
- * Helper to build bottle resolver cache
+ * Helper to build bottle resolver cache (BottlePerBox + BottleSpec fallback mapping)
  */
 async function getBottleMasterData() {
-  const allBottlePerBoxes = await BottlePerBox.find({ isDeleted: { $ne: true } }).lean();
+  const [allBottlePerBoxes, allBottleSpecs] = await Promise.all([
+    BottlePerBox.find({ isDeleted: { $ne: true } }).lean(),
+    BottleSpec.find({ isDeleted: { $ne: true } }).select("_id bottleName").lean()
+  ]);
   const idMap = new Map();
   for (const b of allBottlePerBoxes) {
     idMap.set(b._id.toString(), b);
   }
-  return { allBottlePerBoxes, idMap };
+  const specIdMap = new Map();
+  for (const s of allBottleSpecs) {
+    specIdMap.set(s._id.toString(), s);
+  }
+  return { allBottlePerBoxes, idMap, allBottleSpecs, specIdMap };
 }
 
 /**
- * Resolve a bottle reference (ObjectId, string, or null) to a canonical BottlePerBox or unmatched entry
+ * Resolve a bottle reference (ObjectId, BottleSpec ID, string, or null) to a canonical BottlePerBox or unmatched entry
  */
-function resolveBottleReference(bottleRef, allBottlePerBoxes, idMap) {
+function resolveBottleReference(bottleRef, allBottlePerBoxes, idMap, specIdMap = null) {
   if (!bottleRef) {
     return {
       bottleId: "unspecified",
@@ -77,7 +119,7 @@ function resolveBottleReference(bottleRef, allBottlePerBoxes, idMap) {
     };
   }
 
-  // 1. If it's an ObjectId or 24-hex string
+  // 1. If it's an ObjectId or 24-hex string in BottlePerBox
   const strRef = typeof bottleRef === 'object' && bottleRef._id ? bottleRef._id.toString() : String(bottleRef).trim();
   if (mongoose.Types.ObjectId.isValid(strRef) && idMap.has(strRef)) {
     const b = idMap.get(strRef);
@@ -90,10 +132,41 @@ function resolveBottleReference(bottleRef, allBottlePerBoxes, idMap) {
     };
   }
 
-  // 2. If it's a string name or text (or ObjectId not in BottlePerBox)
-  const matchResult = matchBottleNameFromMaster(strRef, allBottlePerBoxes);
+  // 1b. If it's a BottleSpec._id saved by an import, resolve via spec.bottleName -> BottlePerBox
+  if (mongoose.Types.ObjectId.isValid(strRef) && specIdMap && specIdMap.has(strRef)) {
+    const specDoc = specIdMap.get(strRef);
+    const specName = specDoc?.bottleName ? String(specDoc.bottleName).trim() : "";
+    if (specName) {
+      const specMatch = matchBottleNameFromMaster(specName, allBottlePerBoxes);
+      if (!specMatch.unmatched && specMatch.bottleName && specMatch.bottleName !== 'MISSING') {
+        const matchedDoc = specMatch.matchedBottle || allBottlePerBoxes.find(b => b.bottleName === specMatch.bottleName);
+        if (matchedDoc) {
+          return {
+            bottleId: matchedDoc._id.toString(),
+            bottleName: matchedDoc.bottleName,
+            plainBottleName: matchedDoc.plainBottleName || matchedDoc.bottleName,
+            isUnmatched: false,
+            rawRef: strRef
+          };
+        }
+      }
+      return {
+        bottleId: `unmatched_${encodeURIComponent(specName)}`,
+        bottleName: specName,
+        plainBottleName: specName,
+        isUnmatched: true,
+        rawRef: strRef
+      };
+    }
+  }
+
+  // 2. If it's a string name or text (or populated object)
+  const nameToMatch = (typeof bottleRef === 'object' && (bottleRef.plainBottleName || bottleRef.bottleName))
+    ? String(bottleRef.plainBottleName || bottleRef.bottleName).trim()
+    : strRef;
+  const matchResult = matchBottleNameFromMaster(nameToMatch, allBottlePerBoxes);
   if (!matchResult.unmatched && matchResult.bottleName && matchResult.bottleName !== 'MISSING') {
-    const matchedDoc = allBottlePerBoxes.find(b => b.bottleName === matchResult.bottleName);
+    const matchedDoc = matchResult.matchedBottle || allBottlePerBoxes.find(b => b.bottleName === matchResult.bottleName);
     if (matchedDoc) {
       return {
         bottleId: matchedDoc._id.toString(),
@@ -106,7 +179,7 @@ function resolveBottleReference(bottleRef, allBottlePerBoxes, idMap) {
   }
 
   // 3. Fallback: flag as unmatched bottle so it is NEVER silently dropped
-  const cleanName = strRef.length > 50 ? strRef.substring(0, 50) + "..." : strRef;
+  const cleanName = nameToMatch.length > 50 ? nameToMatch.substring(0, 50) + "..." : nameToMatch;
   return {
     bottleId: `unmatched_${encodeURIComponent(cleanName)}`,
     bottleName: cleanName,
@@ -119,9 +192,20 @@ function resolveBottleReference(bottleRef, allBottlePerBoxes, idMap) {
 /**
  * Build a matcher function for a target bottle
  */
-async function buildBottleMatcher(bottleId, allBottlePerBoxes, idMap, companyId = null) {
+async function buildBottleMatcher(bottleId, allBottlePerBoxes, idMap, companyId = null, specIdMap = null) {
   if (!bottleId || bottleId === 'all') {
     return () => true;
+  }
+
+  if (String(bottleId).startsWith("unmatched_") || bottleId === "unspecified") {
+    const targetBottleName = bottleId === "unspecified"
+      ? "Unspecified Bottle"
+      : decodeURIComponent(String(bottleId).replace("unmatched_", ""));
+    return (bottleRef) => {
+      const resolved = resolveBottleReference(bottleRef, allBottlePerBoxes, idMap, specIdMap);
+      if (!resolved) return false;
+      return resolved.bottleId === bottleId || resolved.bottleName.toLowerCase() === targetBottleName.toLowerCase();
+    };
   }
 
   const { getConnectedBottleInfo, normalizeName } = require('../utils/connectedBottlesHelper');
@@ -129,7 +213,7 @@ async function buildBottleMatcher(bottleId, allBottlePerBoxes, idMap, companyId 
 
   if (connectedInfo && connectedInfo.bottleIds && connectedInfo.bottleIds.length > 0) {
     return (bottleRef) => {
-      const resolved = resolveBottleReference(bottleRef, allBottlePerBoxes, idMap);
+      const resolved = resolveBottleReference(bottleRef, allBottlePerBoxes, idMap, specIdMap);
       if (!resolved) return false;
       if (connectedInfo.bottleIdStrings.includes(resolved.bottleId)) return true;
       if (connectedInfo.bottleNames.includes(resolved.bottleName) || connectedInfo.bottleNames.includes(resolved.plainBottleName)) return true;
@@ -139,69 +223,76 @@ async function buildBottleMatcher(bottleId, allBottlePerBoxes, idMap, companyId 
     };
   }
 
-  let targetBottleName = "";
-  if (bottleId.startsWith("unmatched_")) {
-    targetBottleName = decodeURIComponent(bottleId.replace("unmatched_", ""));
-  } else {
-    targetBottleName = bottleId;
-  }
-
+  const targetBottleName = String(bottleId);
   return (bottleRef) => {
-    const resolved = resolveBottleReference(bottleRef, allBottlePerBoxes, idMap);
-    return resolved && resolved.bottleName.toLowerCase() === targetBottleName.toLowerCase();
+    const resolved = resolveBottleReference(bottleRef, allBottlePerBoxes, idMap, specIdMap);
+    return resolved && (resolved.bottleId === bottleId || resolved.bottleName.toLowerCase() === targetBottleName.toLowerCase());
   };
 }
 
-exports.getIncomingPaginated = async (req, res) => {
-  try {
-    const { companyId, bottleId, limit = DEFAULT_LIMIT, cursor, fromDate, toDate, search, financialYear } = req.query;
-    if (!companyId) {
-      return res.status(400).json({ success: false, message: "companyId parameter is required" });
-    }
+function buildEffectiveDateQuery(fieldName, effectiveFrom, effectiveTo, allowNullDates) {
+  if (!effectiveFrom && !effectiveTo) return null;
+  const dateRange = {};
+  if (effectiveFrom) dateRange.$gte = effectiveFrom;
+  if (effectiveTo) dateRange.$lte = effectiveTo;
+  if (allowNullDates) {
+    return {
+      $or: [
+        { [fieldName]: dateRange },
+        { [fieldName]: null },
+        { [fieldName]: { $exists: false } }
+      ]
+    };
+  }
+  return { [fieldName]: dateRange };
+}
 
-    const {
-      getFinancialYearRange,
-      getCurrentFinancialYear,
-      computeOldStockForBottles
-    } = require('../utils/financialYear');
+function resolveFyDateWindow({ financialYear, fromDate, toDate }) {
+  const { getFinancialYearRange, getCurrentFinancialYear } = require('../utils/financialYear');
+  const currentFY = getCurrentFinancialYear();
+  const activeFY = financialYear !== undefined ? financialYear : currentFY;
+  const fyRange = getFinancialYearRange(activeFY);
 
-    const currentFY = getCurrentFinancialYear();
-    const activeFY = financialYear !== undefined ? financialYear : currentFY;
-    const fyRange = getFinancialYearRange(activeFY);
+  let effectiveFrom = null;
+  let effectiveTo = null;
+  if (fyRange) {
+    effectiveFrom = fyRange.startDate;
+    effectiveTo = fyRange.endDate;
+  }
+  if (fromDate) {
+    const from = new Date(fromDate);
+    from.setHours(0, 0, 0, 0);
+    effectiveFrom = effectiveFrom ? new Date(Math.max(effectiveFrom.getTime(), from.getTime())) : from;
+  }
+  if (toDate) {
+    const to = new Date(toDate);
+    to.setHours(23, 59, 59, 999);
+    effectiveTo = effectiveTo ? new Date(Math.min(effectiveTo.getTime(), to.getTime())) : to;
+  }
+  return { activeFY, fyRange, effectiveFrom, effectiveTo, allowNullDates: !fromDate && !toDate };
+}
 
-    let effectiveFrom = null;
-    let effectiveTo = null;
-    if (fyRange) {
-      effectiveFrom = fyRange.startDate;
-      effectiveTo = fyRange.endDate;
-    }
-    if (fromDate) {
-      const from = new Date(fromDate);
-      from.setHours(0, 0, 0, 0);
-      effectiveFrom = effectiveFrom ? new Date(Math.max(effectiveFrom.getTime(), from.getTime())) : from;
-    }
-    if (toDate) {
-      const to = new Date(toDate);
-      to.setHours(23, 59, 59, 999);
-      effectiveTo = effectiveTo ? new Date(Math.min(effectiveTo.getTime(), to.getTime())) : to;
-    }
+async function computeSummaryIncomingData({ companyId, bottleId, fromDate, toDate, search, financialYear }) {
+  const { computeOldStockForBottles } = require('../utils/financialYear');
+  const { activeFY, fyRange, effectiveFrom, effectiveTo, allowNullDates } = resolveFyDateWindow({ financialYear, fromDate, toDate });
+  const { allBottlePerBoxes, idMap, specIdMap, allBottleSpecs } = await getBottleMasterData();
+  const matchesTargetBottle = await buildBottleMatcher(bottleId, allBottlePerBoxes, idMap, companyId, specIdMap);
 
-    const parsedLimit = Math.min(parseInt(limit) || DEFAULT_LIMIT, MAX_LIMIT);
-    const company = await Company.findById(companyId).lean();
-    const isShreno = isShrenoCompany(companyId, company);
-    const { allBottlePerBoxes, idMap } = await getBottleMasterData();
+  const billToIdCondition = mongoose.Types.ObjectId.isValid(companyId)
+    ? { $in: [new mongoose.Types.ObjectId(companyId), String(companyId)] }
+    : companyId;
+  const query = { billToId: billToIdCondition, isDeleted: { $ne: true } };
 
-    // Build bottle matcher
-    const matchesTargetBottle = await buildBottleMatcher(bottleId, allBottlePerBoxes, idMap, companyId);
-
-    // Build query
-    const billToIdCondition = mongoose.Types.ObjectId.isValid(companyId)
-      ? { $in: [new mongoose.Types.ObjectId(companyId), String(companyId)] }
-      : companyId;
-    const query = { billToId: billToIdCondition, isDeleted: { $ne: true } };
-    if (bottleId && bottleId !== 'all') {
+  let targetBottlesForOldStock = [];
+  if (bottleId && bottleId !== 'all') {
+    if (!String(bottleId).startsWith('unmatched_') && bottleId !== 'unspecified') {
       const { getConnectedBottleInfo } = require('../utils/connectedBottlesHelper');
       const connInfo = await getConnectedBottleInfo(companyId, bottleId);
+      if (connInfo && connInfo.bottles && connInfo.bottles.length > 0) {
+        targetBottlesForOldStock = connInfo.bottles;
+      } else {
+        targetBottlesForOldStock = [bottleId];
+      }
       if (connInfo && connInfo.bottleIds && connInfo.bottleIds.length > 0) {
         const bottleIdsArr = [];
         for (const bId of connInfo.bottleIds) {
@@ -212,357 +303,363 @@ exports.getIncomingPaginated = async (req, res) => {
             bottleIdsArr.push(bId);
           }
         }
+        const nameSet = new Set((connInfo.bottleNames || []).map(n => String(n).trim().toLowerCase()));
+        for (const sp of allBottleSpecs) {
+          if (sp.bottleName && nameSet.has(sp.bottleName.trim().toLowerCase())) {
+            bottleIdsArr.push(sp._id);
+            bottleIdsArr.push(String(sp._id));
+          }
+        }
         query["items.bottleId"] = { $in: bottleIdsArr };
       }
     }
+  }
 
-    if (effectiveFrom || effectiveTo) {
-      const dateRange = {};
-      if (effectiveFrom) dateRange.$gte = effectiveFrom;
-      if (effectiveTo) dateRange.$lte = effectiveTo;
-      query.documentDate = dateRange;
-    }
+  const dateQuery = buildEffectiveDateQuery('documentDate', effectiveFrom, effectiveTo, allowNullDates);
+  if (dateQuery) {
+    Object.assign(query, dateQuery);
+  }
 
-    // Keyset pagination: cursor-based
-    const cursorData = decodeCursor(cursor);
-    if (cursorData) {
-      const cursorObjectId = mongoose.Types.ObjectId.isValid(cursorData._id)
-        ? new mongoose.Types.ObjectId(cursorData._id)
-        : cursorData._id;
-      query.$or = [
-        { createdAt: { $lt: cursorData.createdAt } },
-        { createdAt: cursorData.createdAt, _id: { $lt: cursorObjectId } }
-      ];
-      // Exclude OLD STOCK on subsequent pages so it only ever appears on page 1
-      query.deliveryNumber = { $not: /^\s*old\s*stock\s*$/i };
-    }
+  const oldStockMatchExpr = {
+    $or: [
+      { $eq: ["$isOpeningBalance", true] },
+      { $eq: ["$isOldStock", true] },
+      { $regexMatch: { input: { $ifNull: ["$deliveryNumber", ""] }, regex: "^\\s*old\\s*stock\\s*$", options: "i" } },
+      { $regexMatch: { input: { $ifNull: ["$challanNo", ""] }, regex: "^\\s*old\\s*stock\\s*$", options: "i" } }
+    ]
+  };
 
-    // Fetch more than limit to account for bottle/search filtering
-    const fetchSize = parsedLimit * 3; // Fetch 3x to have buffer for filtering
+  const docs = await Incoming.aggregate([
+    { $match: query },
+    { $addFields: { isOldStockSort: { $cond: [oldStockMatchExpr, 0, 1] } } },
+    { $sort: { isOldStockSort: 1, documentDate: 1, createdAt: 1, _id: 1 } }
+  ]);
 
-    const oldStockMatchExpr = {
-      $or: [
-        { $eq: ["$isOpeningBalance", true] },
-        { $eq: ["$isOldStock", true] },
-        {
-          $regexMatch: {
-            input: { $ifNull: ["$deliveryNumber", ""] },
-            regex: "^\\s*old\\s*stock\\s*$",
-            options: "i"
-          }
-        },
-        {
-          $regexMatch: {
-            input: { $ifNull: ["$challanNo", ""] },
-            regex: "^\\s*old\\s*stock\\s*$",
-            options: "i"
-          }
-        }
-      ]
-    };
+  const searchLower = search && search.trim() ? search.trim().toLowerCase() : '';
+  const processedItems = [];
 
-    const incomingPipeline = [
-      { $match: query },
-      {
-        $addFields: {
-          isOldStockSort: {
-            $cond: [
-              oldStockMatchExpr,
-              0,
-              1
-            ]
-          }
-        }
-      },
-      {
-        $sort: {
-          isOldStockSort: 1,
-          createdAt: -1,
-          _id: -1
-        }
-      },
-      { $limit: fetchSize + 1 }
-    ];
+  for (const inc of docs) {
+    const isOldStockRow = Boolean(
+      inc.isOldStock ||
+      inc.isOpeningBalance ||
+      /^\s*old\s*stock\s*$/i.test(String(inc.deliveryNumber || inc.challanNo || ''))
+    );
+    for (let itemIdx = 0; itemIdx < (inc.items || []).length; itemIdx++) {
+      const item = inc.items[itemIdx];
+      const ref = item.bottleId || item.bottleName;
+      const resolved = resolveBottleReference(ref, allBottlePerBoxes, idMap, specIdMap);
+      if (!matchesTargetBottle(ref)) continue;
 
-    const docs = await Incoming.aggregate(incomingPipeline);
-
-    const hasMore = docs.length > fetchSize;
-
-    // Process items (flatten bottle structure for display), filter by bottle
-    const processedItems = [];
-    let lastDoc = null;
-
-    for (const inc of docs.slice(0, fetchSize)) {
-      lastDoc = inc;
-      for (const item of inc.items || []) {
-        const resolved = resolveBottleReference(item.bottleId, allBottlePerBoxes, idMap);
-
-        // Filter by target bottle
-        if (!matchesTargetBottle(item.bottleId)) {
-          continue;
-        }
-
-        // Apply search filter
-        if (search && !resolved.bottleName.toLowerCase().includes(search.toLowerCase())) {
-          continue;
-        }
-
-        const totalQty = Number(item.totalQty) || (Number(item.box || 0) * Number(item.qty || 0)) || 0;
-        const poOrderQty = Number(inc.poOrderQty) || null;
-
-        const isOldStockRow = Boolean(
-          inc.isOldStock ||
-          inc.isOpeningBalance ||
-          /^\s*old\s*stock\s*$/i.test(String(inc.deliveryNumber || inc.challanNo || ''))
-        );
-
-        processedItems.push({
-          _id: `${inc._id}_${item._id || processedItems.length}`,
-          docId: inc._id,
-          // New field names (what page reads)
-          date: inc.documentDate || inc.createdAt,
-          challanNo: inc.deliveryNumber || "-",
-          // Old field names (backward compat)
-          documentDate: inc.documentDate || inc.createdAt,
-          deliveryNumber: inc.deliveryNumber || "-",
-          poNo: inc.poNo || "-",
-          poDate: inc.poDate || null,
-          poOrderQty: poOrderQty,
-          bottleId: resolved.bottleId,
-          bottleName: resolved.bottleName,
-          box: Number(item.box) || 0,
-          qty: Number(item.qty) || 0,
-          totalQty: totalQty,
-          isImported: Boolean(inc.isImported),
-          isOldStock: isOldStockRow
-        });
-
-        // Stop if we have enough items
-        if (processedItems.length >= parsedLimit) {
-          break;
-        }
+      if (searchLower) {
+        const matchB = resolved.bottleName.toLowerCase().includes(searchLower);
+        const matchC = String(inc.deliveryNumber || '').toLowerCase().includes(searchLower);
+        if (!matchB && !matchC) continue;
       }
-      if (processedItems.length >= parsedLimit) {
-        break;
-      }
-    }
 
-    // Ensure any OLD STOCK rows in processedItems come first
-    processedItems.sort((a, b) => {
-      const aOld = a.isOldStock || /^\s*old\s*stock\s*$/i.test(String(a.challanNo || a.deliveryNumber || ''));
-      const bOld = b.isOldStock || /^\s*old\s*stock\s*$/i.test(String(b.challanNo || b.deliveryNumber || ''));
-      if (aOld && !bOld) return -1;
-      if (!aOld && bOld) return 1;
-      return 0;
-    });
+      const totalQty = Number(item.totalQty) || (Number(item.box || 0) * Number(item.qty || 0)) || 0;
+      const poOrderQty = Number(inc.poOrderQty) || null;
 
-    let nextCursor = null;
-    if ((hasMore || processedItems.length >= parsedLimit) && lastDoc) {
-      nextCursor = encodeCursor(lastDoc);
-    }
-
-    // Check if OLD STOCK row should be prepended (only on initial load, no search, FY active)
-    const isSearchActive = Boolean(search && search.trim());
-    const isFromAfterFyStart = fromDate && fyRange && new Date(fromDate).getTime() > fyRange.utcStartDate.getTime();
-    const showOldStock = !cursor && !isSearchActive && fyRange && !isFromAfterFyStart;
-
-    let oldStockItems = [];
-    if (showOldStock) {
-      let targetBottles = [];
-      if (bottleId && bottleId !== 'all') {
-        const { getConnectedBottleInfo } = require('../utils/connectedBottlesHelper');
-        const connInfo = await getConnectedBottleInfo(companyId, bottleId);
-        if (connInfo && connInfo.bottles && connInfo.bottles.length > 0) {
-          targetBottles = connInfo.bottles;
-        } else {
-          targetBottles = [bottleId];
-        }
-      }
-      const oldStockResults = await computeOldStockForBottles(companyId, targetBottles, fyRange.prevClosingDate);
-      oldStockItems = oldStockResults.map(r => {
-        const bPerBox = Number(r.bottlePerBox) > 0 ? Number(r.bottlePerBox) : null;
-        const totalQty = Number(r.oldStock) || 0;
-        const box = (bPerBox && bPerBox > 0) ? parseFloat((totalQty / bPerBox).toFixed(2)) : 0;
-        const qty = bPerBox || 0;
-        return {
-          _id: `old-stock-${(r.bottleId?._id || r.bottleId || r.bottleName).toString()}`,
-          docId: `old-stock-${(r.bottleId?._id || r.bottleId || r.bottleName).toString()}`,
-          date: fyRange.utcStartDate,
-          documentDate: fyRange.utcStartDate,
-          displayDate: fyRange.displayDate,
-          challanNo: "—",
-          deliveryNumber: "—",
-          poNo: "—",
-          poDate: null,
-          poOrderQty: null,
-          bottleId: r.bottleId,
-          bottleName: r.bottleName,
-          bottlePerBox: bPerBox,
-          box,
-          qty,
-          totalQty: r.oldStock,
-          isOldStock: true,
-          isImported: false
-        };
+      processedItems.push({
+        _id: `${inc._id}_${item._id || itemIdx}`,
+        docId: inc._id,
+        itemIndex: itemIdx,
+        date: isOldStockRow ? null : (inc.documentDate || inc.createdAt),
+        challanNo: inc.deliveryNumber || "-",
+        documentDate: isOldStockRow ? null : (inc.documentDate || inc.createdAt),
+        deliveryNumber: inc.deliveryNumber || "-",
+        poNo: inc.poNo || "-",
+        poDate: inc.poDate || null,
+        poOrderQty,
+        bottleId: resolved.bottleId,
+        bottleName: resolved.bottleName,
+        box: Number(item.box) || 0,
+        qty: Number(item.qty) || 0,
+        totalQty,
+        isImported: Boolean(inc.isImported),
+        isOldStock: isOldStockRow
       });
     }
-
-    const finalItems = [...oldStockItems, ...processedItems.slice(0, parsedLimit)];
-
-    res.json({
-      success: true,
-      data: {
-        items: finalItems,
-        nextCursor,
-        hasMore: hasMore || processedItems.length > parsedLimit,
-        oldStockItems
-      }
-    });
-  } catch (error) {
-    res.status(500).json({ success: false, message: error.message });
   }
-};
 
-/**
- * GET /api/summary/dispatch-paginated?companyId=&bottleId=&limit=&cursor=&fromDate=&toDate=&search=
- * Keyset pagination for Dispatch records with filters, optionally filtered by bottle
- */
-exports.getDispatchPaginated = async (req, res) => {
+  processedItems.sort((a, b) => {
+    const aOld = a.isOldStock || /^\s*old\s*stock\s*$/i.test(String(a.challanNo || a.deliveryNumber || ''));
+    const bOld = b.isOldStock || /^\s*old\s*stock\s*$/i.test(String(b.challanNo || b.deliveryNumber || ''));
+    if (aOld && !bOld) return -1;
+    if (!aOld && bOld) return 1;
+    return 0;
+  });
+
+  const isFromAfterFyStart = fromDate && fyRange && new Date(fromDate).getTime() > fyRange.utcStartDate.getTime();
+  const isUnmatchedTarget = bottleId && (String(bottleId).startsWith('unmatched_') || bottleId === 'unspecified');
+  const includeOldStock = !searchLower && fyRange && !isFromAfterFyStart && !isUnmatchedTarget;
+
+  let oldStockItems = [];
+  if (includeOldStock) {
+    const oldStockResults = await computeOldStockForBottles(companyId, targetBottlesForOldStock, fyRange.prevClosingDate);
+    oldStockItems = oldStockResults.map(r => {
+      const bPerBox = Number(r.bottlePerBox) > 0 ? Number(r.bottlePerBox) : null;
+      const totalQty = Number(r.oldStock) || 0;
+      const box = (bPerBox && bPerBox > 0) ? parseFloat((totalQty / bPerBox).toFixed(2)) : 0;
+      const qty = bPerBox || 0;
+      return {
+        _id: `old-stock-${(r.bottleId?._id || r.bottleId || r.bottleName).toString()}`,
+        docId: `old-stock-${(r.bottleId?._id || r.bottleId || r.bottleName).toString()}`,
+        itemIndex: 0,
+        date: null,
+        documentDate: null,
+        displayDate: null,
+        challanNo: "—",
+        deliveryNumber: "—",
+        poNo: "—",
+        poDate: null,
+        poOrderQty: null,
+        bottleId: r.bottleId,
+        bottleName: r.bottleName,
+        bottlePerBox: bPerBox,
+        box,
+        qty,
+        totalQty,
+        isOldStock: true,
+        isImported: false
+      };
+    });
+  }
+
+  const allItems = [...oldStockItems, ...processedItems];
+  return { allItems, oldStockItems, processedItems, activeFY };
+}
+
+async function computeSummaryDispatchData({ companyId, bottleId, fromDate, toDate, search, financialYear }) {
+  const { activeFY, effectiveFrom, effectiveTo, allowNullDates } = resolveFyDateWindow({ financialYear, fromDate, toDate });
+  const { allBottlePerBoxes, idMap, specIdMap, allBottleSpecs } = await getBottleMasterData();
+  const matchesTargetBottle = await buildBottleMatcher(bottleId, allBottlePerBoxes, idMap, companyId, specIdMap);
+
+  const companyIdCondition = mongoose.Types.ObjectId.isValid(companyId)
+    ? { $in: [new mongoose.Types.ObjectId(companyId), String(companyId)] }
+    : companyId;
+  const query = { companyId: companyIdCondition, isDeleted: { $ne: true } };
+
+  if (bottleId && bottleId !== 'all' && !String(bottleId).startsWith('unmatched_') && bottleId !== 'unspecified') {
+    const { getConnectedBottleInfo } = require('../utils/connectedBottlesHelper');
+    const connInfo = await getConnectedBottleInfo(companyId, bottleId);
+    if (connInfo && connInfo.bottleIds && connInfo.bottleIds.length > 0) {
+      const bottleIdsArr = [];
+      for (const bId of connInfo.bottleIds) {
+        if (mongoose.Types.ObjectId.isValid(bId)) {
+          bottleIdsArr.push(new mongoose.Types.ObjectId(bId));
+          bottleIdsArr.push(String(bId));
+        } else {
+          bottleIdsArr.push(bId);
+        }
+      }
+      const nameSet = new Set((connInfo.bottleNames || []).map(n => String(n).trim().toLowerCase()));
+      for (const sp of allBottleSpecs) {
+        if (sp.bottleName && nameSet.has(sp.bottleName.trim().toLowerCase())) {
+          bottleIdsArr.push(sp._id);
+          bottleIdsArr.push(String(sp._id));
+        }
+      }
+      query.$and = query.$and || [];
+      query.$and.push({
+        $or: [
+          { "items.bottleId": { $in: bottleIdsArr } },
+          { "items.productName": { $in: connInfo.bottleNames } },
+          { plainBottleKeys: { $in: connInfo.normalizedNames } }
+        ]
+      });
+    }
+  }
+
+  const dateQuery = buildEffectiveDateQuery('dispatchDate', effectiveFrom, effectiveTo, allowNullDates);
+  if (dateQuery) {
+    query.$and = query.$and || [];
+    query.$and.push(dateQuery);
+  }
+
+  const docs = await Dispatch.find(query)
+    .populate("items.variantId", "variantName")
+    .populate("items.printingTypeId", "name")
+    .sort({ dispatchDate: 1, createdAt: 1, _id: 1 })
+    .lean();
+
+  const searchLower = search && search.trim() ? search.trim().toLowerCase() : '';
+  const allItems = [];
+
+  for (const disp of docs) {
+    for (let itemIdx = 0; itemIdx < (disp.items || []).length; itemIdx++) {
+      const item = disp.items[itemIdx];
+      const ref = item.bottleId || item.productName;
+      const resolved = resolveBottleReference(ref, allBottlePerBoxes, idMap, specIdMap);
+      if (!matchesTargetBottle(ref)) continue;
+
+      if (searchLower) {
+        const matchB = resolved.bottleName.toLowerCase().includes(searchLower);
+        const matchG = String(disp.gatePassNo || '').toLowerCase().includes(searchLower);
+        const matchP = String(item.productName || '').toLowerCase().includes(searchLower);
+        const matchV = String((item.variantId && item.variantId.variantName) || item.printing || '').toLowerCase().includes(searchLower);
+        if (!matchB && !matchG && !matchP && !matchV) continue;
+      }
+
+      const totalQty = Number(item.totalQty) || (Number(item.box || 0) * Number(item.qty || 0)) || 0;
+
+      allItems.push({
+        _id: `${disp._id}_${item._id || itemIdx}`,
+        docId: disp._id,
+        itemIndex: itemIdx,
+        itemId: item._id,
+        date: disp.dispatchDate || disp.createdAt,
+        gatePassNo: disp.gatePassNo || "-",
+        coating: item.coatingShade || "-",
+        printing: (item.variantId && item.variantId.variantName) || item.printing || "-",
+        detectedTextColor: item.detectedTextColor || (item.printingTypeId && item.printingTypeId.name) || "-",
+        productName: item.productName || (item.variantId && item.variantId.variantName) || resolved.bottleName || "-",
+        remarks: item.remarks || "-",
+        dispatchDate: disp.dispatchDate || disp.createdAt,
+        bottleId: resolved.bottleId,
+        bottleName: resolved.bottleName,
+        box: Number(item.box) || 0,
+        qty: Number(item.qty) || 0,
+        totalQty,
+        isImported: Boolean(disp.isImported)
+      });
+    }
+  }
+
+  return { allItems, activeFY };
+}
+
+async function computeSummaryShrenoData({ bottleId, fromDate, toDate, search, financialYear }) {
+  const { computeShrenoOldStockForBottles } = require('../utils/financialYear');
+  const { activeFY, fyRange, effectiveFrom, effectiveTo, allowNullDates } = resolveFyDateWindow({ financialYear, fromDate, toDate });
+  const { allBottlePerBoxes, idMap, specIdMap } = await getBottleMasterData();
+  const matchesTargetBottle = await buildBottleMatcher(bottleId, allBottlePerBoxes, idMap, SHRENO_COMPANY_ID, specIdMap);
+
+  const query = { isDeleted: { $ne: true }, isStockSupplier: { $ne: true } };
+  const dateQuery = buildEffectiveDateQuery('date', effectiveFrom, effectiveTo, allowNullDates);
+  if (dateQuery) {
+    Object.assign(query, dateQuery);
+  }
+
+  const oldStockMatchExprShreno = {
+    $or: [
+      { $eq: ["$isOpeningBalance", true] },
+      { $eq: ["$isOldStock", true] },
+      { $regexMatch: { input: { $ifNull: ["$challanNo", ""] }, regex: "^\\s*old\\s*stock\\s*$", options: "i" } },
+      { $regexMatch: { input: { $ifNull: ["$deliveryNumber", ""] }, regex: "^\\s*old\\s*stock\\s*$", options: "i" } }
+    ]
+  };
+
+  const docs = await ShrenoIncoming.aggregate([
+    { $match: query },
+    { $addFields: { isOldStockSort: { $cond: [oldStockMatchExprShreno, 0, 1] } } },
+    { $sort: { isOldStockSort: 1, date: 1, createdAt: 1, _id: 1 } }
+  ]);
+  await ShrenoIncoming.populate(docs, [{ path: 'items.itemType', select: 'name' }]);
+
+  const searchLower = search && search.trim() ? search.trim().toLowerCase() : '';
+  const processedItems = [];
+
+  for (const inc of docs) {
+    const isOldStockRow = Boolean(
+      inc.isOldStock ||
+      inc.isOpeningBalance ||
+      /^\s*old\s*stock\s*$/i.test(String(inc.challanNo || inc.deliveryNumber || ''))
+    );
+    for (let itemIdx = 0; itemIdx < (inc.items || []).length; itemIdx++) {
+      const item = inc.items[itemIdx];
+      const resolved = resolveBottleReference(item.plainBottle, allBottlePerBoxes, idMap, specIdMap);
+      if (bottleId && bottleId !== 'all' && !matchesTargetBottle(item.plainBottle)) continue;
+      if (searchLower) {
+        const matchB = resolved.bottleName.toLowerCase().includes(searchLower);
+        const matchC = String(inc.challanNo || '').toLowerCase().includes(searchLower);
+        const matchT = String((item.itemType && item.itemType.name) || '').toLowerCase().includes(searchLower);
+        if (!matchB && !matchC && !matchT) continue;
+      }
+
+      processedItems.push({
+        _id: `${inc._id}_${item._id || itemIdx}`,
+        docId: inc._id,
+        itemIndex: itemIdx,
+        date: isOldStockRow ? null : (inc.date || inc.createdAt),
+        createdAt: isOldStockRow ? null : inc.createdAt,
+        challanNo: inc.challanNo || "-",
+        poNo: inc.poNo || "-",
+        itemType: (item.itemType && item.itemType.name) || "-",
+        configuration: item.configuration || "-",
+        bottleId: resolved.bottleId,
+        bottleName: resolved.bottleName,
+        quantity: Number(item.quantity) || 0,
+        totalQty: Number(item.quantity) || 0,
+        isImported: Boolean(inc.isImported),
+        isOldStock: isOldStockRow
+      });
+    }
+  }
+
+  processedItems.sort((a, b) => {
+    const aOld = a.isOldStock || /^\s*old\s*stock\s*$/i.test(String(a.challanNo || a.deliveryNumber || ''));
+    const bOld = b.isOldStock || /^\s*old\s*stock\s*$/i.test(String(b.challanNo || b.deliveryNumber || ''));
+    if (aOld && !bOld) return -1;
+    if (!aOld && bOld) return 1;
+    return 0;
+  });
+
+  const isFromAfterFyStart = fromDate && fyRange && new Date(fromDate).getTime() > fyRange.utcStartDate.getTime();
+  const isUnmatchedTarget = bottleId && (String(bottleId).startsWith('unmatched_') || bottleId === 'unspecified');
+  const includeOldStock = !searchLower && fyRange && !isFromAfterFyStart && !isUnmatchedTarget;
+
+  let oldStockItems = [];
+  if (includeOldStock) {
+    let targetBottles = [];
+    if (bottleId && bottleId !== 'all') {
+      const { getConnectedBottleInfo } = require('../utils/connectedBottlesHelper');
+      const connInfo = await getConnectedBottleInfo(SHRENO_COMPANY_ID, bottleId);
+      targetBottles = (connInfo && connInfo.bottleIds && connInfo.bottleIds.length > 0)
+        ? connInfo.bottleIds
+        : [bottleId];
+    }
+    const oldStockResults = await computeShrenoOldStockForBottles(targetBottles, fyRange.prevClosingDate);
+    oldStockItems = oldStockResults.map(r => ({
+      _id: `old-stock-${r.bottleId}`,
+      docId: `old-stock-${r.bottleId}`,
+      itemIndex: 0,
+      date: null,
+      createdAt: null,
+      challanNo: "—",
+      poNo: "—",
+      itemType: "—",
+      configuration: "—",
+      bottleId: r.bottleId,
+      bottleName: r.bottleName,
+      quantity: r.oldStock,
+      totalQty: r.oldStock,
+      isOldStock: true,
+      isImported: false
+    }));
+  }
+
+  const allItems = [...oldStockItems, ...processedItems];
+  return { allItems, oldStockItems, processedItems, activeFY };
+}
+
+exports.getIncomingPaginated = async (req, res) => {
   try {
-    const { companyId, bottleId, limit = DEFAULT_LIMIT, cursor, fromDate, toDate, search, financialYear } = req.query;
+    const { companyId, bottleId, page = 1, limit = DEFAULT_LIMIT, cursor, fromDate, toDate, search, financialYear } = req.query;
     if (!companyId) {
       return res.status(400).json({ success: false, message: "companyId parameter is required" });
     }
 
-    const {
-      getFinancialYearRange,
-      getCurrentFinancialYear
-    } = require('../utils/financialYear');
+    const { allItems, oldStockItems } = await computeSummaryIncomingData({
+      companyId, bottleId, fromDate, toDate, search, financialYear
+    });
 
-    const currentFY = getCurrentFinancialYear();
-    const activeFY = financialYear !== undefined ? financialYear : currentFY;
-    const fyRange = getFinancialYearRange(activeFY);
-
-    let effectiveFrom = null;
-    let effectiveTo = null;
-    if (fyRange) {
-      effectiveFrom = fyRange.startDate;
-      effectiveTo = fyRange.endDate;
-    }
-    if (fromDate) {
-      const from = new Date(fromDate);
-      from.setHours(0, 0, 0, 0);
-      effectiveFrom = effectiveFrom ? new Date(Math.max(effectiveFrom.getTime(), from.getTime())) : from;
-    }
-    if (toDate) {
-      const to = new Date(toDate);
-      to.setHours(23, 59, 59, 999);
-      effectiveTo = effectiveTo ? new Date(Math.min(effectiveTo.getTime(), to.getTime())) : to;
-    }
-
-    const parsedLimit = Math.min(parseInt(limit) || DEFAULT_LIMIT, MAX_LIMIT);
-    const company = await Company.findById(companyId).lean();
-    const { allBottlePerBoxes, idMap } = await getBottleMasterData();
-
-    // Build bottle matcher
-    const matchesTargetBottle = await buildBottleMatcher(bottleId, allBottlePerBoxes, idMap, companyId);
-
-    // Build query
-    const companyIdCondition = mongoose.Types.ObjectId.isValid(companyId)
-      ? { $in: [new mongoose.Types.ObjectId(companyId), String(companyId)] }
-      : companyId;
-    const query = { companyId: companyIdCondition, isDeleted: { $ne: true } };
-
-    if (effectiveFrom || effectiveTo) {
-      const dateRange = {};
-      if (effectiveFrom) dateRange.$gte = effectiveFrom;
-      if (effectiveTo) dateRange.$lte = effectiveTo;
-      query.dispatchDate = dateRange;
-    }
-
-    // Keyset pagination: cursor-based
-    const cursorData = decodeCursor(cursor);
-    if (cursorData) {
-      query.$or = [
-        { createdAt: { $lt: cursorData.createdAt } },
-        { createdAt: cursorData.createdAt, _id: { $lt: new mongoose.Types.ObjectId(cursorData._id) } }
-      ];
-    }
-
-    // Fetch more than limit to account for bottle/search filtering
-    const fetchSize = parsedLimit * 3;
-    const docs = await Dispatch.find(query)
-      .populate("items.variantId", "variantName")
-      .sort({ createdAt: -1, _id: -1 })
-      .limit(fetchSize + 1)
-      .lean();
-
-    const hasMore = docs.length > fetchSize;
-
-    // Process items
-    const processedItems = [];
-    let lastDoc = null;
-
-    for (const disp of docs.slice(0, fetchSize)) {
-      lastDoc = disp;
-      for (const item of disp.items || []) {
-        const ref = item.bottleId || item.productName;
-        const resolved = resolveBottleReference(ref, allBottlePerBoxes, idMap);
-
-        // Filter by target bottle
-        if (!matchesTargetBottle(ref)) {
-          continue;
-        }
-
-        // Apply search filter
-        if (search && !resolved.bottleName.toLowerCase().includes(search.toLowerCase())) {
-          continue;
-        }
-
-        const totalQty = Number(item.totalQty) || (Number(item.box || 0) * Number(item.qty || 0)) || 0;
-
-        processedItems.push({
-          _id: `${disp._id}_${item._id || processedItems.length}`,
-          docId: disp._id,
-          itemId: item._id,
-          // New field names (what page reads)
-          date: disp.dispatchDate || disp.createdAt,
-          gatePassNo: disp.gatePassNo || "-",
-          coating: item.coatingShade || "-",
-          printing: (item.variantId && item.variantId.variantName) || item.printing || "-",
-          detectedTextColor: item.detectedTextColor || (item.printingTypeId && item.printingTypeId.name) || "-",
-          productName: item.productName || (item.variantId && item.variantId.variantName) || resolved.bottleName || "-",
-          remarks: item.remarks || "-",
-          // Old field names (backward compat)
-          dispatchDate: disp.dispatchDate || disp.createdAt,
-          bottleId: resolved.bottleId,
-          bottleName: resolved.bottleName,
-          box: Number(item.box) || 0,
-          qty: Number(item.qty) || 0,
-          totalQty: totalQty,
-          isImported: Boolean(disp.isImported)
-        });
-
-        if (processedItems.length >= parsedLimit) {
-          break;
-        }
-      }
-      if (processedItems.length >= parsedLimit) {
-        break;
-      }
-    }
-
-    let nextCursor = null;
-    if ((hasMore || processedItems.length >= parsedLimit) && lastDoc) {
-      nextCursor = encodeCursor(lastDoc);
-    }
+    const paged = paginateSummaryRows(allItems, { cursor, page, limit });
 
     res.json({
       success: true,
       data: {
-        items: processedItems.slice(0, parsedLimit),
-        nextCursor,
-        hasMore: hasMore || processedItems.length > parsedLimit
+        ...paged,
+        oldStockItems: (!cursor && paged.page === 1) ? oldStockItems : []
       }
     });
   } catch (error) {
@@ -571,213 +668,49 @@ exports.getDispatchPaginated = async (req, res) => {
 };
 
 /**
- * GET /api/summary/shreno-incoming-paginated?limit=&cursor=&fromDate=&toDate=&search=
- * Keyset pagination for SHRENO Incoming records
+ * GET /api/summary/dispatch-paginated?companyId=&bottleId=&page=&limit=&fromDate=&toDate=&search=
+ * Row-level pagination for Dispatch records with filters, optionally filtered by bottle
+ */
+exports.getDispatchPaginated = async (req, res) => {
+  try {
+    const { companyId, bottleId, page = 1, limit = DEFAULT_LIMIT, cursor, fromDate, toDate, search, financialYear } = req.query;
+    if (!companyId) {
+      return res.status(400).json({ success: false, message: "companyId parameter is required" });
+    }
+
+    const { allItems } = await computeSummaryDispatchData({
+      companyId, bottleId, fromDate, toDate, search, financialYear
+    });
+
+    const paged = paginateSummaryRows(allItems, { cursor, page, limit });
+
+    res.json({
+      success: true,
+      data: paged
+    });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+/**
+ * GET /api/summary/shreno-incoming-paginated?page=&limit=&fromDate=&toDate=&search=
+ * Row-level pagination for SHRENO Incoming records
  */
 exports.getShrenoIncomingPaginated = async (req, res) => {
   try {
-    const { limit = DEFAULT_LIMIT, cursor, fromDate, toDate, search, bottleId, financialYear } = req.query;
-
-    const {
-      getFinancialYearRange,
-      getCurrentFinancialYear,
-      computeShrenoOldStockForBottles
-    } = require('../utils/financialYear');
-
-    const currentFY = getCurrentFinancialYear();
-    const activeFY = financialYear !== undefined ? financialYear : currentFY;
-    const fyRange = getFinancialYearRange(activeFY);
-
-    let effectiveFrom = null;
-    let effectiveTo = null;
-    if (fyRange) {
-      effectiveFrom = fyRange.startDate;
-      effectiveTo = fyRange.endDate;
-    }
-    if (fromDate) {
-      const from = new Date(fromDate);
-      from.setHours(0, 0, 0, 0);
-      effectiveFrom = effectiveFrom ? new Date(Math.max(effectiveFrom.getTime(), from.getTime())) : from;
-    }
-    if (toDate) {
-      const to = new Date(toDate);
-      to.setHours(23, 59, 59, 999);
-      effectiveTo = effectiveTo ? new Date(Math.min(effectiveTo.getTime(), to.getTime())) : to;
-    }
-
-    const parsedLimit = Math.min(parseInt(limit) || DEFAULT_LIMIT, MAX_LIMIT);
-    const { allBottlePerBoxes, idMap } = await getBottleMasterData();
-
-    // Build query
-    const query = { isDeleted: { $ne: true }, isStockSupplier: { $ne: true } };
-
-    if (effectiveFrom || effectiveTo) {
-      const dateRange = {};
-      if (effectiveFrom) dateRange.$gte = effectiveFrom;
-      if (effectiveTo) dateRange.$lte = effectiveTo;
-      query.date = dateRange;
-    }
-
-    // Keyset pagination
-    const cursorData = decodeCursor(cursor);
-    if (cursorData) {
-      const cursorObjectId = mongoose.Types.ObjectId.isValid(cursorData._id)
-        ? new mongoose.Types.ObjectId(cursorData._id)
-        : cursorData._id;
-      query.$or = [
-        { createdAt: { $lt: cursorData.createdAt } },
-        { createdAt: cursorData.createdAt, _id: { $lt: cursorObjectId } }
-      ];
-      // Exclude OLD STOCK on subsequent pages so it only ever appears on page 1
-      query.challanNo = { $not: /^\s*old\s*stock\s*$/i };
-    }
-
-    // Fetch more than limit to account for search filtering
-    const fetchSize = parsedLimit * 3;
-
-    const oldStockMatchExprShreno = {
-      $or: [
-        { $eq: ["$isOpeningBalance", true] },
-        { $eq: ["$isOldStock", true] },
-        {
-          $regexMatch: {
-            input: { $ifNull: ["$challanNo", ""] },
-            regex: "^\\s*old\\s*stock\\s*$",
-            options: "i"
-          }
-        },
-        {
-          $regexMatch: {
-            input: { $ifNull: ["$deliveryNumber", ""] },
-            regex: "^\\s*old\\s*stock\\s*$",
-            options: "i"
-          }
-        }
-      ]
-    };
-
-    const shrenoPipeline = [
-      { $match: query },
-      {
-        $addFields: {
-          isOldStockSort: {
-            $cond: [
-              oldStockMatchExprShreno,
-              0,
-              1
-            ]
-          }
-        }
-      },
-      {
-        $sort: {
-          isOldStockSort: 1,
-          createdAt: -1,
-          _id: -1
-        }
-      },
-      { $limit: fetchSize + 1 }
-    ];
-
-    const docs = await ShrenoIncoming.aggregate(shrenoPipeline);
-
-    const hasMore = docs.length > fetchSize;
-
-    // Process items
-    const processedItems = [];
-    let lastDoc = null;
-
-    for (const inc of docs.slice(0, fetchSize)) {
-      lastDoc = inc;
-      for (const item of inc.items || []) {
-        const resolved = resolveBottleReference(item.plainBottle, allBottlePerBoxes, idMap);
-
-        // Apply search filter
-        if (search && !resolved.bottleName.toLowerCase().includes(search.toLowerCase())) {
-          continue;
-        }
-
-        const isOldStockRow = Boolean(
-          inc.isOldStock ||
-          inc.isOpeningBalance ||
-          /^\s*old\s*stock\s*$/i.test(String(inc.challanNo || inc.deliveryNumber || ''))
-        );
-
-        processedItems.push({
-          _id: `${inc._id}_${item._id || processedItems.length}`,
-          docId: inc._id,
-          date: inc.date || inc.createdAt,
-          createdAt: inc.createdAt,
-          challanNo: inc.challanNo || "-",
-          poNo: inc.poNo || "-",
-          bottleId: resolved.bottleId,
-          bottleName: resolved.bottleName,
-          quantity: Number(item.quantity) || 0,
-          totalQty: Number(item.quantity) || 0,
-          isImported: Boolean(inc.isImported),
-          isOldStock: isOldStockRow
-        });
-
-        if (processedItems.length >= parsedLimit) {
-          break;
-        }
-      }
-      if (processedItems.length >= parsedLimit) {
-        break;
-      }
-    }
-
-    // Ensure any OLD STOCK rows in processedItems come first
-    processedItems.sort((a, b) => {
-      const aOld = a.isOldStock || /^\s*old\s*stock\s*$/i.test(String(a.challanNo || a.deliveryNumber || ''));
-      const bOld = b.isOldStock || /^\s*old\s*stock\s*$/i.test(String(b.challanNo || b.deliveryNumber || ''));
-      if (aOld && !bOld) return -1;
-      if (!aOld && bOld) return 1;
-      return 0;
+    const { page = 1, limit = DEFAULT_LIMIT, cursor, fromDate, toDate, search, bottleId, financialYear } = req.query;
+    const { allItems, oldStockItems } = await computeSummaryShrenoData({
+      bottleId, fromDate, toDate, search, financialYear
     });
 
-    let nextCursor = null;
-    if ((hasMore || processedItems.length >= parsedLimit) && lastDoc) {
-      nextCursor = encodeCursor(lastDoc);
-    }
-
-    // Check if OLD STOCK row should be prepended
-    const isSearchActive = Boolean(search && search.trim());
-    const isFromAfterFyStart = fromDate && fyRange && new Date(fromDate).getTime() > fyRange.utcStartDate.getTime();
-    const showOldStock = !cursor && !isSearchActive && fyRange && !isFromAfterFyStart;
-
-    let oldStockItems = [];
-    if (showOldStock) {
-      let targetBottles = [];
-      if (bottleId && bottleId !== 'all') {
-        targetBottles = [bottleId];
-      }
-      const oldStockResults = await computeShrenoOldStockForBottles(targetBottles, fyRange.prevClosingDate);
-      oldStockItems = oldStockResults.map(r => ({
-        _id: `old-stock-${r.bottleId}`,
-        docId: `old-stock-${r.bottleId}`,
-        date: fyRange.utcStartDate,
-        createdAt: fyRange.utcStartDate,
-        challanNo: "—",
-        poNo: "—",
-        bottleId: r.bottleId,
-        bottleName: r.bottleName,
-        quantity: r.oldStock,
-        totalQty: r.oldStock,
-        isOldStock: true,
-        isImported: false
-      }));
-    }
-
-    const finalItems = [...oldStockItems, ...processedItems.slice(0, parsedLimit)];
+    const paged = paginateSummaryRows(allItems, { cursor, page, limit });
 
     res.json({
       success: true,
       data: {
-        items: finalItems,
-        nextCursor,
-        hasMore: hasMore || processedItems.length > parsedLimit,
-        oldStockItems
+        ...paged,
+        oldStockItems: (!cursor && paged.page === 1) ? oldStockItems : []
       }
     });
   } catch (error) {
@@ -796,112 +729,32 @@ exports.getIncomingTotals = async (req, res) => {
       return res.status(400).json({ success: false, message: "companyId parameter is required" });
     }
 
-    const {
-      getFinancialYearRange,
-      getCurrentFinancialYear,
-      computeOldStockForBottles
-    } = require('../utils/financialYear');
-
-    const currentFY = getCurrentFinancialYear();
-    const activeFY = financialYear !== undefined ? financialYear : currentFY;
-    const fyRange = getFinancialYearRange(activeFY);
-
-    let effectiveFrom = null;
-    let effectiveTo = null;
-    if (fyRange) {
-      effectiveFrom = fyRange.startDate;
-      effectiveTo = fyRange.endDate;
-    }
-    if (fromDate) {
-      const from = new Date(fromDate);
-      from.setHours(0, 0, 0, 0);
-      effectiveFrom = effectiveFrom ? new Date(Math.max(effectiveFrom.getTime(), from.getTime())) : from;
-    }
-    if (toDate) {
-      const to = new Date(toDate);
-      to.setHours(23, 59, 59, 999);
-      effectiveTo = effectiveTo ? new Date(Math.min(effectiveTo.getTime(), to.getTime())) : to;
-    }
-
-    const billToIdCondition = mongoose.Types.ObjectId.isValid(companyId)
-      ? { $in: [new mongoose.Types.ObjectId(companyId), String(companyId)] }
-      : companyId;
-    const query = { billToId: billToIdCondition, isDeleted: { $ne: true } };
-
-    if (effectiveFrom || effectiveTo) {
-      const dateRange = {};
-      if (effectiveFrom) dateRange.$gte = effectiveFrom;
-      if (effectiveTo) dateRange.$lte = effectiveTo;
-      query.documentDate = dateRange;
-    }
-
-    const { allBottlePerBoxes, idMap } = await getBottleMasterData();
-
-    // Build bottle matcher
-    const matchesTargetBottle = await buildBottleMatcher(bottleId, allBottlePerBoxes, idMap, companyId);
-
-    // Get all matching documents to aggregate
-    const docs = await Incoming.find(query).lean();
+    const { allItems, oldStockItems, processedItems } = await computeSummaryIncomingData({
+      companyId, bottleId, fromDate, toDate, search, financialYear
+    });
 
     let totalQty = 0;
     let totalBoxes = 0;
-    let recordCount = 0;
+    let oldStockTotal = 0;
     const bottleMap = new Map();
 
-    for (const inc of docs) {
-      for (const item of inc.items || []) {
-        const resolved = resolveBottleReference(item.bottleId, allBottlePerBoxes, idMap);
-
-        // Filter by target bottle
-        if (!matchesTargetBottle(item.bottleId)) {
-          continue;
-        }
-
-        // Apply search filter
-        if (search && !resolved.bottleName.toLowerCase().includes(search.toLowerCase())) {
-          continue;
-        }
-
-        const qty = Number(item.totalQty) || (Number(item.box || 0) * Number(item.qty || 0)) || 0;
-        const box = Number(item.box) || 0;
-
-        totalQty += qty;
-        totalBoxes += box;
-        recordCount += 1;
-
-        // Track per-bottle
-        if (!bottleMap.has(resolved.bottleId)) {
-          bottleMap.set(resolved.bottleId, { name: resolved.bottleName, qty: 0, boxes: 0 });
-        }
-        const bottleData = bottleMap.get(resolved.bottleId);
-        bottleData.qty += qty;
-        bottleData.boxes += box;
+    for (const row of processedItems) {
+      totalQty += Number(row.totalQty) || 0;
+      totalBoxes += Number(row.box) || 0;
+      if (!bottleMap.has(row.bottleId)) {
+        bottleMap.set(row.bottleId, { name: row.bottleName, qty: 0, boxes: 0 });
       }
+      const bData = bottleMap.get(row.bottleId);
+      bData.qty += Number(row.totalQty) || 0;
+      bData.boxes += Number(row.box) || 0;
     }
 
-    // Include OLD STOCK in totalQty if conditions met
-    let oldStockTotal = 0;
-    const isSearchActive = Boolean(search && search.trim());
-    const isFromAfterFyStart = fromDate && fyRange && new Date(fromDate).getTime() > fyRange.utcStartDate.getTime();
-    const includeOldStock = !isSearchActive && fyRange && !isFromAfterFyStart;
-
-    if (includeOldStock) {
-      let targetBottles = [];
-      if (bottleId && bottleId !== 'all') {
-        const { getConnectedBottleInfo } = require('../utils/connectedBottlesHelper');
-        const connInfo = await getConnectedBottleInfo(companyId, bottleId);
-        if (connInfo && connInfo.bottles && connInfo.bottles.length > 0) {
-          targetBottles = connInfo.bottles;
-        } else {
-          targetBottles = [bottleId];
-        }
-      }
-      const oldStockResults = await computeOldStockForBottles(companyId, targetBottles, fyRange.prevClosingDate);
-      for (const r of oldStockResults) {
-        oldStockTotal += (Number(r.oldStock) || 0);
-      }
-      totalQty += oldStockTotal;
+    for (const r of oldStockItems) {
+      oldStockTotal += Number(r.totalQty) || 0;
     }
+    totalQty += oldStockTotal;
+
+    const recordCount = allItems.length;
 
     res.json({
       success: true,
@@ -936,85 +789,26 @@ exports.getDispatchTotals = async (req, res) => {
       return res.status(400).json({ success: false, message: "companyId parameter is required" });
     }
 
-    const {
-      getFinancialYearRange,
-      getCurrentFinancialYear
-    } = require('../utils/financialYear');
-
-    const currentFY = getCurrentFinancialYear();
-    const activeFY = financialYear !== undefined ? financialYear : currentFY;
-    const fyRange = getFinancialYearRange(activeFY);
-
-    let effectiveFrom = null;
-    let effectiveTo = null;
-    if (fyRange) {
-      effectiveFrom = fyRange.startDate;
-      effectiveTo = fyRange.endDate;
-    }
-    if (fromDate) {
-      const from = new Date(fromDate);
-      from.setHours(0, 0, 0, 0);
-      effectiveFrom = effectiveFrom ? new Date(Math.max(effectiveFrom.getTime(), from.getTime())) : from;
-    }
-    if (toDate) {
-      const to = new Date(toDate);
-      to.setHours(23, 59, 59, 999);
-      effectiveTo = effectiveTo ? new Date(Math.min(effectiveTo.getTime(), to.getTime())) : to;
-    }
-
-    const companyIdCondition = mongoose.Types.ObjectId.isValid(companyId)
-      ? { $in: [new mongoose.Types.ObjectId(companyId), String(companyId)] }
-      : companyId;
-    const query = { companyId: companyIdCondition, isDeleted: { $ne: true } };
-
-    if (effectiveFrom || effectiveTo) {
-      const dateRange = {};
-      if (effectiveFrom) dateRange.$gte = effectiveFrom;
-      if (effectiveTo) dateRange.$lte = effectiveTo;
-      query.dispatchDate = dateRange;
-    }
-
-    const { allBottlePerBoxes, idMap } = await getBottleMasterData();
-
-    // Build bottle matcher
-    const matchesTargetBottle = await buildBottleMatcher(bottleId, allBottlePerBoxes, idMap, companyId);
-
-    const docs = await Dispatch.find(query).lean();
+    const { allItems } = await computeSummaryDispatchData({
+      companyId, bottleId, fromDate, toDate, search, financialYear
+    });
 
     let totalQty = 0;
     let totalBoxes = 0;
-    let recordCount = 0;
     const bottleMap = new Map();
 
-    for (const disp of docs) {
-      for (const item of disp.items || []) {
-        const ref = item.bottleId || item.productName;
-        const resolved = resolveBottleReference(ref, allBottlePerBoxes, idMap);
-
-        // Filter by target bottle
-        if (!matchesTargetBottle(ref)) {
-          continue;
-        }
-
-        if (search && !resolved.bottleName.toLowerCase().includes(search.toLowerCase())) {
-          continue;
-        }
-
-        const qty = Number(item.totalQty) || (Number(item.box || 0) * Number(item.qty || 0)) || 0;
-        const box = Number(item.box) || 0;
-
-        totalQty += qty;
-        totalBoxes += box;
-        recordCount += 1;
-
-        if (!bottleMap.has(resolved.bottleId)) {
-          bottleMap.set(resolved.bottleId, { name: resolved.bottleName, qty: 0, boxes: 0 });
-        }
-        const bottleData = bottleMap.get(resolved.bottleId);
-        bottleData.qty += qty;
-        bottleData.boxes += box;
+    for (const row of allItems) {
+      totalQty += Number(row.totalQty) || 0;
+      totalBoxes += Number(row.box) || 0;
+      if (!bottleMap.has(row.bottleId)) {
+        bottleMap.set(row.bottleId, { name: row.bottleName, qty: 0, boxes: 0 });
       }
+      const bData = bottleMap.get(row.bottleId);
+      bData.qty += Number(row.totalQty) || 0;
+      bData.boxes += Number(row.box) || 0;
     }
+
+    const recordCount = allItems.length;
 
     res.json({
       success: true,
@@ -1044,99 +838,34 @@ exports.getDispatchTotals = async (req, res) => {
 exports.getShrenoIncomingTotals = async (req, res) => {
   try {
     const { fromDate, toDate, search, bottleId, financialYear } = req.query;
-
-    const {
-      getFinancialYearRange,
-      getCurrentFinancialYear,
-      computeShrenoOldStockForBottles
-    } = require('../utils/financialYear');
-
-    const currentFY = getCurrentFinancialYear();
-    const activeFY = financialYear !== undefined ? financialYear : currentFY;
-    const fyRange = getFinancialYearRange(activeFY);
-
-    let effectiveFrom = null;
-    let effectiveTo = null;
-    if (fyRange) {
-      effectiveFrom = fyRange.startDate;
-      effectiveTo = fyRange.endDate;
-    }
-    if (fromDate) {
-      const from = new Date(fromDate);
-      from.setHours(0, 0, 0, 0);
-      effectiveFrom = effectiveFrom ? new Date(Math.max(effectiveFrom.getTime(), from.getTime())) : from;
-    }
-    if (toDate) {
-      const to = new Date(toDate);
-      to.setHours(23, 59, 59, 999);
-      effectiveTo = effectiveTo ? new Date(Math.min(effectiveTo.getTime(), to.getTime())) : to;
-    }
-
-    const query = { isDeleted: { $ne: true } };
-
-    if (effectiveFrom || effectiveTo) {
-      const dateRange = {};
-      if (effectiveFrom) dateRange.$gte = effectiveFrom;
-      if (effectiveTo) dateRange.$lte = effectiveTo;
-      query.date = dateRange;
-    }
-
-    const { allBottlePerBoxes, idMap } = await getBottleMasterData();
-
-    const docs = await ShrenoIncoming.find(query).lean();
+    const { allItems, oldStockItems, processedItems } = await computeSummaryShrenoData({
+      bottleId, fromDate, toDate, search, financialYear
+    });
 
     let totalQty = 0;
-    let recordCount = 0;
+    let oldStockTotal = 0;
     const bottleMap = new Map();
 
-    for (const inc of docs) {
-      for (const item of inc.items || []) {
-        const resolved = resolveBottleReference(item.plainBottle, allBottlePerBoxes, idMap);
-
-        if (bottleId && bottleId !== 'all') {
-          if (resolved.bottleId !== bottleId && String(item.plainBottle) !== String(bottleId)) {
-            continue;
-          }
-        }
-
-        if (search && !resolved.bottleName.toLowerCase().includes(search.toLowerCase())) {
-          continue;
-        }
-
-        const qty = Number(item.quantity) || 0;
-        totalQty += qty;
-        recordCount += 1;
-
-        if (!bottleMap.has(resolved.bottleId)) {
-          bottleMap.set(resolved.bottleId, { name: resolved.bottleName, qty: 0 });
-        }
-        const bottleData = bottleMap.get(resolved.bottleId);
-        bottleData.qty += qty;
+    for (const row of processedItems) {
+      totalQty += Number(row.totalQty) || 0;
+      if (!bottleMap.has(row.bottleId)) {
+        bottleMap.set(row.bottleId, { name: row.bottleName, qty: 0 });
       }
+      bottleMap.get(row.bottleId).qty += Number(row.totalQty) || 0;
     }
 
-    // Include OLD STOCK in totalQty if conditions met
-    let oldStockTotal = 0;
-    const isSearchActive = Boolean(search && search.trim());
-    const isFromAfterFyStart = fromDate && fyRange && new Date(fromDate).getTime() > fyRange.utcStartDate.getTime();
-    const includeOldStock = !isSearchActive && fyRange && !isFromAfterFyStart;
-
-    if (includeOldStock) {
-      let targetBottles = [];
-      if (bottleId && bottleId !== 'all') {
-        targetBottles = [bottleId];
-      }
-      const oldStockResults = await computeShrenoOldStockForBottles(targetBottles, fyRange.prevClosingDate);
-      for (const r of oldStockResults) {
-        oldStockTotal += (Number(r.oldStock) || 0);
-      }
-      totalQty += oldStockTotal;
+    for (const r of oldStockItems) {
+      oldStockTotal += Number(r.totalQty) || 0;
     }
+    totalQty += oldStockTotal;
+
+    const recordCount = allItems.length;
 
     res.json({
       success: true,
       data: {
         totalCount: recordCount,
+        recordCount,
         totalQty,
         oldStockTotal,
         bottleCount: bottleMap.size,
@@ -1193,7 +922,11 @@ exports.getSummaryBottles = async (req, res) => {
 
     const company = await Company.findById(companyId).lean();
     const isShreno = isShrenoCompany(companyId, company);
-    const { allBottlePerBoxes, idMap } = await getBottleMasterData();
+    const { allBottlePerBoxes, idMap, specIdMap } = await getBottleMasterData();
+
+    const companyIdCondition = mongoose.Types.ObjectId.isValid(companyId)
+      ? { $in: [new mongoose.Types.ObjectId(companyId), String(companyId)] }
+      : companyId;
 
     // Map: bottleId -> { _id, bottleName, plainBottleName, isUnmatched, latestDate }
     const companyBottleMap = new Map();
@@ -1222,21 +955,21 @@ exports.getSummaryBottles = async (req, res) => {
 
     // 1. Check Incoming records for this company
     const incomingRecords = await Incoming.find({
-      billToId: companyId,
+      billToId: companyIdCondition,
       isDeleted: { $ne: true }
     }).select("documentDate date createdAt items").lean();
 
     for (const inc of incomingRecords) {
       const incDate = inc.documentDate || inc.date || inc.createdAt;
       for (const item of inc.items || []) {
-        const resolved = resolveBottleReference(item.bottleId, allBottlePerBoxes, idMap);
+        const resolved = resolveBottleReference(item.bottleId || item.bottleName, allBottlePerBoxes, idMap, specIdMap);
         recordBottleUsage(resolved, incDate);
       }
     }
 
     // 2. Check Dispatch records for this company
     const dispatchRecords = await Dispatch.find({
-      companyId: companyId,
+      companyId: companyIdCondition,
       isDeleted: { $ne: true }
     }).select("dispatchDate createdAt items").lean();
 
@@ -1244,7 +977,7 @@ exports.getSummaryBottles = async (req, res) => {
       const dispDate = disp.dispatchDate || disp.createdAt;
       for (const item of disp.items || []) {
         const ref = item.bottleId || item.productName;
-        const resolved = resolveBottleReference(ref, allBottlePerBoxes, idMap);
+        const resolved = resolveBottleReference(ref, allBottlePerBoxes, idMap, specIdMap);
         recordBottleUsage(resolved, dispDate);
       }
     }
@@ -1258,7 +991,7 @@ exports.getSummaryBottles = async (req, res) => {
       for (const inc of shrenoRecords) {
         const incDate = inc.date || inc.createdAt;
         for (const item of inc.items || []) {
-          const resolved = resolveBottleReference(item.plainBottle, allBottlePerBoxes, idMap);
+          const resolved = resolveBottleReference(item.plainBottle, allBottlePerBoxes, idMap, specIdMap);
           recordBottleUsage(resolved, incDate);
         }
       }
@@ -1274,7 +1007,7 @@ exports.getSummaryBottles = async (req, res) => {
       for (const spec of bottleSpecs) {
         const ref = spec.plainBottle || spec.bottleName;
         if (ref) {
-          const resolved = resolveBottleReference(ref, allBottlePerBoxes, idMap);
+          const resolved = resolveBottleReference(ref, allBottlePerBoxes, idMap, specIdMap);
           recordBottleUsage(resolved, spec.updatedAt || spec.createdAt);
         }
       }
@@ -1282,8 +1015,10 @@ exports.getSummaryBottles = async (req, res) => {
       // Ignore spec query errors if schema differs
     }
 
-    // Group connected bottles into single dropdown entries
-    let rawBottles = Array.from(companyBottleMap.values()).filter(b => !b.isUnmatched);
+    // Group connected bottles into single dropdown entries; KEEP unmatched bottles shown with their name
+    const allRecordedBottles = Array.from(companyBottleMap.values());
+    let rawBottles = allRecordedBottles.filter(b => !b.isUnmatched);
+    const unmatchedBottles = allRecordedBottles.filter(b => b.isUnmatched);
     const BottleConnection = require("../models/BottleConnection");
     const activeConnections = await BottleConnection.find({ isDeleted: false })
       .populate("bottles", "plainBottleName bottleName bottlePerBox boxWeight bottleNames")
@@ -1332,6 +1067,13 @@ exports.getSummaryBottles = async (req, res) => {
       }
     }
 
+    for (const ub of unmatchedBottles) {
+      finalBottles.push({
+        ...ub,
+        searchNames: [ub.bottleName, ub.plainBottleName].filter(Boolean)
+      });
+    }
+
     const { compareBottleNames } = require("../utils/summaryExcelExport");
     finalBottles.sort((a, b) => compareBottleNames(a.bottleName, b.bottleName));
 
@@ -1363,44 +1105,31 @@ exports.getSummaryBottles = async (req, res) => {
  */
 exports.getSummaryOverview = async (req, res) => {
   try {
-    const { companyId, fromDate, toDate, search } = req.query;
+    const { companyId, fromDate, toDate, search, financialYear } = req.query;
     if (!companyId) {
       return res.status(400).json({ success: false, message: "companyId parameter is required" });
     }
 
     const company = await Company.findById(companyId).lean();
     const isShreno = isShrenoCompany(companyId, company);
-    const { allBottlePerBoxes, idMap } = await getBottleMasterData();
+    const { allBottlePerBoxes, idMap, specIdMap } = await getBottleMasterData();
+    const { effectiveFrom, effectiveTo, allowNullDates } = resolveFyDateWindow({ financialYear, fromDate, toDate });
 
-    // Prepare date query filters
-    const incomingQuery = { billToId: companyId, isDeleted: { $ne: true } };
-    const dispatchQuery = { companyId: companyId, isDeleted: { $ne: true } };
+    const companyIdCondition = mongoose.Types.ObjectId.isValid(companyId)
+      ? { $in: [new mongoose.Types.ObjectId(companyId), String(companyId)] }
+      : companyId;
+
+    // Prepare date query filters (consistent with bottle view FY & date rules)
+    const incomingQuery = { billToId: companyIdCondition, isDeleted: { $ne: true } };
+    const dispatchQuery = { companyId: companyIdCondition, isDeleted: { $ne: true } };
     const shrenoQuery = { isDeleted: { $ne: true } };
 
-    if (fromDate || toDate) {
-      const incomingDate = {};
-      const dispatchDate = {};
-      const shrenoDate = {};
-
-      if (fromDate) {
-        const from = new Date(fromDate);
-        from.setHours(0, 0, 0, 0);
-        incomingDate.$gte = from;
-        dispatchDate.$gte = from;
-        shrenoDate.$gte = from;
-      }
-      if (toDate) {
-        const to = new Date(toDate);
-        to.setHours(23, 59, 59, 999);
-        incomingDate.$lte = to;
-        dispatchDate.$lte = to;
-        shrenoDate.$lte = to;
-      }
-
-      incomingQuery.documentDate = incomingDate;
-      dispatchQuery.dispatchDate = dispatchDate;
-      shrenoQuery.date = shrenoDate;
-    }
+    const incDateFilter = buildEffectiveDateQuery('documentDate', effectiveFrom, effectiveTo, allowNullDates);
+    const dispDateFilter = buildEffectiveDateQuery('dispatchDate', effectiveFrom, effectiveTo, allowNullDates);
+    const shrenoDateFilter = buildEffectiveDateQuery('date', effectiveFrom, effectiveTo, allowNullDates);
+    if (incDateFilter) Object.assign(incomingQuery, incDateFilter);
+    if (dispDateFilter) Object.assign(dispatchQuery, dispDateFilter);
+    if (shrenoDateFilter) Object.assign(shrenoQuery, shrenoDateFilter);
 
     // Run queries in parallel
     const [incomingDocs, dispatchDocs, shrenoDocs] = await Promise.all([
@@ -1473,7 +1202,7 @@ exports.getSummaryOverview = async (req, res) => {
     // 1. Aggregate Incoming
     for (const inc of incomingDocs) {
       for (const item of inc.items || []) {
-        const resolved = resolveBottleReference(item.bottleId, allBottlePerBoxes, idMap);
+        const resolved = resolveBottleReference(item.bottleId || item.bottleName, allBottlePerBoxes, idMap, specIdMap);
         const row = getOrCreateRow(resolved);
         const qty = Number(item.totalQty) || (Number(item.box || 0) * Number(item.qty || 0)) || 0;
         const box = Number(item.box) || 0;
@@ -1488,7 +1217,7 @@ exports.getSummaryOverview = async (req, res) => {
     for (const disp of dispatchDocs) {
       for (const item of disp.items || []) {
         const ref = item.bottleId || item.productName;
-        const resolved = resolveBottleReference(ref, allBottlePerBoxes, idMap);
+        const resolved = resolveBottleReference(ref, allBottlePerBoxes, idMap, specIdMap);
         const row = getOrCreateRow(resolved);
         const qty = Number(item.totalQty) || (Number(item.box || 0) * Number(item.qty || 0)) || 0;
         const box = Number(item.box) || 0;
@@ -1503,7 +1232,7 @@ exports.getSummaryOverview = async (req, res) => {
     if (isShreno) {
       for (const inc of shrenoDocs) {
         for (const item of inc.items || []) {
-          const resolved = resolveBottleReference(item.plainBottle, allBottlePerBoxes, idMap);
+          const resolved = resolveBottleReference(item.plainBottle, allBottlePerBoxes, idMap, specIdMap);
           const row = getOrCreateRow(resolved);
           const qty = Number(item.quantity) || 0;
           row.shrenoIncomingTotal += qty;
@@ -1583,7 +1312,11 @@ exports.getSummaryLogs = async (req, res) => {
 
     const company = await Company.findById(companyId).lean();
     const isShreno = isShrenoCompany(companyId, company);
-    const { allBottlePerBoxes, idMap } = await getBottleMasterData();
+    const { allBottlePerBoxes, idMap, specIdMap } = await getBottleMasterData();
+
+    const companyIdCondition = mongoose.Types.ObjectId.isValid(companyId)
+      ? { $in: [new mongoose.Types.ObjectId(companyId), String(companyId)] }
+      : companyId;
 
     // Check if the requested bottleId is an ObjectId in BottlePerBox, or an unmatched string
     let targetBottleDoc = null;
@@ -1677,6 +1410,11 @@ exports.getSummaryLogs = async (req, res) => {
 
     for (const inc of incomingDocs) {
       const docDate = inc.documentDate || inc.date;
+      const isOldStockRow = Boolean(
+        inc.isOldStock ||
+        inc.isOpeningBalance ||
+        /^\s*old\s*stock\s*$/i.test(String(inc.deliveryNumber || inc.challanNo || ''))
+      );
       for (const item of inc.items || []) {
         if (matchesTargetBottle(item.bottleId)) {
           const qty = Number(item.qty) || 0;
@@ -1688,7 +1426,7 @@ exports.getSummaryLogs = async (req, res) => {
           allIncomingRows.push({
             _id: `${inc._id}_${item._id || allIncomingRows.length}`,
             docId: inc._id,
-            date: docDate,
+            date: isOldStockRow ? null : docDate,
             challanNo: inc.deliveryNumber || "-",
             poNo: inc.poNo || "-",
             poDate: inc.poDate || null,
@@ -1696,7 +1434,8 @@ exports.getSummaryLogs = async (req, res) => {
             box,
             qty,
             totalQty,
-            isImported: Boolean(inc.isImported)
+            isImported: Boolean(inc.isImported),
+            isOldStock: isOldStockRow
           });
         }
       }
@@ -1761,6 +1500,11 @@ exports.getSummaryLogs = async (req, res) => {
     if (isShreno) {
       for (const inc of shrenoDocs) {
         const docDate = inc.date;
+        const isOldStockRow = Boolean(
+          inc.isOldStock ||
+          inc.isOpeningBalance ||
+          /^\s*old\s*stock\s*$/i.test(String(inc.challanNo || inc.deliveryNumber || ''))
+        );
         for (const item of inc.items || []) {
           if (matchesTargetBottle(item.plainBottle)) {
             const quantity = Number(item.quantity) || 0;
@@ -1769,14 +1513,15 @@ exports.getSummaryLogs = async (req, res) => {
             allShrenoRows.push({
               _id: `${inc._id}_${item._id || allShrenoRows.length}`,
               docId: inc._id,
-              date: docDate,
+              date: isOldStockRow ? null : docDate,
               challanNo: inc.challanNo || "-",
               poNo: inc.poNo || "-",
               poDate: inc.poDate || null,
               itemType: (item.itemType && item.itemType.name) || "-",
               configuration: item.configuration || "-",
               quantity,
-              isImported: Boolean(inc.isImported)
+              isImported: Boolean(inc.isImported),
+              isOldStock: isOldStockRow
             });
           }
         }
@@ -1981,24 +1726,15 @@ exports.getLiveStock = async (req, res) => {
       companyId: companyObjectId,
       bottleName: { $in: bottleRegexes }
     }).select("planDate").lean();
-    const latestLacquerPlan = lacquerPlans
-      .filter(plan => !Number.isNaN(new Date(plan.planDate).getTime()))
-      .sort((left, right) => new Date(right.planDate).getTime() - new Date(left.planDate).getTime())[0];
-    const latestPrintingPlan = printingPlans
-      .map(plan => new Date(plan.planDate))
-      .filter(date => !Number.isNaN(date.getTime()))
-      .sort((left, right) => right.getTime() - left.getTime())[0];
     const asOfDate = toDate
       ? new Date(toDate)
-      : (latestLacquerPlan?.planDate || latestPrintingPlan || new Date());
+      : new Date();
     if (Number.isNaN(asOfDate.getTime())) {
       return res.status(400).json({ success: false, message: "toDate must be a valid date." });
     }
-    const stockCompanyId = latestLacquerPlan
-      ? latestLacquerPlan.effectiveCompanyId
-      : companyObjectId;
+    const stockCompanyId = companyObjectId;
     const stock = await computeLivePlainStock(bp._id, stockCompanyId, asOfDate);
-    const totalAvailable = Number(stock?.available ?? stock) || 0;
+    const totalAvailable = Number(stock?.available ?? stock?.plainStock ?? stock) || 0;
     const bottlePerBox = Number(bp.bottlePerBox);
     const availableBoxes = Number.isFinite(bottlePerBox) && bottlePerBox > 0
       ? Math.max(0, Math.floor(totalAvailable / bottlePerBox))
@@ -2045,35 +1781,46 @@ exports.getBottleStockPositions = async (req, res) => {
       ? connectedInfo.bottleIds
       : (mongoose.Types.ObjectId.isValid(bottleId) ? [new mongoose.Types.ObjectId(bottleId)] : []);
 
-    // 2. Check for active OpeningStock for this bottle or connected group
+    // 2. Check for active OpeningStock for this bottle or connected group (include BottleSpec IDs for legacy rows)
     const OpeningStock = require("../models/OpeningStock");
     let activeOpenings = [];
     if (targetBottleIds.length > 0) {
+      const targetNames = (connectedInfo && connectedInfo.bottleNames && connectedInfo.bottleNames.length > 0)
+        ? connectedInfo.bottleNames
+        : [];
+      const matchingSpecs = targetNames.length > 0
+        ? await BottleSpec.find({ bottleName: { $in: targetNames }, isDeleted: { $ne: true } }).select('_id').lean()
+        : [];
+      const lookupIds = [...targetBottleIds, ...matchingSpecs.map(s => s._id)];
       activeOpenings = await OpeningStock.find({
         company: companyId,
-        bottleId: { $in: targetBottleIds },
+        bottleId: { $in: lookupIds },
         isActive: true
       }).lean();
     }
 
     if (activeOpenings.length > 0) {
-      // Show imported values for the 7 lines (summed over connected group)
+      // Show imported values for all stock block lines (summed over connected group)
+      let totalIncoming = 0;
       let totalDispatch = 0;
       let coated = 0;
       let readyToDispatch = 0;
       let pendingOrders = 0;
       let shayonaUse = 0;
+      let sample = 0;
       let plainRejectionBroken = 0;
       let processRejectionBroken = 0;
       let latestAsOf = null;
 
       for (const op of activeOpenings) {
         const sn = op.snapshot || {};
+        totalIncoming += Number(sn.totalIncoming || 0);
         totalDispatch += Number(sn.totalDispatch || 0);
         coated += Number(sn.coated || 0);
         readyToDispatch += Number(sn.readyToDispatch || 0);
         pendingOrders += Number(sn.pendingOrders || sn.pendingOrder || 0);
         shayonaUse += Number(sn.shayonaUse || 0);
+        sample += Number(sn.sample || 0);
         plainRejectionBroken += Number(sn.plainRejectionBroken || sn.plainRejection || 0);
         processRejectionBroken += Number(sn.processRejectionBroken || sn.processRejection || 0);
         if (!latestAsOf || (op.asOfDate && new Date(op.asOfDate) > new Date(latestAsOf))) {
@@ -2083,7 +1830,7 @@ exports.getBottleStockPositions = async (req, res) => {
 
       // PLAIN BOTTLE AVL = live plain stock from shared function as of today
       const liveStockRes = await computeLivePlainStock(bottleId, companyId, new Date());
-      const liveQty = liveStockRes.plainStock ?? liveStockRes.availableStock ?? 0;
+      const liveQty = Number(liveStockRes?.available ?? liveStockRes?.plainStock ?? liveStockRes) || 0;
 
       const asOfFormatted = latestAsOf ? new Date(latestAsOf).toISOString().split('T')[0] : null;
 
@@ -2095,12 +1842,14 @@ exports.getBottleStockPositions = async (req, res) => {
           asOfDate: asOfFormatted,
           hasImportedSnapshot: true,
           stock_positions: {
+            totalIncoming,
             totalDispatch,
             coated,
             readyToDispatch,
             pendingOrders,
             shayonaUse,
             plainBottleAvailable: liveQty,
+            sample,
             plainRejectionBroken,
             processRejectionBroken
           }
@@ -2108,16 +1857,21 @@ exports.getBottleStockPositions = async (req, res) => {
       });
     }
 
-    // Bottles without an import keep the empty block
-    const bottleStockPos = company.bottle_stock_positions?.[bottleId] || {
-      totalDispatch: 0,
-      coated: 0,
-      readyToDispatch: 0,
-      pendingOrders: 0,
-      shayonaUse: 0,
-      plainBottleAvailable: 0,
-      plainRejectionBroken: 0,
-      processRejectionBroken: 0
+    // Bottles without an import: live stock from shared function (non-imported incoming - consumption)
+    const liveStockRes = await computeLivePlainStock(bottleId, companyId, new Date());
+    const liveQty = Number(liveStockRes?.available ?? liveStockRes?.plainStock ?? liveStockRes) || 0;
+
+    const bottleStockPos = {
+      totalIncoming: company.bottle_stock_positions?.[bottleId]?.totalIncoming || 0,
+      totalDispatch: company.bottle_stock_positions?.[bottleId]?.totalDispatch || 0,
+      coated: company.bottle_stock_positions?.[bottleId]?.coated || 0,
+      readyToDispatch: company.bottle_stock_positions?.[bottleId]?.readyToDispatch || 0,
+      pendingOrders: company.bottle_stock_positions?.[bottleId]?.pendingOrders || 0,
+      shayonaUse: company.bottle_stock_positions?.[bottleId]?.shayonaUse || 0,
+      plainBottleAvailable: liveQty,
+      sample: company.bottle_stock_positions?.[bottleId]?.sample || 0,
+      plainRejectionBroken: company.bottle_stock_positions?.[bottleId]?.plainRejectionBroken || 0,
+      processRejectionBroken: company.bottle_stock_positions?.[bottleId]?.processRejectionBroken || 0
     };
 
     res.status(200).json({
@@ -2143,7 +1897,7 @@ exports.getBottleStockPositions = async (req, res) => {
 exports.updateBottleStockPositions = async (req, res) => {
   try {
     const { companyId, bottleId } = req.params;
-    const { totalDispatch, coated, readyToDispatch, pendingOrders, shayonaUse, plainBottleAvailable, plainRejectionBroken, processRejectionBroken } = req.body;
+    const { totalIncoming, totalDispatch, coated, readyToDispatch, pendingOrders, shayonaUse, plainBottleAvailable, sample, plainRejectionBroken, processRejectionBroken } = req.body;
 
     if (!companyId || !mongoose.Types.ObjectId.isValid(companyId)) {
       return res.status(400).json({ success: false, message: "Invalid companyId" });
@@ -2169,12 +1923,14 @@ exports.updateBottleStockPositions = async (req, res) => {
 
     // Update bottle-specific stock positions
     company.bottle_stock_positions[bottleId] = {
+      totalIncoming: totalIncoming !== undefined ? Number(totalIncoming) : (currentPos.totalIncoming || 0),
       totalDispatch: totalDispatch !== undefined ? Number(totalDispatch) : (currentPos.totalDispatch || 0),
       coated: coated !== undefined ? Number(coated) : (currentPos.coated || 0),
       readyToDispatch: readyToDispatch !== undefined ? Number(readyToDispatch) : (currentPos.readyToDispatch || 0),
       pendingOrders: pendingOrders !== undefined ? Number(pendingOrders) : (currentPos.pendingOrders || 0),
       shayonaUse: shayonaUse !== undefined ? Number(shayonaUse) : (currentPos.shayonaUse || 0),
       plainBottleAvailable: plainBottleAvailable !== undefined ? Number(plainBottleAvailable) : (currentPos.plainBottleAvailable || 0),
+      sample: sample !== undefined ? Number(sample) : (currentPos.sample || 0),
       plainRejectionBroken: plainRejectionBroken !== undefined ? Number(plainRejectionBroken) : (currentPos.plainRejectionBroken || 0),
       processRejectionBroken: processRejectionBroken !== undefined ? Number(processRejectionBroken) : (currentPos.processRejectionBroken || 0)
     };

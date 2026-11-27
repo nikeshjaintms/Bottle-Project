@@ -531,6 +531,7 @@ exports.createChallan = async (req, res) => {
         bottleName: it.bottleName || "",
         boxes: Number(it.boxes) || 0,
         loose: Number(it.loose) || 0,
+        ...(Array.isArray(it.bottleLines) && it.bottleLines.length > 0 ? { bottleLines: it.bottleLines } : {}),
       };
     });
 
@@ -542,6 +543,7 @@ exports.createChallan = async (req, res) => {
       poNo: poNo || "",
       poDate: poDate || "",
       challanNo: challanNo.trim(),
+      numberSetAt: new Date(),
       challanDate: challanDate ? new Date(challanDate) : new Date(),
       challanTime: challanTime || "",
       buyersOrderNo: buyersOrderNo || "",
@@ -601,37 +603,35 @@ exports.createChallan = async (req, res) => {
   }
 };
 
-// ✅ GET NEXT CHALLAN NO
+function computeNextChallanNumber(baseNo) {
+  const str = String(baseNo || "").trim();
+  if (!str) return "";
+  const match = str.match(/^(.*?)(\d+)$/);
+  if (!match) return "";
+  const prefix = match[1];
+  const digits = match[2];
+  const nextNum = parseInt(digits, 10) + 1;
+  const nextDigits = String(nextNum).padStart(digits.length, "0");
+  return `${prefix}${nextDigits}`;
+}
+
+// ✅ GET NEXT CHALLAN NO (Shared running series across Shayona, Mcnore, Sherno)
 exports.getNextChallanNo = async (req, res) => {
   try {
-    const { challanType = "shayoona" } = req.query;
+    const [latestChallan] = await DeliveryChallan.aggregate([
+      { $match: { isDeleted: { $ne: true } } },
+      {
+        $addFields: {
+          effectiveNumberSetAt: { $ifNull: ["$numberSetAt", "$createdAt"] },
+        },
+      },
+      { $sort: { effectiveNumberSetAt: -1, createdAt: -1, _id: -1 } },
+      { $limit: 1 },
+      { $project: { challanNo: 1 } },
+    ]);
 
-    const query = { isDeleted: { $ne: true } };
-    if (challanType === "sherno" || challanType === "shreno") {
-      query.$or = [
-        { challanType: { $in: ["sherno", "shreno"] } },
-        { companyName: { $regex: /shreno|sherno/i } },
-      ];
-    } else if (challanType === "mcnore") {
-      query.$or = [
-        { challanType: "mcnore" },
-        { companyName: { $regex: /mcn/i } },
-      ];
-    } else {
-      query.challanType = challanType;
-    }
-
-    const lastChallan = await DeliveryChallan.findOne(query).sort({ createdAt: -1 });
-
-    let nextNo = challanType === "mcnore" ? 955 : (challanType === "sherno" || challanType === "shreno" ? 944 : 806);
-    if (lastChallan && lastChallan.challanNo) {
-      const numMatch = lastChallan.challanNo.match(/(\d+)/);
-      if (numMatch) {
-        nextNo = parseInt(numMatch[1]) + 1;
-      }
-    }
-
-    res.json({ success: true, nextNo: String(nextNo) });
+    const nextNo = computeNextChallanNumber(latestChallan?.challanNo);
+    res.json({ success: true, nextNo });
   } catch (err) {
     console.error("GET NEXT CHALLAN NO ERROR:", err);
     res.status(500).json({ success: false, message: err.message });
@@ -757,7 +757,7 @@ exports.getChallanById = async (req, res) => {
 exports.updateChallan = async (req, res) => {
   try {
     const body = { ...req.body };
-    const currentChallan = await DeliveryChallan.findById(req.params.id).select("companyId items");
+    const currentChallan = await DeliveryChallan.findById(req.params.id).select("companyId items challanNo challanDate");
     if (!currentChallan) {
       return res.status(404).json({ success: false, message: "Delivery Challan not found" });
     }
@@ -819,10 +819,11 @@ exports.updateChallan = async (req, res) => {
     }
 
     if (body.challanNo) {
+      const trimmedChallanNo = body.challanNo.trim();
       const existing = await DeliveryChallan.findOne({
         _id: { $ne: req.params.id },
         challanType: body.challanType || "shayoona",
-        challanNo: body.challanNo.trim(),
+        challanNo: trimmedChallanNo,
         isDeleted: { $ne: true },
       });
       if (existing) {
@@ -831,7 +832,10 @@ exports.updateChallan = async (req, res) => {
           message: `Delivery Challan No "${body.challanNo}" already exists.`,
         });
       }
-      body.challanNo = body.challanNo.trim();
+      body.challanNo = trimmedChallanNo;
+      if (trimmedChallanNo !== String(currentChallan.challanNo || "").trim()) {
+        body.numberSetAt = new Date();
+      }
     }
 
     if (body.companyId) {
@@ -888,6 +892,7 @@ exports.updateChallan = async (req, res) => {
           bottleName: it.bottleName || "",
           boxes: Number(it.boxes) || 0,
           loose: Number(it.loose) || 0,
+          ...(Array.isArray(it.bottleLines) && it.bottleLines.length > 0 ? { bottleLines: it.bottleLines } : {}),
         };
       });
       body.totalBoxes = totalBoxes;

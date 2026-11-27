@@ -17,6 +17,7 @@ import API from '../../services/api';
 import Swal from 'sweetalert2';
 import { usePrintingPlanLanguage } from '../../hooks/usePrintingPlanLanguage';
 import { fetchPrintingPlanCalculations, fetchPrintingStockPoolTotal, fetchPrintingStockPoolWarnings } from '../../utils/printingPlanCalcs';
+import { hasPositiveLooseQty, formatLooseText } from '../../utils/planQuantityUtils';
 
 const getStockLineKeys = row => (Array.isArray(row?.selectedLineKeys) && row.selectedLineKeys.length > 0
   ? row.selectedLineKeys
@@ -507,8 +508,14 @@ export default function EditPrintingPlan() {
             balanceToMake: plan.balanceToMake ?? 0,
             plainStockWarning: plan.plainStockWarning || null,
             isExceedingStock: !!plan.plainStockWarning?.hasWarning,
-            dispatchBalance: plan.dispatchBalance || 0,
-            soldQty: plan.soldQty || 0,
+            hasChallan: Boolean(plan.hasChallan),
+            dispatchPendingQty: plan.dispatchPendingQty ?? null,
+            pendingBreakdown: plan.pendingBreakdown || [],
+            soldBreakdown: plan.soldBreakdown || [],
+            dispatchBalance: plan.isExcelViewOnly
+              ? (plan.dispatchPendingQty !== undefined ? plan.dispatchPendingQty : (plan.dispatchBalance || 0))
+              : (plan.hasChallan ? Math.max(0, (Number(plan.producedQty) || 0) - (Number(plan.soldQty) || 0)) : 0),
+            soldQty: plan.hasChallan ? (plan.soldQty ?? 0) : (plan.soldQty ?? null),
             noOfBoxes: plan.noOfBoxes || '',
             readyBoxes: plan.readyBoxes || '',
             looseQty: plan.looseQty,
@@ -619,12 +626,14 @@ export default function EditPrintingPlan() {
                 params: {
                   bottleName: it.bottleName,
                   companyId: normalizedCompanyId,
+                  brandId: it.brandId || brandId || undefined,
                   coatingShade: it.coatingShade,
+                  printingToBeDone: it.printingToBeDone || undefined,
                   planDate: commonPlanDate || undefined,
                   stockSources: sourcesStr,
                   stockLineKeys: getStockLineKeys(it),
                   includeSelectedStock: true,
-                  excludePlanIds: it._id || id,
+                  excludePlanIds: isPlain ? (it._id || id) : undefined,
                   orderQty: it.orderQty,
                   readyQty: it.producedQty,
                   boxQty: it.boxQty
@@ -1204,6 +1213,7 @@ export default function EditPrintingPlan() {
           plainBottleStock: (currentRow.coatingShade || '').trim().toUpperCase() === 'PLAIN'
             ? (stats.plainStock ?? currentRow.plainBottleStock)
             : stats.coatedStockAvailable,
+          stockError: false,
           plainStockWarning: stats.plainStockWarning,
           isExceedingStock: !!stats.plainStockWarning?.hasWarning,
           sources: stats.sources || [],
@@ -1233,6 +1243,15 @@ export default function EditPrintingPlan() {
         );
       } catch (statsError) {
         console.error('Failed to fetch server Printing calculations:', statsError);
+        setBlock(prev => {
+          const nextBlock = { ...prev };
+          const nextItems = [...(nextBlock.items || [])];
+          if (nextItems[itemIndex]) {
+            nextItems[itemIndex] = { ...nextItems[itemIndex], stockError: true, stockErrorMessage: statsError.response?.data?.message || 'Stock unavailable' };
+          }
+          nextBlock.items = nextItems;
+          return nextBlock;
+        });
         Swal.fire({ toast: true, position: 'top-end', icon: 'error', title: statsError.response?.data?.message || statsError.message || 'Failed to calculate Printing Plan values.', showConfirmButton: false, timer: 3500 });
       }
     }
@@ -1753,7 +1772,7 @@ export default function EditPrintingPlan() {
             dispatchBalance: item.dispatchBalance || 0,
             soldQty: item.soldQty || 0,
             noOfBoxes: item.noOfBoxes || null,
-            readyBoxes: item.readyBoxes || null,
+            readyBoxes: (item.readyBoxes !== '' && item.readyBoxes !== undefined && item.readyBoxes !== null) ? Number(item.readyBoxes) : null,
             remarks: item.remarks || '',
             componentHeadersList: compHeaders,
             components: componentsArray
@@ -2568,6 +2587,9 @@ export default function EditPrintingPlan() {
                               >
                                 {(() => {
                                   const isPlain = (item.coatingShade || '').trim().toUpperCase() === 'PLAIN';
+                                  if (item.stockError) {
+                                    return <div className="text-danger small fw-semibold text-center" title={item.stockErrorMessage || 'Stock unavailable'}>Stock unavailable</div>;
+                                  }
                                   let displayStock = isPlain ? item.plainBottleStock : (item.coatedStockAvailable !== undefined ? item.coatedStockAvailable : 0);
                                   if (isPlain && item?.lines && item.lines.length > 0) {
                                     const activePrintLineKeys = getActivePrintingLineKeys(item, block.companyId);
@@ -2584,18 +2606,10 @@ export default function EditPrintingPlan() {
                                   }
                                   return <input type="number" className={`form-control form-control-sm shadow-none text-center ${item.isExceedingStock ? 'bg-warning text-dark fw-bold' : ''}`} value={displayStock} readOnly title={item.plainStockWarning?.tooltip || ''} />;
                                 })()}
-                                {((item.coatingShade || '').trim().toUpperCase() === 'PLAIN' || (item.lines && item.lines.length > 0) || (item.hasConnections === true) || (item.bottleBreakdown && item.bottleBreakdown.length > 1) || (item.bottleSplits && item.bottleSplits.length > 1)) && (() => {
+                                {((item.coatingShade || '').trim().toUpperCase() === 'PLAIN' || (item.lines && item.lines.length >= 2)) && (() => {
                                   const hasBottle = Boolean(item.bottleName);
                                   if (!hasBottle) return null;
-                                  const stockSuppliers = (companies || []).filter(c => c.isStockSupplier);
-                                  const hasSupplierWithBottle = (item.hasSuppliers === true) ||
-                                    (Array.isArray(item.eligibleSuppliers) && item.eligibleSuppliers.length > 0) ||
-                                    (Array.isArray(item.eligibleIncomingCompanies) && item.eligibleIncomingCompanies.length > 0) ||
-                                    (Array.isArray(item.lines) && item.lines.length > 0) ||
-                                    (item.hasConnections === true) ||
-                                    (item.stockSources && item.stockSources.some(sId => stockSuppliers.some(supp => (supp._id || supp).toString() === (sId?._id || sId)?.toString())));
-
-                                  if (!hasSupplierWithBottle) return null;
+                                  if (!Array.isArray(item?.lines) || item.lines.length < 2) return null;
                                   const sameCompanyRows = block.items || [];
 
                                   const selectedSources = item.stockSources || (block.companyId ? [block.companyId] : []);
@@ -2862,7 +2876,7 @@ export default function EditPrintingPlan() {
                                 )}
                               </td>
                               <td>
-                                <input type="number" className="form-control form-control-sm shadow-none text-center" value={item.balanceToMake} readOnly />
+                                <input type="number" className={`form-control form-control-sm shadow-none text-center fw-bold ${Number(item.balanceToMake) > 0 ? 'text-danger' : 'text-success'}`} value={-Number(item.balanceToMake ?? 0)} readOnly />
                               </td>
                               {renderGroupCell && (
                               <td rowSpan={rowSpan} className="align-middle" style={{ backgroundColor: isGrouped ? '#f8f9fa' : 'inherit' }}>
@@ -2922,7 +2936,9 @@ export default function EditPrintingPlan() {
                                         ? <div className="small text-danger">Missing Bottle Per Box master ({line.bottleName})</div>
                                         : <>
                                           <div className="small fw-semibold">{line.readyBoxes}</div>
-                                          <div className="small text-muted">Loose: {line.looseQty}</div>
+                                          {hasPositiveLooseQty(line.looseQty) && (
+                                            <div className="small text-muted text-nowrap">{formatLooseText(line.looseQty)}</div>
+                                          )}
                                           <div className="small text-muted text-nowrap" style={{ fontSize: '0.65rem', lineHeight: 1.1 }}>({line.bottleName})</div>
                                         </>}
                                     </div>
@@ -2930,8 +2946,8 @@ export default function EditPrintingPlan() {
                                 ) : (item.coatingShade || '').trim().toUpperCase() === 'PLAIN' ? (
                                   <>
                                     {item.readyBoxes ?? '—'}
-                                    {item.showLooseQty && item.looseQty !== null && item.looseQty !== undefined && (
-                                      <div className="small text-muted text-center">Loose: {item.looseQty}</div>
+                                    {item.showLooseQty && hasPositiveLooseQty(item.looseQty) && (
+                                      <div className="small text-muted text-nowrap text-center">{formatLooseText(item.looseQty)}</div>
                                     )}
                                   </>
                                 ) : item.readyBoxesLines && item.readyBoxesLines.length > 1 ? (
@@ -2944,19 +2960,70 @@ export default function EditPrintingPlan() {
                                 ) : (
                                   <>
                                     <input type="number" className="form-control form-control-sm shadow-none text-center" value={item.readyBoxes} onChange={(e) => handleItemChange(itemIndex, 'readyBoxes', e.target.value)} min="0" />
-                                    {Number(item.boxQty) > 0 && (
-                                      <div className="small text-muted mt-1 text-center">
-                                        Loose: {Math.max(0, (Number(item.producedQty) || 0) - ((Number(item.readyBoxes) || 0) * Number(item.boxQty))) }
-                                      </div>
-                                    )}
+                                    {Number(item.boxQty) > 0 && (() => {
+                                      const calcLoose = Math.max(0, (Number(item.producedQty) || 0) - ((Number(item.readyBoxes) || 0) * Number(item.boxQty)));
+                                      return hasPositiveLooseQty(calcLoose) ? (
+                                        <div className="small text-muted text-nowrap mt-1 text-center">{formatLooseText(calcLoose)}</div>
+                                      ) : null;
+                                    })()}
                                   </>
                                 )}
                               </td>
-                              <td>
-                                <input type="number" className="form-control form-control-sm shadow-none text-center" value={item.dispatchBalance} onChange={(e) => handleItemChange(itemIndex, 'dispatchBalance', e.target.value)} min="0" />
+                              <td className="text-center align-middle">
+                                {(() => {
+                                  if (!item.hasChallan && (item.soldQty === null || item.soldQty === undefined || Number(item.soldQty) <= 0)) {
+                                    return <span className="text-muted">-</span>;
+                                  }
+                                  if (Array.isArray(item.pendingBreakdown) && item.pendingBreakdown.length > 0) {
+                                    return item.pendingBreakdown.map((b, bIdx) => (
+                                      <div key={bIdx} className="mb-1">
+                                        <div className="small fw-semibold">{b.boxes}</div>
+                                        {hasPositiveLooseQty(b.loose) && <div className="small text-muted text-nowrap">{formatLooseText(b.loose)}</div>}
+                                        {item.pendingBreakdown.length > 1 && <div className="small text-muted text-nowrap" style={{ fontSize: '0.65rem', lineHeight: 1.1 }}>({b.bottleName})</div>}
+                                      </div>
+                                    ));
+                                  }
+                                  const qty = Number(item.dispatchPendingQty ?? item.dispatchBalance) || 0;
+                                  const bpb = Number(item.boxQty) || 0;
+                                  const boxes = bpb > 0 ? Math.floor(qty / bpb) : qty;
+                                  const loose = bpb > 0 ? qty % bpb : 0;
+                                  return (
+                                    <>
+                                      <div className="small fw-semibold">{boxes}</div>
+                                      {bpb > 0 && hasPositiveLooseQty(loose) && (
+                                        <div className="small text-muted text-nowrap mt-1">{formatLooseText(loose)}</div>
+                                      )}
+                                    </>
+                                  );
+                                })()}
                               </td>
-                              <td>
-                                <input type="number" className="form-control form-control-sm shadow-none text-center" value={item.soldQty} onChange={(e) => handleItemChange(itemIndex, 'soldQty', e.target.value)} min="0" />
+                              <td className="text-center align-middle">
+                                {(() => {
+                                  if (!item.hasChallan && (item.soldQty === null || item.soldQty === undefined || Number(item.soldQty) <= 0)) {
+                                    return <span className="text-muted">-</span>;
+                                  }
+                                  if (Array.isArray(item.soldBreakdown) && item.soldBreakdown.length > 0) {
+                                    return item.soldBreakdown.map((b, bIdx) => (
+                                      <div key={bIdx} className="mb-1">
+                                        <div className="small fw-semibold">{b.boxes}</div>
+                                        {hasPositiveLooseQty(b.loose) && <div className="small text-muted text-nowrap">{formatLooseText(b.loose)}</div>}
+                                        {item.soldBreakdown.length > 1 && <div className="small text-muted text-nowrap" style={{ fontSize: '0.65rem', lineHeight: 1.1 }}>({b.bottleName})</div>}
+                                      </div>
+                                    ));
+                                  }
+                                  const qty = Number(item.soldQty) || 0;
+                                  const bpb = Number(item.boxQty) || 0;
+                                  const boxes = bpb > 0 ? Math.floor(qty / bpb) : qty;
+                                  const loose = bpb > 0 ? qty % bpb : 0;
+                                  return (
+                                    <>
+                                      <div className="small fw-semibold">{boxes}</div>
+                                      {bpb > 0 && hasPositiveLooseQty(loose) && (
+                                        <div className="small text-muted text-nowrap mt-1">{formatLooseText(loose)}</div>
+                                      )}
+                                    </>
+                                  );
+                                })()}
                               </td>
                               {isShrenoCompany && getOrderedHeaders(block.selectedItemTypeOptions, sortedActiveItemTypes).map((headerName, hIdx) => (
                                 <td key={`comp_td_${hIdx}`} className="text-center align-middle">
@@ -3003,8 +3070,18 @@ export default function EditPrintingPlan() {
                             const totalOrderQty = block.items.reduce((sum, item) => sum + (parseFloat(item.orderQty) || 0), 0);
                             const totalNoOfBoxes = block.items.reduce((sum, item) => sum + (parseFloat(item.noOfBoxes) || 0), 0);
                             const totalReadyBoxes = block.readyBoxesFooterTotal === undefined ? 0 : block.readyBoxesFooterTotal;
-                            const totalDispatchBalance = block.items.reduce((sum, item) => sum + (parseFloat(item.dispatchBalance) || 0), 0);
-                            const totalSoldQty = block.items.reduce((sum, item) => sum + (parseFloat(item.soldQty) || 0), 0);
+                            const totalDispatchBalance = block.items.reduce((sum, item) => {
+                              if (item.soldQty !== null && item.soldQty !== undefined && Number(item.soldQty) > 0) {
+                                return sum + (parseFloat(item.dispatchPendingQty ?? item.dispatchBalance) || 0);
+                              }
+                              return sum;
+                            }, 0);
+                            const totalSoldQty = block.items.reduce((sum, item) => {
+                              if (item.soldQty !== null && item.soldQty !== undefined && Number(item.soldQty) > 0) {
+                                return sum + (parseFloat(item.soldQty) || 0);
+                              }
+                              return sum;
+                            }, 0);
 
                             return (
                               <tr>

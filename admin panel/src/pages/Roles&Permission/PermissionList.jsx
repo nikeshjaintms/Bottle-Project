@@ -193,41 +193,43 @@ export default function PermissionList() {
 
         <div className="dash-card-footer d-flex align-items-center justify-content-between p-3 border-top bg-white companies-dash-footer">
           <div className="text-muted small fw-500">
-            Showing <b>{filteredPermissions.length > 0 ? (currentPage - 1) * itemsPerPage + 1 : 0}</b> to <b>{Math.min(currentPage * itemsPerPage, filteredPermissions.length)}</b> of <b>{filteredPermissions.length}</b> entries
+            Showing <b>{filteredPermissions.length === 0 ? 0 : (currentPage - 1) * itemsPerPage + 1}</b> to <b>{Math.min(currentPage * itemsPerPage, filteredPermissions.length)}</b> of <b>{filteredPermissions.length}</b> entries
           </div>
-          <nav aria-label="Page navigation">
-            <ul className="pagination pagination-sm mb-0 gap-2">
-              <li className={`page-item ${currentPage === 1 ? 'disabled' : ''}`}>
-                <button 
-                  className="page-link border-0 bg-light text-muted px-3" 
-                  style={{ borderRadius: 8 }}
-                  onClick={() => setCurrentPage(prev => Math.max(prev - 1, 1))}
-                >
-                  Previous
-                </button>
-              </li>
-              {[...Array(totalPages)].map((_, i) => (
-                <li key={i} className={`page-item ${currentPage === i + 1 ? 'active' : ''}`}>
-                  <button 
-                    className="page-link border-0 px-3" 
-                    style={{ borderRadius: 8, backgroundColor: currentPage === i + 1 ? 'var(--accent)' : 'transparent' }}
-                    onClick={() => setCurrentPage(i + 1)}
-                  >
-                    {i + 1}
-                  </button>
-                </li>
-              ))}
-              <li className={`page-item ${currentPage === totalPages || totalPages === 0 ? 'disabled' : ''}`}>
-                <button 
-                  className="page-link border-0 bg-light text-muted px-3" 
-                  style={{ borderRadius: 8 }}
-                  onClick={() => setCurrentPage(prev => Math.min(prev + 1, totalPages))}
-                >
-                  Next
-                </button>
-              </li>
-            </ul>
-          </nav>
+
+          <div className="d-flex align-items-center gap-2 flex-wrap justify-content-center">
+            <button
+              className="btn btn-sm btn-light"
+              disabled={currentPage === 1}
+              onClick={() => { if (currentPage > 1) setCurrentPage(currentPage - 1); }}
+            >
+              Previous
+            </button>
+
+            {(() => {
+              const pages = [];
+              const delta = 2;
+              const left = currentPage - delta;
+              const right = currentPage + delta;
+              pages.push(1);
+              if (left > 2) pages.push('...');
+              for (let i = Math.max(2, left); i <= Math.min(totalPages - 1, right); i++) pages.push(i);
+              if (right < totalPages - 1) pages.push('...');
+              if (totalPages > 1) pages.push(totalPages);
+              return pages.map((p, idx) =>
+                p === '...'
+                  ? <span key={`e-${idx}`} className="px-1 text-muted" style={{ fontSize: 13 }}>…</span>
+                  : <button key={p} className={`btn btn-sm ${currentPage === p ? 'btn-primary' : 'btn-light'}`} onClick={() => setCurrentPage(p)}>{p}</button>
+              );
+            })()}
+
+            <button
+              className="btn btn-sm btn-light"
+              disabled={currentPage === totalPages || totalPages === 0}
+              onClick={() => { if (currentPage < totalPages) setCurrentPage(currentPage + 1); }}
+            >
+              Next
+            </button>
+          </div>
         </div>
       </div>
     </div>

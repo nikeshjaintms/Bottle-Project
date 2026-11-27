@@ -17,6 +17,7 @@ import API from '../../services/api';
 import Swal from 'sweetalert2';
 import { usePrintingPlanLanguage } from '../../hooks/usePrintingPlanLanguage';
 import { fetchPrintingPlanCalculations, fetchPrintingStockPoolTotal, fetchPrintingStockPoolWarnings } from '../../utils/printingPlanCalcs';
+import { hasPositiveLooseQty, formatLooseText } from '../../utils/planQuantityUtils';
 
 const getStockLineKeys = row => (Array.isArray(row?.selectedLineKeys) && row.selectedLineKeys.length > 0
   ? row.selectedLineKeys
@@ -1148,6 +1149,7 @@ export default function AddPrintingPlan() {
           plainBottleStock: (currentRow.coatingShade || '').trim().toUpperCase() === 'PLAIN'
             ? (stats.plainStock ?? currentRow.plainBottleStock)
             : stats.coatedStockAvailable,
+          stockError: false,
           plainStockWarning: stats.plainStockWarning,
           isExceedingStock: !!stats.plainStockWarning?.hasWarning,
           sources: stats.sources || [],
@@ -1180,6 +1182,15 @@ export default function AddPrintingPlan() {
         );
       } catch (statsError) {
         console.error('Failed to fetch server Printing calculations:', statsError);
+        setBlocks(prevBlocks => {
+          const nextBlocks = [...prevBlocks];
+          const nextBlock = { ...nextBlocks[blockIndex] };
+          const nextItems = [...nextBlock.items];
+          nextItems[itemIndex] = { ...nextItems[itemIndex], stockError: true, stockErrorMessage: statsError.response?.data?.message || 'Stock unavailable' };
+          nextBlock.items = nextItems;
+          nextBlocks[blockIndex] = nextBlock;
+          return nextBlocks;
+        });
         Swal.fire({ toast: true, position: 'top-end', icon: 'error', title: statsError.response?.data?.message || statsError.message || 'Failed to calculate Printing Plan values.', showConfirmButton: false, timer: 3500 });
       }
     }
@@ -2452,6 +2463,9 @@ export default function AddPrintingPlan() {
                                     >
                                       {(() => {
                                         const isPlain = (item.coatingShade || '').trim().toUpperCase() === 'PLAIN';
+                                        if (item.stockError) {
+                                          return <div className="text-danger small fw-semibold text-center" title={item.stockErrorMessage || 'Stock unavailable'}>Stock unavailable</div>;
+                                        }
                                         let displayStock = isPlain ? item.plainBottleStock : (item.coatedStockAvailable !== undefined ? item.coatedStockAvailable : 0);
                                         if (isPlain && item?.lines && item.lines.length > 0) {
                                           const activePrintLineKeys = getActivePrintingLineKeys(item, block.companyId);
@@ -2468,16 +2482,10 @@ export default function AddPrintingPlan() {
                                         }
                                         return <input type="number" className={`form-control form-control-sm shadow-none text-center ${item.isExceedingStock ? 'bg-warning text-dark fw-bold' : ''}`} value={displayStock} readOnly title={item.plainStockWarning?.tooltip || ''} />;
                                       })()}
-                                      {((item.coatingShade || '').trim().toUpperCase() === 'PLAIN' || (item.lines && item.lines.length > 1) || (item.bottleBreakdown && item.bottleBreakdown.length > 1) || (item.bottleSplits && item.bottleSplits.length > 1)) && (() => {
+                                      {((item.coatingShade || '').trim().toUpperCase() === 'PLAIN' || (item.lines && item.lines.length >= 2)) && (() => {
                                         const hasBottle = Boolean(item.bottleName);
                                         if (!hasBottle) return null;
-                                        const stockSuppliers = (companies || []).filter(c => c.isStockSupplier);
-                                        const hasSupplierWithBottle = (item.hasSuppliers === true) ||
-                                          (Array.isArray(item.eligibleSuppliers) && item.eligibleSuppliers.length > 0) ||
-                                          (Array.isArray(item.eligibleIncomingCompanies) && item.eligibleIncomingCompanies.length > 0) ||
-                                          (item.stockSources && item.stockSources.some(sId => stockSuppliers.some(supp => (supp._id || supp).toString() === (sId?._id || sId)?.toString())));
-
-                                        if (!hasSupplierWithBottle) return null;
+                                        if (!Array.isArray(item?.lines) || item.lines.length < 2) return null;
 
                                         const selectedSources = item.stockSources || (block.companyId ? [block.companyId] : []);
                                         const sameCompanyRows = blocks
@@ -2724,7 +2732,7 @@ export default function AddPrintingPlan() {
                                     )}
                                   </td>
                                   <td>
-                                    <input type="number" className="form-control form-control-sm shadow-none text-center" value={item.balanceToMake} readOnly />
+                                    <input type="number" className={`form-control form-control-sm shadow-none text-center fw-bold ${Number(item.balanceToMake) > 0 ? 'text-danger' : 'text-success'}`} value={-Number(item.balanceToMake ?? 0)} readOnly />
                                   </td>
                                   {renderGroupCell && (
                                     <td rowSpan={rowSpan} className="align-middle" style={{ backgroundColor: isGrouped ? '#f8f9fa' : 'inherit' }}>
@@ -2786,7 +2794,9 @@ export default function AddPrintingPlan() {
                                               ? <div className="small text-danger">Missing Bottle Per Box master ({line.bottleName})</div>
                                               : <>
                                                 <div className="small fw-semibold">{line.readyBoxes}</div>
-                                                <div className="small text-muted">Loose: {line.looseQty}</div>
+                                                {hasPositiveLooseQty(line.looseQty) && (
+                                                  <div className="small text-muted text-nowrap">{formatLooseText(line.looseQty)}</div>
+                                                )}
                                                 <div className="small text-muted text-nowrap" style={{ fontSize: '0.65rem', lineHeight: 1.1 }}>({line.bottleName})</div>
                                               </>}
                                           </div>
@@ -2797,8 +2807,8 @@ export default function AddPrintingPlan() {
                                         return (
                                           <>
                                             {item.readyBoxes ?? '—'}
-                                            {item.showLooseQty && item.looseQty !== null && item.looseQty !== undefined && (
-                                              <div className="small text-muted">Loose: {item.looseQty}</div>
+                                            {item.showLooseQty && hasPositiveLooseQty(item.looseQty) && (
+                                              <div className="small text-muted text-nowrap">{formatLooseText(item.looseQty)}</div>
                                             )}
                                           </>
                                         );
@@ -2808,11 +2818,55 @@ export default function AddPrintingPlan() {
                                       );
                                     })()}
                                   </td>
-                                  <td>
-                                    <input type="number" className="form-control form-control-sm shadow-none text-center" value={item.dispatchBalance} onChange={(e) => handleItemChange(blockIndex, itemIndex, 'dispatchBalance', e.target.value)} min="0" />
+                                  <td className="text-center align-middle">
+                                    {(() => {
+                                      const qty = Number(item.dispatchBalance) || 0;
+                                      const bpb = Number(item.boxQty) || 0;
+                                      const boxes = bpb > 0 ? Math.floor(qty / bpb) : qty;
+                                      const loose = bpb > 0 ? qty % bpb : 0;
+                                      return (
+                                        <>
+                                          <input
+                                            type="number"
+                                            className="form-control form-control-sm shadow-none text-center"
+                                            value={boxes}
+                                            onChange={(e) => {
+                                              const newBoxes = Math.max(0, Number(e.target.value) || 0);
+                                              handleItemChange(blockIndex, itemIndex, 'dispatchBalance', bpb > 0 ? newBoxes * bpb + loose : newBoxes);
+                                            }}
+                                            min="0"
+                                          />
+                                          {bpb > 0 && hasPositiveLooseQty(loose) && (
+                                            <div className="small text-muted text-nowrap mt-1">{formatLooseText(loose)}</div>
+                                          )}
+                                        </>
+                                      );
+                                    })()}
                                   </td>
-                                  <td>
-                                    <input type="number" className="form-control form-control-sm shadow-none text-center" value={item.soldQty} onChange={(e) => handleItemChange(blockIndex, itemIndex, 'soldQty', e.target.value)} min="0" />
+                                  <td className="text-center align-middle">
+                                    {(() => {
+                                      const qty = Number(item.soldQty) || 0;
+                                      const bpb = Number(item.boxQty) || 0;
+                                      const boxes = bpb > 0 ? Math.floor(qty / bpb) : qty;
+                                      const loose = bpb > 0 ? qty % bpb : 0;
+                                      return (
+                                        <>
+                                          <input
+                                            type="number"
+                                            className="form-control form-control-sm shadow-none text-center"
+                                            value={boxes}
+                                            onChange={(e) => {
+                                              const newBoxes = Math.max(0, Number(e.target.value) || 0);
+                                              handleItemChange(blockIndex, itemIndex, 'soldQty', bpb > 0 ? newBoxes * bpb + loose : newBoxes);
+                                            }}
+                                            min="0"
+                                          />
+                                          {bpb > 0 && hasPositiveLooseQty(loose) && (
+                                            <div className="small text-muted text-nowrap mt-1">{formatLooseText(loose)}</div>
+                                          )}
+                                        </>
+                                      );
+                                    })()}
                                   </td>
                                   {isShrenoCompany && getOrderedHeaders(block.selectedItemTypeOptions, sortedActiveItemTypes).map((headerName, hIdx) => (
                                     <td key={`comp_td_${hIdx}`} className="text-center align-middle">

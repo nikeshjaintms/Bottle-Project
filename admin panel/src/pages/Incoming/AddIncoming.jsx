@@ -152,6 +152,7 @@ export default function AddIncoming() {
   const [formData, setFormData] = useState({
     documentDate: new Date().toISOString().split('T')[0],
     deliveryNumber: '',
+    vehicleNo: '',
     billToId: '',
     poDate: '',
     poNo: '',
@@ -299,6 +300,10 @@ export default function AddIncoming() {
         setClearedBottleCount(cleared);
         previousCompanyId.current = '';
       }
+    }
+    if (name === 'vehicleNo') {
+      setFormData(prev => ({ ...prev, vehicleNo: String(value || '').toUpperCase() }));
+      return;
     }
     setFormData(prev => ({ ...prev, [name]: value }));
   };
@@ -883,6 +888,7 @@ export default function AddIncoming() {
     const payload = new FormData();
     payload.append('date', formData.documentDate);
     payload.append('deliveryNumber', formData.deliveryNumber);
+    payload.append('vehicleNo', String(formData.vehicleNo || '').trim().toUpperCase());
     payload.append('billToId', formData.billToId);
     
     // Conditionally append PO fields if required and present
@@ -1074,6 +1080,7 @@ export default function AddIncoming() {
       setFormData(prev => ({ 
         ...prev, 
         deliveryNumber: res.deliveryNumber || '',
+        vehicleNo: res.vehicleNo || '',
         documentDate: res.documentDate || prev.documentDate,
         billToId: scannedCompanyId,
         poNo: res.poNo || '',
@@ -1234,7 +1241,7 @@ export default function AddIncoming() {
           Swal.fire({
             icon: missingFields.length > 0 ? 'warning' : 'success',
             title: missingFields.length > 0 ? 'Partial Match / Missing Fields' : 'Invoice Parsed',
-            html: `Found Delivery No: <b>${res.deliveryNumber || 'N/A'}</b>, Bill To: <b>${res.billToName || 'N/A'}</b>.<br/>Matched ${res.items?.length || 0} items! ${warningText}`,
+            html: `Found Delivery No: <b>${res.deliveryNumber || 'N/A'}</b>${res.vehicleNo ? `, Vehicle No: <b>${res.vehicleNo}</b>` : ''}, Bill To: <b>${res.billToName || 'N/A'}</b>.<br/>Matched ${res.items?.length || 0} items! ${warningText}`,
             showConfirmButton: true
           });
         }
@@ -1439,16 +1446,29 @@ export default function AddIncoming() {
             </div>
           )}
 
-          <div className="row g-4 mb-4">
-            <div className="col-md-3">
+          <div className="row g-3 g-md-4 mb-4">
+            <div className="col-12 col-md-4 col-lg-2">
               <label className="form-label fw-bold small">Date *</label>
               <input type="date" className="form-control shadow-none" name="documentDate" value={formData.documentDate} onChange={handleInputChange} style={{ borderRadius: 10 }} />
             </div>
-            <div className="col-md-3">
+            <div className="col-12 col-md-4 col-lg-2">
               <label className="form-label fw-bold small">Challan / Delivery No</label>
               <input type="text" className="form-control shadow-none" name="deliveryNumber" value={formData.deliveryNumber} onChange={handleInputChange} placeholder="Enter delivery no." style={{ borderRadius: 10 }} />
             </div>
-            <div className="col-md-3">
+            <div className="col-12 col-md-4 col-lg-2">
+              <label className="form-label fw-bold small">Vehicle No</label>
+              <input
+                type="text"
+                className="form-control shadow-none"
+                name="vehicleNo"
+                value={formData.vehicleNo}
+                onChange={handleInputChange}
+                onBlur={(e) => setFormData(prev => ({ ...prev, vehicleNo: String(e.target.value || '').trim().toUpperCase() }))}
+                placeholder="e.g. GJ 01 AB 1234"
+                style={{ borderRadius: 10 }}
+              />
+            </div>
+            <div className="col-12 col-md-6 col-lg-3">
               <label className="form-label fw-bold small">Bill To *</label>
               <Select 
                 options={companyOptions}
@@ -1467,7 +1487,7 @@ export default function AddIncoming() {
               )}
               {companyBottleError && <small className="text-danger d-block mt-1">{companyBottleError}</small>}
             </div>
-            <div className="col-md-3">
+            <div className="col-12 col-md-6 col-lg-3">
               <label className="form-label fw-bold small">Upload Image</label>
               <div className="d-flex align-items-end gap-2">
                 {imageFile && (

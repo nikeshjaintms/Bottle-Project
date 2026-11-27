@@ -10,53 +10,17 @@ const BottleSpec = require('../models/Bottlespecs');
 const OpeningStock = require('../models/OpeningStock');
 const { recomputePlainStock } = require('../utils/stockRecompute');
 const { matchBottleNameFromMaster, normalizeBottleForMatching, levenshteinDistance, getSimilarityScore, normalizeBottle } = require('../utils/bottleMatching');
-
-/**
- * Reused from Printing Plan Import - resolves company from filename
- */
-const resolveCompanyFromFilename = (filename, companyMasters) => {
-    if (!filename) return { companyId: null, companyName: 'UNKNOWN', matched: false, source: 'filename' };
-    const original = String(filename).toUpperCase();
-
-    let clean = original.replace(/\.[A-Z0-9]+$/i, '');
-
-    const genericWords = [
-        'INCOMING', 'DISPATCH', 'SUMMARY', 'TRADE', 'TPP', 'PLAN', 'SHEET', 'PLANT',
-        'JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'SEPT', 'OCT', 'NOV', 'DEC',
-        '2024', '2025', '2026', '2027', 'XLS', 'XLSX'
-    ];
-
-    for (const gw of genericWords) {
-        const regex = new RegExp(`\\b${gw}\\b`, 'ig');
-        clean = clean.replace(regex, ' ');
-    }
-
-    clean = clean.replace(/[0-9().\-_]/g, ' ');
-    clean = clean.replace(/\s+/g, ' ').trim();
-
-    if (!clean) clean = original;
-
-    const sortedMasters = [...companyMasters].sort((a, b) => (b.name || '').length - (a.name || '').length);
-
-    for (const c of sortedMasters) {
-        const dbName = String(c.name).toUpperCase().trim();
-        if (clean.includes(dbName) || original.includes(dbName)) {
-            return {
-                companyId: c._id.toString(),
-                companyName: c.name,
-                matched: true,
-                source: 'filename'
-            };
-        }
-    }
-
-    return {
-        companyId: null,
-        companyName: clean || 'UNKNOWN',
-        matched: false,
-        source: 'filename'
-    };
-};
+const { resolveCompanyFromFilename, resolveImportTargetCompany } = require('../utils/companyFromFilename');
+const { getImportMasterBottles } = require('../utils/getImportMasterBottles');
+const {
+    getCellWithMerge,
+    detectShrenoIncomingHeader,
+    parseShrenoWorksheet,
+    VEHICLE_HEADER_REGEX,
+    DISPATCH_SECTION_HEADER_REGEX,
+    normalizeVehicleNo,
+    extractLabelledVehicleNo
+} = require('../utils/shrenoIncomingExcelParser');
 
 /**
  * Expand bottle master with aliases (e.g. "30 ML ZC GC (VICTOR)" -> "30 ML VICTOR", "30 ML ZC GC", "VICTOR")
@@ -83,6 +47,7 @@ const expandBottleWithAliases = (bottle) => {
     }
     return {
         ...bottle,
+        rawBottleNames: Array.isArray(bottle.bottleNames) ? [...bottle.bottleNames] : [],
         bottleNames: Array.from(names)
     };
 };
@@ -238,10 +203,16 @@ const isSkippableRow = (rowData) => {
         return false;
     }
     
-    // Rule 4: Row must have a serial number (sr.no in column A) to be data
-    // Without a sr.no, it's padding/header/footer and should be skipped
+    // Rule 4: Row must have a serial number (sr.no in column A) OR numeric box/qty/total (continuation row)
     const srNo = String(rowData[0] || '').trim();
-    if (!srNo) return true;
+    if (!srNo) {
+        const hasNumericData = [rowData[4], rowData[5], rowData[6]].some(v => {
+            if (v === null || v === undefined) return false;
+            const s = String(v).replace(/,/g, '').trim();
+            return s !== '' && !isNaN(parseFloat(s));
+        });
+        return !hasNumericData;
+    }
     
     // Rule 5: Check if sr.no looks like a number (not a header like "SR.NO")
     if (isNaN(parseInt(srNo))) return true;
@@ -259,7 +230,7 @@ const isSkippableRow = (rowData) => {
  * The bottleNameText in column D is descriptive text within that bottle's sheet and is NOT
  * used for bottle identity resolution. This ensures consistent per-bottle-sheet processing.
  */
-const parseTppIncoming = (rowData, rowIndex, allBottles, sheetName = null, sheetBottleId = null) => {
+const parseTppIncoming = (rowData, rowIndex, allBottles, sheetName = null, sheetBottleId = null, sheetBottleMatch = null) => {
     // Columns: A(sr.no) B(date) C(challan no) D(bottle name) E(box) F(qty) G(total)
     const srNo = String(rowData[0] || '').trim();
     const date = rowData[1];
@@ -311,7 +282,11 @@ const parseTppIncoming = (rowData, rowIndex, allBottles, sheetName = null, sheet
         // Keep today's behaviour exactly for OLD STOCK:
         record.bottleNameRaw = (sheetBottleId && sheetBottleId !== 'MISSING') ? sheetBottleId : (sheetName || 'MISSING');
         if (!sheetBottleId || sheetBottleId === 'MISSING') {
-            record.errors.push(`Sheet "${sheetName}": bottle not found in master`);
+            record.errors.push(sheetBottleMatch?.ambiguous
+                ? `Sheet "${sheetName}": ${sheetBottleMatch.suggestion}`
+                : `Sheet "${sheetName}": bottle not found in master`);
+        } else if (sheetBottleMatch?.matchNote) {
+            record.matchNote = sheetBottleMatch.matchNote;
         }
     } else {
         // Normal challan-based incoming row
@@ -343,40 +318,36 @@ const parseTppIncoming = (rowData, rowIndex, allBottles, sheetName = null, sheet
             record.errors.push("INVALID TOTAL QTY");
         }
 
-        // BOTTLE RESOLUTION:
-        // For each data row, read the bottle name from column D (trim and ignore case and extra spaces, exact name only, no fuzzy matching)
-        // If column D is empty, keep today's behaviour exactly
+        // BOTTLE RESOLUTION via shared tolerant matcher (exact -> normalized -> strict fuzzy)
         if (bottleNameText) {
             const rowBottleText = bottleNameText.trim().replace(/\s+/g, ' ');
-            const targetNorm = rowBottleText.toUpperCase();
+            const rowMatch = matchBottleNameFromMaster(rowBottleText, allBottles);
 
-            // Match against allBottles (plain bottle master for this company)
-            // Exact name only (ignoring case and extra spaces, no fuzzy matching)
-            const matchedBottle = allBottles.find(b => {
-                const pName = String(b.plainBottleName || '').trim().replace(/\s+/g, ' ').toUpperCase();
-                if (pName === targetNorm) return true;
-                const bName = String(b.bottleName || '').trim().replace(/\s+/g, ' ').toUpperCase();
-                if (bName === targetNorm) return true;
-                if (Array.isArray(b.bottleNames)) {
-                    return b.bottleNames.some(alias => String(alias || '').trim().replace(/\s+/g, ' ').toUpperCase() === targetNorm);
-                }
-                return false;
-            });
-
-            if (matchedBottle) {
-                // Exact bottle exists in master
+            if (!rowMatch.unmatched && rowMatch.matchedBottle) {
+                const matchedBottle = rowMatch.matchedBottle;
                 record.bottleNameRaw = matchedBottle.plainBottleName || matchedBottle.bottleName || rowBottleText;
                 record.bottleId = matchedBottle._id ? String(matchedBottle._id) : null;
+                if (rowMatch.matchNote) {
+                    record.matchNote = rowMatch.matchNote;
+                }
             } else {
-                // Bottle does not exist in master
                 record.bottleNameRaw = rowBottleText;
-                record.errors.push(`Bottle "${rowBottleText}": bottle not found in master`);
+                if (rowMatch.suggestedBottles?.length > 0) {
+                    record.suggestedBottles = rowMatch.suggestedBottles;
+                }
+                record.errors.push(rowMatch.ambiguous
+                    ? `Bottle "${rowBottleText}": ${rowMatch.suggestion}`
+                    : `Bottle "${rowBottleText}": bottle not found in master`);
             }
         } else {
             // Column D is empty: keep today's behaviour exactly
             record.bottleNameRaw = (sheetBottleId && sheetBottleId !== 'MISSING') ? sheetBottleId : (sheetName || 'MISSING');
             if (!sheetBottleId || sheetBottleId === 'MISSING') {
-                record.errors.push(`Sheet "${sheetName}": bottle not found in master`);
+                record.errors.push(sheetBottleMatch?.ambiguous
+                    ? `Sheet "${sheetName}": ${sheetBottleMatch.suggestion}`
+                    : `Sheet "${sheetName}": bottle not found in master`);
+            } else if (sheetBottleMatch?.matchNote) {
+                record.matchNote = sheetBottleMatch.matchNote;
             }
         }
     }
@@ -392,7 +363,7 @@ const parseTppIncoming = (rowData, rowIndex, allBottles, sheetName = null, sheet
  * The description in column E is descriptive text within that bottle's sheet and is NOT
  * used for bottle identity resolution. This ensures consistent per-bottle-sheet processing.
  */
-const parseShrenoIncoming = (rowData, rowIndex, allBottles, sheetName = null, sheetBottleId = null) => {
+const parseShrenoIncoming = (rowData, rowIndex, allBottles, sheetName = null, sheetBottleId = null, sheetBottleMatch = null) => {
     // Columns: A(SR NO) B(PO DATE) C(PO NO) D(PO ORDER QTY) E(DESCRIPTION) F(DATE) G(CHALLAN NO) H(NO OF BOX) I(QTY) J(INCOMING QTY)
     const srNo = String(rowData[0] || '').trim();
     const poDate = rowData[1];
@@ -442,7 +413,11 @@ const parseShrenoIncoming = (rowData, rowIndex, allBottles, sheetName = null, sh
         // Keep today's behaviour exactly for OLD STOCK:
         record.bottleNameRaw = (sheetBottleId && sheetBottleId !== 'MISSING') ? sheetBottleId : (sheetName || 'MISSING');
         if (!sheetBottleId || sheetBottleId === 'MISSING') {
-            record.errors.push(`Sheet "${sheetName}": bottle not found in master`);
+            record.errors.push(sheetBottleMatch?.ambiguous
+                ? `Sheet "${sheetName}": ${sheetBottleMatch.suggestion}`
+                : `Sheet "${sheetName}": bottle not found in master`);
+        } else if (sheetBottleMatch?.matchNote) {
+            record.matchNote = sheetBottleMatch.matchNote;
         }
     } else {
         // Normal challan-based incoming row
@@ -456,33 +431,35 @@ const parseShrenoIncoming = (rowData, rowIndex, allBottles, sheetName = null, sh
         record.qty = !isNaN(parseFloat(qty)) ? parseFloat(qty) : 0;
         record.totalQty = !isNaN(parseFloat(incomingQty)) ? parseFloat(incomingQty) : (record.noOfBox * record.qty);
 
-        // BOTTLE RESOLUTION:
+        // BOTTLE RESOLUTION via shared tolerant matcher:
         if (description) {
             const rowBottleText = description.trim().replace(/\s+/g, ' ');
-            const targetNorm = rowBottleText.toUpperCase();
+            const rowMatch = matchBottleNameFromMaster(rowBottleText, allBottles);
 
-            const matchedBottle = allBottles.find(b => {
-                const pName = String(b.plainBottleName || '').trim().replace(/\s+/g, ' ').toUpperCase();
-                if (pName === targetNorm) return true;
-                const bName = String(b.bottleName || '').trim().replace(/\s+/g, ' ').toUpperCase();
-                if (bName === targetNorm) return true;
-                if (Array.isArray(b.bottleNames)) {
-                    return b.bottleNames.some(alias => String(alias || '').trim().replace(/\s+/g, ' ').toUpperCase() === targetNorm);
-                }
-                return false;
-            });
-
-            if (matchedBottle) {
+            if (!rowMatch.unmatched && rowMatch.matchedBottle) {
+                const matchedBottle = rowMatch.matchedBottle;
                 record.bottleNameRaw = matchedBottle.plainBottleName || matchedBottle.bottleName || rowBottleText;
                 record.bottleId = matchedBottle._id ? String(matchedBottle._id) : null;
+                if (rowMatch.matchNote) {
+                    record.matchNote = rowMatch.matchNote;
+                }
             } else {
                 record.bottleNameRaw = rowBottleText;
-                record.errors.push(`Bottle "${rowBottleText}": bottle not found in master`);
+                if (rowMatch.suggestedBottles?.length > 0) {
+                    record.suggestedBottles = rowMatch.suggestedBottles;
+                }
+                record.errors.push(rowMatch.ambiguous
+                    ? `Bottle "${rowBottleText}": ${rowMatch.suggestion}`
+                    : `Bottle "${rowBottleText}": bottle not found in master`);
             }
         } else {
             record.bottleNameRaw = (sheetBottleId && sheetBottleId !== 'MISSING') ? sheetBottleId : (sheetName || 'MISSING');
             if (!sheetBottleId || sheetBottleId === 'MISSING') {
-                record.errors.push(`Sheet "${sheetName}": bottle not found in master`);
+                record.errors.push(sheetBottleMatch?.ambiguous
+                    ? `Sheet "${sheetName}": ${sheetBottleMatch.suggestion}`
+                    : `Sheet "${sheetName}": bottle not found in master`);
+            } else if (sheetBottleMatch?.matchNote) {
+                record.matchNote = sheetBottleMatch.matchNote;
             }
         }
 
@@ -559,6 +536,7 @@ const extractStockPositionBlock = (sheet, sheetFormat = 'DEFAULT') => {
         plainRejectionBroken: null,
         processRejectionBroken: null,
         totalIncoming: null,
+        sample: null,
         cellsUsed: {}
     };
 
@@ -567,7 +545,7 @@ const extractStockPositionBlock = (sheet, sheetFormat = 'DEFAULT') => {
         const row = rows[r];
         if (!row || !Array.isArray(row)) continue;
         for (let c = 0; c < row.length; c++) {
-            const rawText = String(row[c] || '').trim().toUpperCase();
+            const rawText = String(row[c] || '').trim().toUpperCase().replace(/\s+/g, ' ');
             if (!rawText) continue;
 
             let key = null;
@@ -576,26 +554,30 @@ const extractStockPositionBlock = (sheet, sheetFormat = 'DEFAULT') => {
             else if (rawText === 'READY TO DISPATCH') key = 'readyToDispatch';
             else if (rawText === 'PENDING ORDER' || rawText === 'PENDING ORDERS') key = 'pendingOrders';
             else if (rawText === 'SHAYONA USE') key = 'shayonaUse';
-            else if (rawText === 'PLAIN BOTTLE AVL' || rawText === 'PLAIN BOTTLE AVAILABLE') key = 'plainBottleAvailable';
+            else if (rawText === 'PLAIN BOTTLE AVL' || rawText === 'PLAIN BOTTLE AVAILABLE' || rawText === 'PLAIN JAR AVL' || rawText === 'PLAIN JAR AVAILABLE') key = 'plainBottleAvailable';
             else if (rawText === 'PLAIN REJECTION/BROKEN' || rawText.includes('PLAIN REJECTION')) key = 'plainRejectionBroken';
-            else if (rawText === 'PROCESS REJECTION/BROKEN' || rawText.includes('PROCESS REJECTION')) key = 'processRejectionBroken';
+            else if (rawText === 'PROCESS REJECTION/BROKEN' || rawText.includes('PROCESS REJECTION') || rawText.includes('PROCESS REJ/')) key = 'processRejectionBroken';
+            else if (rawText === 'REJECTION/BROKEN' || rawText === 'REJECTION / BROKEN') key = 'plainRejectionBroken';
             else if (rawText === 'TOTAL INCOMING') key = 'totalIncoming';
+            else if (rawText === 'SAMPLE' || rawText === 'SAMPLES' || rawText === 'SAMPLS') key = 'sample';
 
             if (key && block[key] === null) {
                 // In both formats the value is immediately in the next column (c + 1)
                 const cellVal = row[c + 1];
                 const parsed = parseCellNumber(cellVal);
-                block[key] = parsed !== null ? parsed : 0;
+                block[key] = parsed;
                 const colLetter = xlsx.utils.encode_col(c + 1);
                 block.cellsUsed[key] = colLetter + (r + 1);
-                foundAny = true;
+                if (parsed !== null) {
+                    foundAny = true;
+                }
             }
         }
     }
 
     let openingQty = null;
     if (sheetFormat === 'SHRENO') {
-        if (block.plainBottleAvailable !== null && block.plainBottleAvailable > 0) {
+        if (block.plainBottleAvailable !== null) {
             openingQty = block.plainBottleAvailable;
         } else if (block.totalIncoming !== null || block.totalDispatch !== null) {
             openingQty = (block.totalIncoming || 0) - (block.totalDispatch || 0);
@@ -612,6 +594,170 @@ const extractStockPositionBlock = (sheet, sheetFormat = 'DEFAULT') => {
         foundAny,
         cellsUsed: block.cellsUsed
     };
+};
+
+const SNAPSHOT_NUMERIC_KEYS = [
+    'totalDispatch',
+    'coated',
+    'readyToDispatch',
+    'pendingOrders',
+    'shayonaUse',
+    'plainBottleAvailable',
+    'plainRejectionBroken',
+    'processRejectionBroken',
+    'totalIncoming',
+    'sample'
+];
+
+const pickNumericSnapshotFields = (rawSnapshot) => {
+    const clean = {};
+    if (!rawSnapshot || typeof rawSnapshot !== 'object') return clean;
+    for (const k of SNAPSHOT_NUMERIC_KEYS) {
+        const val = rawSnapshot[k];
+        if (val !== null && val !== undefined && val !== '' && !isNaN(Number(val))) {
+            clean[k] = Number(val);
+        }
+    }
+    return clean;
+};
+
+const resolveCanonicalBottlePerBoxDoc = (bottleRef, bottleName, rawBottlePerBoxes = [], rawBottleSpecs = []) => {
+    const refStr = bottleRef ? String(bottleRef._id || bottleRef).trim() : '';
+    if (refStr) {
+        const byId = rawBottlePerBoxes.find(b => String(b._id) === refStr);
+        if (byId) return byId;
+    }
+
+    let nameToMatch = bottleName || '';
+    if (!nameToMatch && refStr) {
+        const specDoc = rawBottleSpecs.find(s => String(s._id) === refStr);
+        if (specDoc && specDoc.bottleName) {
+            nameToMatch = specDoc.bottleName;
+        }
+    }
+    if (!nameToMatch) return null;
+
+    const match = matchBottleNameFromMaster(nameToMatch, rawBottlePerBoxes);
+    if (match && !match.unmatched && match.bottleName && match.bottleName !== 'MISSING') {
+        return match.matchedBottle || rawBottlePerBoxes.find(b => b.bottleName === match.bottleName) || null;
+    }
+    return null;
+};
+
+const upsertOpeningStockItems = async ({ openingItems = [], commitCompanyId, fileAsOfDate, fileName, userId, req }) => {
+    if (!commitCompanyId || !Array.isArray(openingItems) || openingItems.length === 0) {
+        return { totalOpeningsSaved: 0, totalOpeningsReplaced: 0 };
+    }
+
+    const [rawBottlePerBoxes, rawBottleSpecs] = await Promise.all([
+        BottlePerBox.find({ isDeleted: false }).lean(),
+        BottleSpec.find({ isDeleted: { $ne: true } }).select('_id bottleName').lean()
+    ]);
+
+    const lastOpeningByBottle = new Map();
+    for (const opItem of openingItems) {
+        if (!opItem) continue;
+        const canonicalBpb = resolveCanonicalBottlePerBoxDoc(
+            opItem.bottleId,
+            opItem.plainBottleName || opItem.bottleName || opItem.sheetName,
+            rawBottlePerBoxes,
+            rawBottleSpecs
+        );
+        const resolvedBottleId = canonicalBpb ? canonicalBpb._id.toString() : (opItem.bottleId ? String(opItem.bottleId) : '');
+        if (!resolvedBottleId || !mongoose.Types.ObjectId.isValid(resolvedBottleId)) continue;
+
+        const rawQty = opItem.openingQty;
+        const hasNumericQty = rawQty !== null && rawQty !== undefined && rawQty !== '' && !isNaN(Number(rawQty));
+        const nonNullSnapshot = pickNumericSnapshotFields(opItem.stockPosition || opItem.snapshot || {});
+        if (!hasNumericQty && Object.keys(nonNullSnapshot).length === 0) continue;
+
+        lastOpeningByBottle.set(resolvedBottleId, {
+            ...opItem,
+            bottleId: resolvedBottleId,
+            bottleName: canonicalBpb ? (canonicalBpb.bottleName || canonicalBpb.plainBottleName) : opItem.bottleName,
+            plainBottleName: canonicalBpb ? (canonicalBpb.plainBottleName || canonicalBpb.bottleName) : (opItem.plainBottleName || opItem.bottleName),
+            openingQty: hasNumericQty ? Number(rawQty) : null,
+            hasNumericQty,
+            nonNullSnapshot
+        });
+    }
+
+    let totalOpeningsSaved = 0;
+    let totalOpeningsReplaced = 0;
+
+    for (const opItem of lastOpeningByBottle.values()) {
+        const companyObjId = new mongoose.Types.ObjectId(commitCompanyId);
+        const bottleObjId = new mongoose.Types.ObjectId(opItem.bottleId);
+        const matchingSpecIds = rawBottleSpecs
+            .filter(s => s.bottleName && (
+                s.bottleName.trim().toLowerCase() === String(opItem.bottleName || '').trim().toLowerCase() ||
+                s.bottleName.trim().toLowerCase() === String(opItem.plainBottleName || '').trim().toLowerCase()
+            ))
+            .map(s => s._id);
+
+        const existingActive = await OpeningStock.findOne({
+            company: companyObjId,
+            bottleId: { $in: [bottleObjId, ...matchingSpecIds] },
+            isActive: true
+        });
+
+        const importNow = new Date();
+        if (existingActive) {
+            const mergedSnapshot = {
+                ...(existingActive.snapshot && typeof existingActive.snapshot.toObject === 'function'
+                    ? existingActive.snapshot.toObject()
+                    : (existingActive.snapshot || {})),
+                ...opItem.nonNullSnapshot
+            };
+            await OpeningStock.collection.updateOne(
+                { _id: existingActive._id },
+                {
+                    $set: {
+                        bottleId: bottleObjId,
+                        bottleName: opItem.bottleName,
+                        canonicalPlainBottle: opItem.plainBottleName || opItem.bottleName,
+                        qty: opItem.hasNumericQty ? opItem.openingQty : Number(existingActive.qty || 0),
+                        asOfDate: new Date(fileAsOfDate || importNow),
+                        sourceFileName: fileName || 'EXCEL_IMPORT',
+                        snapshot: mergedSnapshot,
+                        createdAt: importNow,
+                        updatedAt: importNow,
+                        importedAt: importNow
+                    }
+                }
+            );
+            totalOpeningsSaved++;
+            totalOpeningsReplaced++;
+        } else {
+            const newOpening = new OpeningStock({
+                company: companyObjId,
+                bottleId: bottleObjId,
+                bottleName: opItem.bottleName,
+                canonicalPlainBottle: opItem.plainBottleName || opItem.bottleName,
+                qty: opItem.hasNumericQty ? opItem.openingQty : 0,
+                asOfDate: new Date(fileAsOfDate || importNow),
+                sourceFileName: fileName || 'EXCEL_IMPORT',
+                snapshot: opItem.nonNullSnapshot,
+                createdBy: userId || null,
+                isActive: true,
+                createdAt: importNow,
+                updatedAt: importNow,
+                importedAt: importNow
+            });
+            await newOpening.save();
+            await OpeningStock.updateOne(
+                { _id: newOpening._id },
+                { $set: { createdAt: importNow, importedAt: importNow } }
+            );
+            totalOpeningsSaved++;
+        }
+
+        if (opItem.hasNumericQty) {
+            await recomputePlainStock(opItem.bottleId, commitCompanyId, userId, req);
+        }
+    }
+
+    return { totalOpeningsSaved, totalOpeningsReplaced };
 };
 
 exports.importPreview = async (req, res) => {
@@ -632,42 +778,45 @@ exports.importPreview = async (req, res) => {
         for (const sheetName of workbook.SheetNames) {
             const sheet = workbook.Sheets[sheetName];
             const data = xlsx.utils.sheet_to_json(sheet, { header: 1, blankrows: false, defval: null });
-            if (data && data[0]) {
-                const row1 = data[0];
-                const row1Text = row1.map(cell => String(cell || '').trim().toUpperCase()).join(' ');
-                if (row1Text.includes('SHRENO')) {
+            const row1Text = (data && data[0])
+                ? data[0].map(cell => String(cell || '').trim().toUpperCase()).join(' ')
+                : '';
+            if (row1Text.includes('SHRENO')) {
+                hasShrenoFormat = true;
+                break;
+            }
+            if (sheet && sheet['!ref']) {
+                const maxR = xlsx.utils.decode_range(sheet['!ref']).e.r;
+                if (detectShrenoIncomingHeader(sheet, maxR).isShrenoHeader) {
                     hasShrenoFormat = true;
                     break;
                 }
             }
         }
 
-        // Resolve company
-        let resolvedCompany;
-        if (hasShrenoFormat) {
-            // If SHRENO format detected, use SHRENO company
-            const shrenoCompany = allCompanies.find(c => c.name === 'SHRENO');
-            if (shrenoCompany) {
-                resolvedCompany = shrenoCompany;
-            } else {
-                // Fallback if SHRENO company doesn't exist in database
-                resolvedCompany = { _id: null, name: 'SHRENO' };
-            }
-        } else {
-            // Use filename-based company resolution for DEFAULT format
-            const companyResolution = resolveCompanyFromFilename(req.file.originalname, allCompanies);
-            resolvedCompany = companyResolution.matched 
-                ? allCompanies.find(c => String(c._id) === companyResolution.companyId) 
-                : { _id: null, name: companyResolution.companyName };
+        // Resolve target company:
+        // 1. Explicit company match in uploaded filename (e.g. mcnore -> MCNORE, pgp -> PGP GLASS JAMBUSAR)
+        // 2. Requested companyId (when imported from inside a company's list page without company in filename)
+        // 3. SHRENO row-1 marker fallback when neither filename nor requestedCompanyId matched
+        const companyTarget = resolveImportTargetCompany({
+            filename: req.file.originalname,
+            requestedCompanyId: req.body?.companyId,
+            companies: allCompanies,
+            fallbackSheetCompanyName: hasShrenoFormat ? 'SHRENO' : null
+        });
+
+        if (!companyTarget.company) {
+            return res.status(400).json({
+                success: false,
+                message: `Could not identify company from file name "${req.file.originalname}". Please include the company name in the file name (e.g. MCNORE, PGP, TPP) or import from inside that company.`
+            });
         }
 
-        // Override if user explicitly selected company
-        if (req.body && req.body.companyId) {
-            const c = allCompanies.find(c => String(c._id) === String(req.body.companyId));
-            if (c) resolvedCompany = { _id: c._id, name: c.name };
-        }
+        const resolvedCompany = { _id: companyTarget.company._id, name: companyTarget.company.name };
+        const companyResolutionSource = companyTarget.source;
 
-        const allBottles = await getCompanyFilteredBottles(resolvedCompany?._id, allCompanies, rawBottles);
+        // Use BottleSpec as the master source for imports, with BottlePerBox as fallback
+        const allBottles = await getImportMasterBottles(resolvedCompany._id);
 
         const allRecords = [];
 
@@ -676,7 +825,7 @@ exports.importPreview = async (req, res) => {
             const sheet = workbook.Sheets[sheetName];
             const data = xlsx.utils.sheet_to_json(sheet, { header: 1, blankrows: false, defval: null });
 
-            // CRITICAL: Detect format per-sheet from row 1 marker, NOT from filename
+            // CRITICAL: Detect format per-sheet from row 1 marker or 10-col SHRENO header, NOT from filename
             // FORMAT DETECTION: Binary choice - SHRENO or DEFAULT
             // SHRENO requires specific column schema (PO DATE, PO NO, PO ORDER QTY, DESCRIPTION, etc.)
             // All other companies use the same generic/default schema
@@ -684,20 +833,43 @@ exports.importPreview = async (req, res) => {
             if (data && data[0]) {
                 const row1 = data[0];
                 const row1Text = row1.map(cell => String(cell || '').trim().toUpperCase()).join(' ');
-                
-                // SHRENO is the only format with its own dedicated column schema
                 if (row1Text.includes('SHRENO')) {
                     sheetFormat = 'SHRENO';
-
-                } else {
-
+                }
+            }
+            if (sheetFormat !== 'SHRENO' && sheet && sheet['!ref']) {
+                const maxR = xlsx.utils.decode_range(sheet['!ref']).e.r;
+                if (detectShrenoIncomingHeader(sheet, maxR).isShrenoHeader) {
+                    sheetFormat = 'SHRENO';
                 }
             }
 
             let incomingRecords = [];
+            let sheetBottleId = 'MISSING';
+            let sheetBottleMatch = { suggestedBottles: [] };
+            let shrenoChecksum = null;
+            let shrenoPoOnlyCount = 0;
+            let hasSheetVehicleCol = false;
+
+            if (sheetFormat === 'SHRENO') {
+                // Dedicated SHRENO parser: resolves !merges across A..J, reads every delivery row
+                // (without requiring SR NO, PO NO, or DESCRIPTION), skips PO-only rows, stops before TOTAL row,
+                // inherits PO fields & bottle description, and matches bottle master using TPP's multi-stage matcher.
+                const shrenoParsed = parseShrenoWorksheet({
+                    sheet,
+                    sheetName,
+                    exactBottles: allBottles,
+                    resolvedCompany,
+                    parseDate
+                });
+                incomingRecords = shrenoParsed.incomingRecords;
+                shrenoChecksum = shrenoParsed.checksum;
+                shrenoPoOnlyCount = shrenoParsed.poOnlyRowsCount;
+                hasSheetVehicleCol = Boolean(shrenoParsed.hasVehicleNoColumn);
+            } else {
             let headerRowIndex = -1;
 
-            // Detect header row (same logic for both formats, they both have SR NO in column A)
+            // Detect header row (DEFAULT/TPP format)
             for (let i = 0; i < Math.min(5, data.length); i++) {
                 const row = data[i];
                 if (row && row[0]) {
@@ -716,10 +888,264 @@ exports.importPreview = async (req, res) => {
 
             if (headerRowIndex === -1) continue;
 
+            // Check raw worksheet header for a Vehicle No column or labelled cell above header (in incoming columns only)
+            const sheetRef = sheet && sheet['!ref'] ? xlsx.utils.decode_range(sheet['!ref']) : null;
+            const rawMaxRow = sheetRef ? sheetRef.e.r : 0;
+            const rawMaxCol = sheetRef ? sheetRef.e.c : 0;
+            let rawHeaderRowIdx = -1;
+            if (sheetRef) {
+                for (let r = 0; r <= Math.min(6, rawMaxRow); r++) {
+                    const aTxt = String(getCellWithMerge(sheet, r, 0).value || '').trim().toUpperCase();
+                    if (aTxt.includes('SR') && (aTxt.includes('NO') || aTxt === 'SR.')) {
+                        rawHeaderRowIdx = r;
+                        break;
+                    }
+                }
+                if (rawHeaderRowIdx === -1) rawHeaderRowIdx = Math.min(headerRowIndex, rawMaxRow);
+            }
+
+            const defaultColMap = {};
+            let defaultIncomingMaxCol = Math.min(rawMaxCol, 12);
+            if (sheetRef && rawHeaderRowIdx !== -1) {
+                const headerPatterns = {
+                    srNo: /^sr\.?\s*no\.?$|^sr\.?$|^sl\.?\s*no\.?$/i,
+                    poDate: /^po\s*date$/i,
+                    poNo: /^po\s*no\.?$/i,
+                    poOrderQty: /^po\s*(?:order\s*)?qty$/i,
+                    date: /^(?:challan\s*)?date$/i,
+                    challanNo: /^(?:challan|delivery)\s*(?:no\.?|number|#)?$/i,
+                    vehicleNo: VEHICLE_HEADER_REGEX,
+                    bottleName: /^(?:bottle\s*name|description|item\s*name|particulars)$/i,
+                    box: /^(?:no\.?\s*of\s*box(?:es)?|box(?:es)?)$/i,
+                    qty: /^qty$/i,
+                    total: /^(?:total(?:\s*qty)?|incoming\s*qty)$/i
+                };
+                for (let c = 0; c <= Math.min(rawMaxCol, 15); c++) {
+                    const hTxt = String(getCellWithMerge(sheet, rawHeaderRowIdx, c).value || '').trim().replace(/\s+/g, ' ');
+                    if (!hTxt) continue;
+                    if (c >= 6 && DISPATCH_SECTION_HEADER_REGEX.test(hTxt)) {
+                        defaultIncomingMaxCol = c - 1;
+                        break;
+                    }
+                    for (const [k, rx] of Object.entries(headerPatterns)) {
+                        if (defaultColMap[k] === undefined && rx.test(hTxt)) {
+                            defaultColMap[k] = c;
+                            if (c > defaultIncomingMaxCol || defaultIncomingMaxCol === Math.min(rawMaxCol, 12)) {
+                                // track highest incoming col seen cleanly below
+                            }
+                            break;
+                        }
+                    }
+                }
+                const mappedCols = Object.values(defaultColMap).filter(v => typeof v === 'number');
+                if (mappedCols.length > 0) {
+                    defaultIncomingMaxCol = Math.max(...mappedCols);
+                }
+            }
+
+            const defaultLabelledVehicleNo = (sheetRef && rawHeaderRowIdx > 0)
+                ? extractLabelledVehicleNo(sheet, rawHeaderRowIdx - 1, defaultIncomingMaxCol, getCellWithMerge)
+                : '';
+            hasSheetVehicleCol = defaultColMap.vehicleNo !== undefined || Boolean(defaultLabelledVehicleNo);
+
+            if (hasSheetVehicleCol && sheetRef) {
+                // Sheet has a Vehicle No column or labelled cell: resolve columns dynamically & inherit per-challan vehicle numbers
+                sheetBottleMatch = matchBottleNameFromMaster(sheetName, allBottles);
+                sheetBottleId = sheetBottleMatch.bottleName;
+
+                const colSr = defaultColMap.srNo ?? 0;
+                const colDate = defaultColMap.date ?? -1;
+                const colChallan = defaultColMap.challanNo ?? -1;
+                const colVeh = defaultColMap.vehicleNo ?? -1;
+                const colBottle = defaultColMap.bottleName ?? (colChallan !== -1 ? 3 : 3);
+                const colBox = defaultColMap.box ?? 4;
+                const colQty = defaultColMap.qty ?? 5;
+                const colTotal = defaultColMap.total ?? 6;
+
+                let endDataRow = rawMaxRow;
+                for (let r = rawHeaderRowIdx + 1; r <= rawMaxRow; r++) {
+                    let isTotalRow = false;
+                    for (let c = 0; c <= defaultIncomingMaxCol; c++) {
+                        const cellTxt = String(getCellWithMerge(sheet, r, c).value || '').trim().toUpperCase();
+                        if (/^(?:GRAND\s*|SUB\s*|NET\s*)?TOTAL$/i.test(cellTxt)) {
+                            isTotalRow = true;
+                            break;
+                        }
+                    }
+                    if (isTotalRow) {
+                        endDataRow = r - 1;
+                        break;
+                    }
+                }
+
+                const footerLabelsSet = new Set([
+                    'TOTAL', 'SUB TOTAL', 'NET TOTAL', 'GRAND TOTAL',
+                    'TOTAL INCOMING', 'TOTAL DISPATCH', 'COATED',
+                    'READY TO DISPATCH', 'PLAIN JAR AVL', 'SAMPLE',
+                    'PROCESS REJECTION/BROKEN', 'PLAIN REJECTION/BROKEN'
+                ]);
+                const vehicleByChallan = new Map();
+                let lastChallanNo = null;
+                let lastDate = null;
+                let lastVehicleNo = defaultLabelledVehicleNo || '';
+                let lastBottleText = '';
+
+                for (let r = rawHeaderRowIdx + 1; r <= endDataRow; r++) {
+                    const srRaw = getCellWithMerge(sheet, r, colSr).value;
+                    const dateRaw = colDate !== -1 ? getCellWithMerge(sheet, r, colDate).value : null;
+                    const challanRaw = colChallan !== -1 ? getCellWithMerge(sheet, r, colChallan).value : null;
+                    const vehRaw = colVeh !== -1 ? getCellWithMerge(sheet, r, colVeh).value : null;
+                    const bottleRaw = colBottle !== -1 ? getCellWithMerge(sheet, r, colBottle).value : null;
+                    const boxRaw = colBox !== -1 ? getCellWithMerge(sheet, r, colBox).value : null;
+                    const qtyRaw = colQty !== -1 ? getCellWithMerge(sheet, r, colQty).value : null;
+                    const totalRaw = colTotal !== -1 ? getCellWithMerge(sheet, r, colTotal).value : null;
+
+                    const hasValCell = (v) => v !== undefined && v !== null && String(v).trim() !== '';
+                    const incomingVals = [srRaw, dateRaw, challanRaw, vehRaw, bottleRaw, boxRaw, qtyRaw, totalRaw];
+                    if (!incomingVals.some(hasValCell)) continue;
+
+                    const bottleText = hasValCell(bottleRaw) ? String(bottleRaw).trim() : '';
+                    const srStr = hasValCell(srRaw) ? String(srRaw).trim() : '';
+                    const rowUpper = incomingVals.map(v => String(v || '').trim().toUpperCase());
+                    if (rowUpper.some(t => footerLabelsSet.has(t))) continue;
+                    if (srStr.toUpperCase().startsWith('SR') && bottleText.toUpperCase().includes('BOTTLE')) continue;
+
+                    const isOldStock = bottleText.toUpperCase() === 'OLD STOCK';
+                    const hasDeliveryVal =
+                        hasValCell(dateRaw) || hasValCell(challanRaw) || hasValCell(vehRaw) ||
+                        hasValCell(boxRaw) || hasValCell(qtyRaw) || hasValCell(totalRaw) || isOldStock;
+                    if (!hasDeliveryVal) continue;
+
+                    const isContinuation = !hasValCell(srRaw) && !isOldStock;
+                    if (srStr && isNaN(parseInt(srStr, 10)) && !isOldStock) continue;
+
+                    const challanStr = hasValCell(challanRaw) ? String(challanRaw).trim() : '';
+                    const parsedRowDate = hasValCell(dateRaw) ? parseDate(dateRaw) : null;
+                    const directVeh = normalizeVehicleNo(vehRaw);
+
+                    const record = {
+                        excelRowNumber: r + 1,
+                        isValid: true,
+                        errors: [],
+                        isContinuationRow: isContinuation,
+                        sourceFormat: 'TPP',
+                        recordType: 'INCOMING',
+                        isOpeningBalance: isOldStock,
+                        poDate: null,
+                        poNo: null,
+                        poOrderQty: null,
+                        bottleResolutionMethod: sheetBottleId !== 'MISSING' ? 'SHEET_LEVEL' : 'ROW_SELF',
+                        companyId: resolvedCompany._id ? resolvedCompany._id.toString() : null,
+                        companyName: resolvedCompany.name,
+                        sheetName
+                    };
+
+                    if (isOldStock) {
+                        record.incomingDate = null;
+                        record.challanNo = 'OLD STOCK';
+                        record.vehicleNo = null;
+                        record.noOfBox = 0;
+                        record.qty = 0;
+                        record.totalQty = !isNaN(parseFloat(String(totalRaw ?? '').replace(/,/g, '')))
+                            ? parseFloat(String(totalRaw).replace(/,/g, ''))
+                            : 0;
+                        record.bottleNameRaw = (sheetBottleId && sheetBottleId !== 'MISSING') ? sheetBottleId : (sheetName || 'MISSING');
+                        if (!sheetBottleId || sheetBottleId === 'MISSING') {
+                            record.errors.push(`Sheet "${sheetName}": bottle not found in master`);
+                        }
+                    } else {
+                        let effChallan = challanStr || null;
+                        let effDate = parsedRowDate;
+
+                        if (isContinuation && !effChallan && !hasValCell(dateRaw) && (lastChallanNo || lastDate)) {
+                            effChallan = lastChallanNo;
+                            effDate = lastDate;
+                        }
+
+                        let effVeh = directVeh;
+                        const chKey = effChallan ? effChallan.toUpperCase() : '';
+                        if (effVeh) {
+                            if (chKey) vehicleByChallan.set(chKey, effVeh);
+                            lastVehicleNo = effVeh;
+                        } else if (chKey && vehicleByChallan.has(chKey)) {
+                            effVeh = vehicleByChallan.get(chKey);
+                        } else if (isContinuation && !challanStr && !hasValCell(dateRaw) && lastVehicleNo) {
+                            effVeh = lastVehicleNo;
+                        } else if (defaultLabelledVehicleNo) {
+                            effVeh = defaultLabelledVehicleNo;
+                        } else {
+                            effVeh = null;
+                        }
+
+                        if (effChallan) lastChallanNo = effChallan;
+                        if (effDate) lastDate = effDate;
+                        if (effVeh) lastVehicleNo = effVeh;
+
+                        const parseNumCell = (v) => {
+                            if (!hasValCell(v)) return null;
+                            const n = parseFloat(String(v).replace(/,/g, '').trim());
+                            return isNaN(n) ? NaN : n;
+                        };
+                        const boxNum = parseNumCell(boxRaw);
+                        const qtyNum = parseNumCell(qtyRaw);
+                        const totNum = parseNumCell(totalRaw);
+
+                        record.incomingDate = effDate;
+                        record.challanNo = effChallan;
+                        record.vehicleNo = effVeh;
+                        record.noOfBox = (boxNum !== null && !isNaN(boxNum)) ? boxNum : 0;
+                        record.qty = (qtyNum !== null && !isNaN(qtyNum)) ? qtyNum : 0;
+                        record.totalQty = (totNum !== null && !isNaN(totNum)) ? totNum : (record.noOfBox * record.qty);
+
+                        if (hasValCell(dateRaw) && (!parsedRowDate || isNaN(parsedRowDate.getTime()))) {
+                            record.errors.push("INVALID DATE");
+                        }
+                        if (hasValCell(boxRaw) && isNaN(boxNum)) record.errors.push("INVALID BOX");
+                        if (hasValCell(qtyRaw) && isNaN(qtyNum)) record.errors.push("INVALID QTY");
+                        if (hasValCell(totalRaw) && isNaN(totNum)) record.errors.push("INVALID TOTAL QTY");
+
+                        const effectiveBottleText = bottleText || (isContinuation ? lastBottleText : '');
+                        if (bottleText) lastBottleText = bottleText;
+                        if (effectiveBottleText) {
+                            const rowBottleText = effectiveBottleText.replace(/\s+/g, ' ');
+                            const rowMatch = matchBottleNameFromMaster(rowBottleText, allBottles);
+                            if (!rowMatch.unmatched && rowMatch.matchedBottle) {
+                                const matchedBottle = rowMatch.matchedBottle;
+                                record.bottleNameRaw = matchedBottle.plainBottleName || matchedBottle.bottleName || rowBottleText;
+                                record.bottleId = matchedBottle._id ? String(matchedBottle._id) : null;
+                                if (rowMatch.matchNote) {
+                                    record.matchNote = rowMatch.matchNote;
+                                }
+                            } else {
+                                record.bottleNameRaw = rowBottleText;
+                                if (rowMatch.suggestedBottles?.length > 0) {
+                                    record.suggestedBottles = rowMatch.suggestedBottles;
+                                }
+                                record.errors.push(rowMatch.ambiguous
+                                    ? `Bottle "${rowBottleText}": ${rowMatch.suggestion}`
+                                    : `Bottle "${rowBottleText}": bottle not found in master`);
+                            }
+                        } else {
+                            record.bottleNameRaw = (sheetBottleId && sheetBottleId !== 'MISSING') ? sheetBottleId : (sheetName || 'MISSING');
+                            if (!sheetBottleId || sheetBottleId === 'MISSING') {
+                                record.errors.push(sheetBottleMatch?.ambiguous
+                                    ? `Sheet "${sheetName}": ${sheetBottleMatch.suggestion}`
+                                    : `Sheet "${sheetName}": bottle not found in master`);
+                            } else if (sheetBottleMatch?.matchNote) {
+                                record.matchNote = sheetBottleMatch.matchNote;
+                            }
+                        }
+                    }
+
+                    record.isValid = record.errors.length === 0;
+                    incomingRecords.push(record);
+                }
+            } else {
+
             // OUTER → INNER FALLBACK LOGIC
             // Step 1: Try to match the sheet name to a master bottle
-            const sheetBottleMatch = matchBottleNameFromMaster(sheetName, allBottles);
-            let sheetBottleId = sheetBottleMatch.bottleName;
+            sheetBottleMatch = matchBottleNameFromMaster(sheetName, allBottles);
+            sheetBottleId = sheetBottleMatch.bottleName;
             let sheetBottleResolutionMethod = 'OUTER';
 
 
@@ -860,10 +1286,10 @@ exports.importPreview = async (req, res) => {
                 let record;
                 if (sheetFormat === 'SHRENO') {
                     // SHRENO-specific parser: 10-column schema with PO info
-                    record = parseShrenoIncoming(row, i, allBottles, sheetName, resolvedBottleId);
+                    record = parseShrenoIncoming(row, i, allBottles, sheetName, resolvedBottleId, sheetBottleMatch);
                 } else {
                     // DEFAULT parser: generic 7-column schema for all non-SHRENO companies
-                    record = parseTppIncoming(row, i, allBottles, sheetName, resolvedBottleId);
+                    record = parseTppIncoming(row, i, allBottles, sheetName, resolvedBottleId, sheetBottleMatch);
                 }
 
                 // Add resolution method and format to record for debugging
@@ -877,6 +1303,34 @@ exports.importPreview = async (req, res) => {
                 incomingRecords.push(record);
 
             }
+                let lastTppDate = null;
+                let lastTppChallan = null;
+                let lastTppBottleNameRaw = null;
+                let lastTppBottleId = null;
+                for (let idx = 0; idx < incomingRecords.length; idx++) {
+                    const r = incomingRecords[idx];
+                    if (r.isOpeningBalance) continue;
+                    if (!r.incomingDate && !r.challanNo && (lastTppDate || lastTppChallan)) {
+                        r.incomingDate = lastTppDate;
+                        r.challanNo = lastTppChallan;
+                        r.isContinuationRow = true;
+                        if ((!r.bottleNameRaw || r.bottleNameRaw === 'MISSING') && lastTppBottleNameRaw) {
+                            r.bottleNameRaw = lastTppBottleNameRaw;
+                            r.bottleId = lastTppBottleId || r.bottleId;
+                            r.errors = (r.errors || []).filter(e => !e.includes('bottle not found in master'));
+                            r.isValid = r.errors.length === 0;
+                        }
+                    } else {
+                        if (r.incomingDate) lastTppDate = r.incomingDate;
+                        if (r.challanNo) lastTppChallan = r.challanNo;
+                        if (r.bottleNameRaw && r.bottleNameRaw !== 'MISSING') {
+                            lastTppBottleNameRaw = r.bottleNameRaw;
+                            lastTppBottleId = r.bottleId || null;
+                        }
+                    }
+                }
+            } // end unchanged DEFAULT/TPP branch without vehicle column
+            } // end DEFAULT/TPP parser branch
 
             if (incomingRecords.length > 0) {
                 // Resolve all candidate bottle names for this sheet
@@ -909,6 +1363,11 @@ exports.importPreview = async (req, res) => {
                 // Collect bottle ObjectIds for querying existing INCOMING records (not lacquer/printing plans)
                 const bottleDocIds = [];
                 if (matchedBottleMaster?._id) bottleDocIds.push(matchedBottleMaster._id);
+                for (const r of incomingRecords) {
+                    if (r.bottleId && mongoose.Types.ObjectId.isValid(r.bottleId) && !bottleDocIds.some(id => String(id) === String(r.bottleId))) {
+                        bottleDocIds.push(new mongoose.Types.ObjectId(r.bottleId));
+                    }
+                }
                 for (const b of allBottles) {
                     if (candidateBottleNames.has(b.bottleName) || candidateBottleNames.has(b.plainBottleName)) {
                         if (b._id && !bottleDocIds.some(id => String(id) === String(b._id))) {
@@ -919,17 +1378,19 @@ exports.importPreview = async (req, res) => {
 
                 const Incoming = require('../models/Incoming');
                 let existingIncomings = [];
-                try {
-                    const incomingQuery = { isDeleted: false };
-                    if (bottleDocIds.length > 0) {
-                        incomingQuery['items.bottleId'] = { $in: bottleDocIds };
+                if (bottleDocIds.length > 0) {
+                    try {
+                        const incomingQuery = {
+                            isDeleted: false,
+                            'items.bottleId': { $in: bottleDocIds }
+                        };
+                        if (resolvedCompany?._id) {
+                            incomingQuery.billToId = resolvedCompany._id;
+                        }
+                        existingIncomings = await Incoming.find(incomingQuery).lean();
+                    } catch (e) {
+                        console.error('[INCOMING IMPORT PREVIEW] Error fetching existing incomings:', e.message);
                     }
-                    if (resolvedCompany?._id) {
-                        incomingQuery.billToId = resolvedCompany._id;
-                    }
-                    existingIncomings = await Incoming.find(incomingQuery).lean();
-                } catch (e) {
-                    console.error('[INCOMING IMPORT PREVIEW] Error fetching existing incomings:', e.message);
                 }
 
                 let existingRecordsCount = 0;
@@ -939,7 +1400,7 @@ exports.importPreview = async (req, res) => {
                     record.existingPlans = '-';
                     record.isAlreadyImported = false;
 
-                    if (!record.isValid || record.isOpeningBalance) {
+                    if (!record.isValid) {
                         continue;
                     }
 
@@ -947,7 +1408,7 @@ exports.importPreview = async (req, res) => {
                     const challan = record.challanNo ? String(record.challanNo).trim().toUpperCase() : null;
                     const recDate = record.incomingDate instanceof Date && !isNaN(record.incomingDate.getTime()) ? record.incomingDate : null;
                     const recTotal = Number(record.totalQty) || 0;
-                    const recBottleId = record.bottleId ? String(record.bottleId) : (allBottles.find(b => {
+                    const rawRecBottleId = record.bottleId ? String(record.bottleId) : (allBottles.find(b => {
                         const targetNorm = String(record.bottleNameRaw || '').trim().replace(/\s+/g, ' ').toUpperCase();
                         const pName = String(b.plainBottleName || '').trim().replace(/\s+/g, ' ').toUpperCase();
                         if (pName === targetNorm) return true;
@@ -958,36 +1419,114 @@ exports.importPreview = async (req, res) => {
                         }
                         return false;
                     })?._id?.toString() || null);
+                    const canonicalBpbForDup = resolveCanonicalBottlePerBoxDoc(
+                        rawRecBottleId,
+                        record.bottleNameRaw,
+                        typeof rawMasterBottlePerBoxes !== 'undefined' ? rawMasterBottlePerBoxes : []
+                    );
+                    const recBottleId = canonicalBpbForDup?._id ? String(canonicalBpbForDup._id) : rawRecBottleId;
 
-                    for (const inc of existingIncomings) {
-                        const incChallan = inc.deliveryNumber ? String(inc.deliveryNumber).trim().toUpperCase() : null;
+                    if (record.isOpeningBalance) {
+                        for (const inc of existingIncomings) {
+                            const incChallan = inc.deliveryNumber ? String(inc.deliveryNumber).trim().toUpperCase() : null;
+                            const isEarlierImport = Boolean(inc.isImported) || inc.source === 'EXCEL_IMPORT';
+                            const sameCompany = !record.companyId || !inc.billToId || String(inc.billToId) === String(record.companyId);
+                            if (!sameCompany || !isEarlierImport || incChallan !== 'OLD STOCK') continue;
 
-                        const hasMatchingBottle = Array.isArray(inc.items) && inc.items.some(it => {
-                            const itBottle = String(it.bottleId?._id || it.bottleId || '');
-                            return recBottleId && String(recBottleId) === itBottle;
-                        });
-
-                        // Match Rule 1: Same challan / delivery number (when provided) and matching bottle
-                        if (challan && incChallan && challan === incChallan && hasMatchingBottle) {
-                            isMatch = true;
-                            break;
+                            const hasMatchingOldStock = Array.isArray(inc.items) && inc.items.some(it => {
+                                const itBottle = String(it.bottleId?._id || it.bottleId || '');
+                                return recBottleId && String(recBottleId) === itBottle && Number(it.totalQty) === recTotal;
+                            });
+                            if (hasMatchingOldStock) {
+                                isMatch = true;
+                                break;
+                            }
                         }
+                    } else if (record.sourceFormat === 'SHRENO') {
+                        const recBox = Number(record.noOfBox) || 0;
+                        const recQty = Number(record.qty) || 0;
+                        for (const inc of existingIncomings) {
+                            const sameCompany = !record.companyId || !inc.billToId || String(inc.billToId) === String(record.companyId);
+                            if (!sameCompany) continue;
 
-                        // Match Rule 2: Same date and matching bottle totalQty
-                        if (recDate && inc.documentDate) {
-                            const incDate = new Date(inc.documentDate);
-                            const sameDay = recDate.getUTCFullYear() === incDate.getUTCFullYear() &&
-                                            recDate.getUTCMonth() === incDate.getUTCMonth() &&
-                                            recDate.getUTCDate() === incDate.getUTCDate();
-                            if (sameDay) {
-                                const hasMatchingItem = Array.isArray(inc.items) && inc.items.some(it => {
-                                    const itBottle = String(it.bottleId?._id || it.bottleId || '');
-                                    const isSameBottle = recBottleId && String(recBottleId) === itBottle;
-                                    return isSameBottle && Number(it.totalQty) === recTotal;
-                                });
-                                if (hasMatchingItem) {
+                            const incChallan = inc.deliveryNumber ? String(inc.deliveryNumber).trim().toUpperCase() : null;
+                            const hasMatchingItem = Array.isArray(inc.items) && inc.items.some(it => {
+                                const itBottle = String(it.bottleId?._id || it.bottleId || '');
+                                const isSameBottle = recBottleId && String(recBottleId) === itBottle;
+                                return isSameBottle && Number(it.totalQty) === recTotal;
+                            });
+                            if (!hasMatchingItem) continue;
+
+                            if (challan && incChallan && challan === incChallan) {
+                                if (recDate && inc.documentDate) {
+                                    const incDate = new Date(inc.documentDate);
+                                    const sameDay = recDate.getUTCFullYear() === incDate.getUTCFullYear() &&
+                                                    recDate.getUTCMonth() === incDate.getUTCMonth() &&
+                                                    recDate.getUTCDate() === incDate.getUTCDate();
+                                    if (sameDay) {
+                                        isMatch = true;
+                                        break;
+                                    }
+                                } else {
                                     isMatch = true;
                                     break;
+                                }
+                            } else if (!challan && !incChallan && recDate && inc.documentDate) {
+                                const incDate = new Date(inc.documentDate);
+                                const sameDay = recDate.getUTCFullYear() === incDate.getUTCFullYear() &&
+                                                recDate.getUTCMonth() === incDate.getUTCMonth() &&
+                                                recDate.getUTCDate() === incDate.getUTCDate();
+                                if (sameDay) {
+                                    isMatch = true;
+                                    break;
+                                }
+                            } else if (!challan && !incChallan && !recDate) {
+                                const isEarlierImport = Boolean(inc.isImported) || inc.source === 'EXCEL_IMPORT';
+                                const hasExactMissingDateItem = Array.isArray(inc.items) && inc.items.some(it => {
+                                    const itBottle = String(it.bottleId?._id || it.bottleId || '');
+                                    return recBottleId && String(recBottleId) === itBottle &&
+                                        Number(it.totalQty) === recTotal &&
+                                        Number(it.box) === recBox &&
+                                        Number(it.qty) === recQty;
+                                });
+                                const samePo = !record.poNo || !inc.poNo || String(record.poNo).trim() === String(inc.poNo).trim();
+                                if (isEarlierImport && hasExactMissingDateItem && samePo) {
+                                    isMatch = true;
+                                    break;
+                                }
+                            }
+                        }
+                    } else {
+                        for (const inc of existingIncomings) {
+                            const incChallan = inc.deliveryNumber ? String(inc.deliveryNumber).trim().toUpperCase() : null;
+
+                            const hasMatchingBottle = Array.isArray(inc.items) && inc.items.some(it => {
+                                const itBottle = String(it.bottleId?._id || it.bottleId || '');
+                                return recBottleId && String(recBottleId) === itBottle;
+                            });
+
+                            // Match Rule 1: Same challan / delivery number (when provided) and matching bottle
+                            if (challan && incChallan && challan === incChallan && hasMatchingBottle) {
+                                isMatch = true;
+                                break;
+                            }
+
+                            // Match Rule 2: Same date and matching bottle totalQty
+                            if (recDate && inc.documentDate) {
+                                const incDate = new Date(inc.documentDate);
+                                const sameDay = recDate.getUTCFullYear() === incDate.getUTCFullYear() &&
+                                                recDate.getUTCMonth() === incDate.getUTCMonth() &&
+                                                recDate.getUTCDate() === incDate.getUTCDate();
+                                if (sameDay) {
+                                    const hasMatchingItem = Array.isArray(inc.items) && inc.items.some(it => {
+                                        const itBottle = String(it.bottleId?._id || it.bottleId || '');
+                                        const isSameBottle = recBottleId && String(recBottleId) === itBottle;
+                                        return isSameBottle && Number(it.totalQty) === recTotal;
+                                    });
+                                    if (hasMatchingItem) {
+                                        isMatch = true;
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -1009,15 +1548,18 @@ exports.importPreview = async (req, res) => {
                     existingRecordsCount: existingRecordsCount,
                     existingPlansCount: existingRecordsCount,
                     detectedFormat: sheetFormat,  // ADD: Format detected from row 1 marker
+                    hasVehicleNoColumn: Boolean(hasSheetVehicleCol || incomingRecords.some(r => Boolean(r.vehicleNo && String(r.vehicleNo).trim()))),
+                    poOnlyRowsCount: shrenoPoOnlyCount || 0,
+                    checksum: shrenoChecksum || null,
                     invalidReasons: {},
                     bottleMatchDetails: null,
-                    bottleResolutionMethod: sheetBottleId !== 'MISSING' ? 'OUTER' : 'INNER_FALLBACK'
+                    bottleResolutionMethod: sheetFormat === 'SHRENO' ? 'TPP_MATCHER' : (sheetBottleId !== 'MISSING' ? 'OUTER' : 'INNER_FALLBACK')
                 };
                 
 
 
-                // If outer bottle matching failed, add suggestions from inner fallback
-                if (sheetBottleId === 'MISSING') {
+                // If outer bottle matching failed (DEFAULT/TPP only), add suggestions from inner fallback
+                if (sheetFormat !== 'SHRENO' && sheetBottleId === 'MISSING') {
                     // Collect distinct bottles found in rows
                     const distinctBottles = {};
                     for (const record of incomingRecords) {
@@ -1132,18 +1674,29 @@ exports.importPreview = async (req, res) => {
                 continue;
             }
 
-            // Check if active OpeningStock already exists
+            const canonicalOpeningBpb = resolveCanonicalBottlePerBoxDoc(
+                matchedBottleDoc._id,
+                matchedBottleDoc.plainBottleName || matchedBottleDoc.bottleName || sheetName,
+                rawBottles
+            );
+            const openingBottleId = canonicalOpeningBpb ? canonicalOpeningBpb._id : matchedBottleDoc._id;
+            const openingBottleName = canonicalOpeningBpb ? (canonicalOpeningBpb.bottleName || canonicalOpeningBpb.plainBottleName) : matchedBottleDoc.bottleName;
+            const openingPlainName = canonicalOpeningBpb ? (canonicalOpeningBpb.plainBottleName || canonicalOpeningBpb.bottleName) : (matchedBottleDoc.plainBottleName || matchedBottleDoc.bottleName);
+
+            // Check if active OpeningStock already exists (match canonical BottlePerBox._id or legacy BottleSpec._id)
             const existingActive = resolvedCompany._id ? await OpeningStock.findOne({
                 company: resolvedCompany._id,
-                bottleId: matchedBottleDoc._id,
+                bottleId: { $in: [openingBottleId, matchedBottleDoc._id] },
                 isActive: true
             }).lean() : null;
 
+            const hasAnyNumericBlock = Object.keys(pickNumericSnapshotFields(spResult.block)).length > 0;
+
             openingStockItems.push({
                 sheetName,
-                bottleId: matchedBottleDoc._id.toString(),
-                bottleName: matchedBottleDoc.bottleName,
-                plainBottleName: matchedBottleDoc.plainBottleName || matchedBottleDoc.bottleName,
+                bottleId: openingBottleId.toString(),
+                bottleName: openingBottleName,
+                plainBottleName: openingPlainName,
                 format: sheetFormat,
                 openingQty: spResult.openingQty,
                 stockPosition: spResult.block,
@@ -1156,8 +1709,8 @@ exports.importPreview = async (req, res) => {
                     sourceFileName: existingActive.sourceFileName
                 } : null,
                 hasExisting: Boolean(existingActive),
-                replace: !existingActive, // Skipped by default if already has an active record
-                status: existingActive ? 'EXISTS_SKIPPED' : 'READY'
+                replace: true, // Always replace existing across uploads (Prompt CU)
+                status: (spResult.openingQty !== null || hasAnyNumericBlock) ? 'READY' : 'BLANK_IGNORED'
             });
         }
 
@@ -1167,6 +1720,7 @@ exports.importPreview = async (req, res) => {
                 fileName: req.file.originalname,
                 companyName: resolvedCompany.name,
                 companyId: resolvedCompany._id ? resolvedCompany._id.toString() : null,
+                companyResolutionSource,
                 detectedCompanies: detectedFormatsList.length > 0 ? detectedFormatsList : ['TPP'],
                 totalRows: allRecords.reduce((acc, s) => acc + s.totalRows, 0),
                 validRows: allRecords.reduce((acc, s) => acc + s.validRows, 0),
@@ -1217,6 +1771,39 @@ exports.commitImport = async (req, res) => {
         let plansCreated = 0;
         const skippedRecords = []; // Track skipped records with reasons
 
+        const allCompanies = await Company.find({ isDeleted: { $ne: true } }).lean();
+        const rawBottles = await BottlePerBox.find({ isDeleted: false }).lean();
+
+        let fallbackSheetCompanyId = req.body && req.body.companyId ? req.body.companyId : null;
+        let hasShrenoFormatInCommit = false;
+        for (const s of sheetsToImport) {
+            if (!fallbackSheetCompanyId && s.incomingRecords && s.incomingRecords.length > 0) {
+                const withComp = s.incomingRecords.find(r => r.companyId);
+                if (withComp) fallbackSheetCompanyId = withComp.companyId;
+            }
+            if (s.detectedFormat === 'SHRENO' || s.incomingRecords?.some(r => r.sourceFormat === 'SHRENO')) {
+                hasShrenoFormatInCommit = true;
+            }
+        }
+
+        const commitTarget = resolveImportTargetCompany({
+            filename: req.body?.fileName,
+            requestedCompanyId: fallbackSheetCompanyId,
+            companies: allCompanies,
+            fallbackSheetCompanyName: hasShrenoFormatInCommit ? 'SHRENO' : null
+        });
+
+        if (!commitTarget.company) {
+            return res.status(400).json({
+                success: false,
+                message: 'Could not determine target company for import commit. Please include the company name in the file name (e.g. MCNORE, PGP, TPP) or import from inside that company.'
+            });
+        }
+
+        const authoritativeCompany = commitTarget.company;
+        const authoritativeCompanyId = authoritativeCompany._id;
+        const commitBottles = await getCompanyFilteredBottles(authoritativeCompanyId, allCompanies, rawBottles);
+
         for (const sheetData of sheetsToImport) {
             const { sheetName, incomingRecords } = sheetData;
 
@@ -1229,38 +1816,43 @@ exports.commitImport = async (req, res) => {
                 continue;
             }
 
-            // Resolve bottle IDs from names
+            // Resolve bottle IDs from names using authoritative company's filtered bottles (with all-master + BottleSpec fallback)
             const bottleNameToId = new Map();
-            const rawBottles = await BottlePerBox.find({ isDeleted: false }).lean();
-            const allCompanies = await Company.find({ isDeleted: { $ne: true } }).lean();
-            let commitCompanyId = req.body && req.body.companyId ? req.body.companyId : null;
-            if (!commitCompanyId && validRecords.length > 0 && validRecords[0].companyId) {
-                commitCompanyId = validRecords[0].companyId;
-            }
-            const allBottles = await getCompanyFilteredBottles(commitCompanyId, allCompanies, rawBottles);
+            const allBottles = commitBottles;
+            const expandedAllMasterBottles = rawBottles.map(expandBottleWithAliases);
+            const allMasterBottleSpecs = await BottleSpec.find({ isDeleted: { $ne: true } }).select('_id bottleName plainBottle').lean();
 
             
             for (const record of validRecords) {
                 if (!bottleNameToId.has(record.bottleNameRaw)) {
                     let bottle = null;
                     if (record.bottleId) {
-                        bottle = allBottles.find(b => String(b._id) === String(record.bottleId));
+                        bottle = allBottles.find(b => String(b._id) === String(record.bottleId))
+                            || expandedAllMasterBottles.find(b => String(b._id) === String(record.bottleId));
+                    }
+                    if (!bottle && record.bottleNameRaw) {
+                        const fallbackMatch = matchBottleNameFromMaster(record.bottleNameRaw, allBottles);
+                        if (fallbackMatch && !fallbackMatch.unmatched && fallbackMatch.bottleName !== 'MISSING') {
+                            bottle = fallbackMatch.matchedBottle || allBottles.find(b => b.bottleName === fallbackMatch.bottleName) || null;
+                        }
+                    }
+                    if (!bottle && record.bottleNameRaw) {
+                        const globalMatch = matchBottleNameFromMaster(record.bottleNameRaw, expandedAllMasterBottles);
+                        if (globalMatch && !globalMatch.unmatched && globalMatch.bottleName !== 'MISSING') {
+                            bottle = globalMatch.matchedBottle || expandedAllMasterBottles.find(b => b.bottleName === globalMatch.bottleName) || null;
+                        }
+                    }
+                    if (!bottle && record.bottleNameRaw) {
+                        const specMatch = matchBottleNameFromMaster(record.bottleNameRaw, allMasterBottleSpecs);
+                        if (specMatch && !specMatch.unmatched && specMatch.bottleName !== 'MISSING') {
+                            bottle = specMatch.matchedBottle || allMasterBottleSpecs.find(s => s.bottleName === specMatch.bottleName) || null;
+                        }
+                    }
+                    if (!bottle && record.bottleId && mongoose.Types.ObjectId.isValid(String(record.bottleId))) {
+                        bottle = allMasterBottleSpecs.find(s => String(s._id) === String(record.bottleId)) || null;
                     }
                     if (!bottle) {
-                        const targetNorm = String(record.bottleNameRaw || '').trim().replace(/\s+/g, ' ').toUpperCase();
-                        bottle = allBottles.find(b => {
-                            const pName = String(b.plainBottleName || '').trim().replace(/\s+/g, ' ').toUpperCase();
-                            if (pName === targetNorm) return true;
-                            const bName = String(b.bottleName || '').trim().replace(/\s+/g, ' ').toUpperCase();
-                            if (bName === targetNorm) return true;
-                            if (Array.isArray(b.bottleNames)) {
-                                return b.bottleNames.some(alias => String(alias || '').trim().replace(/\s+/g, ' ').toUpperCase() === targetNorm);
-                            }
-                            return false;
-                        });
-                    }
-                    if (!bottle) {
-                        console.warn(`[INCOMING IMPORT COMMIT] Bottle name "${record.bottleNameRaw}" not found in master. Available bottles:`, allBottles.map(b => b.bottleName));
+                        console.warn(`[INCOMING IMPORT COMMIT] Bottle name "${record.bottleNameRaw}" not found in master.`);
                     }
                     bottleNameToId.set(record.bottleNameRaw, bottle ? bottle._id : null);
                 }
@@ -1301,16 +1893,42 @@ exports.commitImport = async (req, res) => {
 
                 
                 // Query for exact duplicate - CRITICAL: Only check against existing DB records with isDeleted: false
-                const duplicateQuery = {
-                    billToId: new mongoose.Types.ObjectId(record.companyId),
-                    documentDate: docDate,
-                    deliveryNumber: record.challanNo || null,
-                    'items.bottleId': bottleId,
-                    'items.box': record.noOfBox,
-                    'items.qty': itemQty,
-                    'items.totalQty': record.totalQty,
-                    isDeleted: false  // CRITICAL: Only non-deleted records count as existing
-                };
+                // For OLD STOCK (isOpeningBalance), effectiveDate on save is new Date(), so match on company + bottle + totalQty + deliveryNumber='OLD STOCK' + isImported (ignoring documentDate).
+                const duplicateQuery = record.isOpeningBalance
+                    ? {
+                        billToId: authoritativeCompanyId,
+                        deliveryNumber: 'OLD STOCK',
+                        $or: [{ isImported: true }, { source: 'EXCEL_IMPORT' }],
+                        items: {
+                            $elemMatch: {
+                                bottleId: bottleId,
+                                totalQty: Number(record.totalQty) || 0
+                            }
+                        },
+                        isDeleted: false
+                    }
+                    : (!docDate
+                        ? {
+                            billToId: authoritativeCompanyId,
+                            deliveryNumber: record.challanNo || null,
+                            ...(record.poNo ? { poNo: record.poNo } : {}),
+                            $or: [{ isImported: true }, { source: 'EXCEL_IMPORT' }],
+                            'items.bottleId': bottleId,
+                            'items.box': record.noOfBox,
+                            'items.qty': itemQty,
+                            'items.totalQty': record.totalQty,
+                            isDeleted: false
+                        }
+                        : {
+                            billToId: authoritativeCompanyId,
+                            documentDate: docDate,
+                            deliveryNumber: record.challanNo || null,
+                            'items.bottleId': bottleId,
+                            'items.box': record.noOfBox,
+                            'items.qty': itemQty,
+                            'items.totalQty': record.totalQty,
+                            isDeleted: false  // CRITICAL: Only non-deleted records count as existing
+                        });
                 
                 const existingDuplicate = await Incoming.findOne(duplicateQuery);
 
@@ -1329,11 +1947,13 @@ exports.commitImport = async (req, res) => {
                 // For records without a date, use today's date as documentDate
                 const effectiveDate = docDate || new Date();
                 const importBatchId = req.body?.batchId || `INC-IMP-${Date.now()}`;
+                const normRecordVeh = normalizeVehicleNo(record.vehicleNo);
                 const incomingRecord = new Incoming({
                     date: effectiveDate,
                     documentDate: effectiveDate,
                     deliveryNumber: record.challanNo || null,
-                    billToId: new mongoose.Types.ObjectId(record.companyId),
+                    ...(normRecordVeh ? { vehicleNo: normRecordVeh } : {}),
+                    billToId: authoritativeCompanyId,
                     createdBy: req.user?._id || null,
                     isImported: true,
                     importedAt: new Date(),
@@ -1354,7 +1974,7 @@ exports.commitImport = async (req, res) => {
                 if (record.sourceFormat === 'SHRENO') {
                     if (record.poDate) incomingRecord.poDate = record.poDate;
                     if (record.poNo) incomingRecord.poNo = record.poNo;
-                    if (record.poOrderQty) incomingRecord.poOrderQty = record.poOrderQty;
+                    if (record.poOrderQty !== null && record.poOrderQty !== undefined) incomingRecord.poOrderQty = record.poOrderQty;
                 }
 
                 incomingDocs.push(incomingRecord);
@@ -1405,58 +2025,14 @@ exports.commitImport = async (req, res) => {
         // --- OPENING STOCK COMMIT ---
         const openingItems = req.body.openingStockData?.items || req.body.openingStockItems || [];
         const fileAsOfDate = req.body.openingStockData?.asOfDate || req.body.asOfDate || new Date();
-        let totalOpeningsSaved = 0;
-        let totalOpeningsReplaced = 0;
-        let totalOpeningsSkipped = 0;
-
-        for (const opItem of openingItems) {
-            if (!opItem.bottleId || opItem.openingQty === null || opItem.openingQty === undefined) {
-                continue;
-            }
-
-            const commitCompanyId = req.body.companyId || (sheetsToImport.length > 0 && sheetsToImport[0].incomingRecords?.[0]?.companyId);
-            if (!commitCompanyId) continue;
-
-            const existingActive = await OpeningStock.findOne({
-                company: new mongoose.Types.ObjectId(commitCompanyId),
-                bottleId: new mongoose.Types.ObjectId(opItem.bottleId),
-                isActive: true
-            });
-
-            if (existingActive) {
-                if (opItem.replace === true) {
-                    // Mark old record as replaced / inactive
-                    existingActive.isActive = false;
-                    existingActive.replacedAt = new Date();
-                    existingActive.replacedBy = req.user?._id || null;
-                    await existingActive.save();
-                    totalOpeningsReplaced++;
-                } else {
-                    totalOpeningsSkipped++;
-                    continue; // Skip without overwriting
-                }
-            }
-
-            // Create new active OpeningStock record
-            const newOpening = new OpeningStock({
-                company: new mongoose.Types.ObjectId(commitCompanyId),
-                bottleId: new mongoose.Types.ObjectId(opItem.bottleId),
-                bottleName: opItem.bottleName,
-                canonicalPlainBottle: opItem.plainBottleName || opItem.bottleName,
-                qty: Number(opItem.openingQty) || 0,
-                asOfDate: new Date(fileAsOfDate),
-                sourceFileName: req.body.fileName || 'EXCEL_IMPORT',
-                snapshot: opItem.stockPosition || opItem.snapshot || {},
-                createdBy: req.user?._id || null,
-                isActive: true
-            });
-
-            await newOpening.save();
-            totalOpeningsSaved++;
-
-            // Recompute live plain stock for this bottle immediately
-            await recomputePlainStock(opItem.bottleId, commitCompanyId, req.user?._id, req);
-        }
+        await upsertOpeningStockItems({
+            openingItems,
+            commitCompanyId: authoritativeCompanyId,
+            fileAsOfDate,
+            fileName: req.body.fileName || 'EXCEL_IMPORT',
+            userId: req.user?._id || null,
+            req
+        });
 
         // Build response message with skip details
         let message = `Imported ${totalIncomingImported} of ${totalValidRecordsInPayload} valid incoming records`;
@@ -1474,6 +2050,8 @@ exports.commitImport = async (req, res) => {
             success: true,
             message: message,
             data: {
+                companyId: authoritativeCompanyId.toString(),
+                companyName: authoritativeCompany.name,
                 incomingImported: totalIncomingImported,
                 plansCreated: plansCreated,
                 bottlesUpdated: totalBottlesUpdated,
@@ -1493,3 +2071,6 @@ exports.commitImport = async (req, res) => {
 exports.previewImportExcel = exports.importPreview;
 exports.commitImportExcel = exports.commitImport;
 exports.extractStockPositionBlock = extractStockPositionBlock;
+exports.resolveCanonicalBottlePerBoxDoc = resolveCanonicalBottlePerBoxDoc;
+exports.pickNumericSnapshotFields = pickNumericSnapshotFields;
+exports.upsertOpeningStockItems = upsertOpeningStockItems;

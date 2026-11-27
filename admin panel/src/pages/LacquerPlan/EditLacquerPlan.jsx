@@ -16,6 +16,7 @@ import API from '../../services/api';
 import Swal from 'sweetalert2';
 import { useLacquerPlanLanguage } from '../../hooks/useLacquerPlanLanguage';
 import { getBalanceToMake, getCoatedQty, isPlanRowCompleted } from '../../utils/lacquerPlanUtils';
+import { hasPositiveLooseQty, formatLooseText } from '../../utils/planQuantityUtils';
 
 // Pool key: (company, plain bottle id / canonical name), strictly NO brand and NO section in the key.
 const getPoolKey = (companyId, bottleName, bottlePerBoxes = []) => {
@@ -754,9 +755,18 @@ export default function EditLacquerPlan() {
               eligibleIncomingCompanies: res.data.data.eligibleIncomingCompanies || []
             }
           }));
+        } else {
+          setOpeningStockMap(prev => ({
+            ...prev,
+            [pk]: { error: true, errorMessage: res.data?.message || 'Stock unavailable', lines: [] }
+          }));
         }
       } catch (err) {
         console.error("Failed to fetch computed plain stock on Edit", err);
+        setOpeningStockMap(prev => ({
+          ...prev,
+          [pk]: { error: true, errorMessage: err.response?.data?.message || 'Stock unavailable', lines: [] }
+        }));
       }
     });
 
@@ -889,7 +899,9 @@ export default function EditLacquerPlan() {
               rejectionQty: plan.coatingRejectedQty || 0,
               qtyEntries: Array.isArray(plan.qtyEntries) ? plan.qtyEntries : [],
               balanceToMake: getBalanceToMake(plan.orderQty, getCoatedQty(plan)),
-              dispatchBalance: plan.dispatchPendingQty !== undefined ? plan.dispatchPendingQty : (plan.dispatchBalance || 0),
+              dispatchBalance: plan.isExcelViewOnly
+                ? (plan.dispatchPendingQty !== undefined ? plan.dispatchPendingQty : (plan.dispatchBalance || 0))
+                : Math.max(0, getCoatedQty(plan) - (Number(plan.soldQty) || 0)),
               soldQty: plan.soldQty || 0,
               noOfBoxes: plan.noOfBoxes || '',
               remarks: plan.remarks || ''
@@ -921,6 +933,7 @@ export default function EditLacquerPlan() {
                 };
               });
             }
+            row.stockLineKeys = getStockLineKeys(row);
           });
 
           setRows(initialRows);
@@ -2909,6 +2922,9 @@ export default function EditLacquerPlan() {
                                           const pk = getPoolKey(row.companyId, row.bottleName || row.plainBottle, bottlePerBoxes);
                                           const preview = stockWarnings[index];
                                           const poolData = openingStockMap[pk] || {};
+                                          if (poolData?.error || (stockWarningPreviewError && !preview && poolData?.plainStock === undefined)) {
+                                            return <div className="text-danger small fw-semibold text-center" title={poolData?.errorMessage || 'Stock unavailable'}>Stock unavailable</div>;
+                                          }
                                           const activeLineKeys = getActiveLineKeys(pk, poolData, row, poolLinesMap, poolSourcesMap, companies);
                                           let cellStock;
                                           if (preview && preview.plainStock !== undefined && preview.plainStock !== null) {
@@ -2937,6 +2953,10 @@ export default function EditLacquerPlan() {
                                           const ownComp = (companies || []).find(c => (c._id?.toString() || c.toString()) === (row.companyId?._id || row.companyId)?.toString());
                                           const stockSuppliers = (companies || []).filter(c => c.isStockSupplier);
                                           const poolData = openingStockMap[pk] || {};
+                                          const preview = stockWarnings[index];
+                                          const linesToRender = (preview?.lines && preview.lines.length > 0) ? preview.lines : (poolData?.lines || []);
+                                          if (linesToRender.length < 2) return null;
+
                                           const incomingSources = [
                                             ...(poolData.eligibleSuppliers || []),
                                             ...(poolData.eligibleIncomingCompanies || [])
@@ -2947,12 +2967,6 @@ export default function EditLacquerPlan() {
                                               name: source.companyName
                                             };
                                           });
-                                          const hasSupplierWithBottle = (poolData?.hasSuppliers === true) ||
-                                            (Array.isArray(poolData?.eligibleSuppliers) && poolData.eligibleSuppliers.length > 0) ||
-                                            (Array.isArray(poolData?.eligibleIncomingCompanies) && poolData.eligibleIncomingCompanies.length > 0) ||
-                                            (row.stockSources && row.stockSources.some(sId => stockSuppliers.some(supp => (supp._id || supp).toString() === (sId?._id || sId)?.toString())));
-
-                                          if (!hasSupplierWithBottle) return null;
 
                                           const activeLineKeys = getActiveLineKeys(pk, poolData, row, poolLinesMap, poolSourcesMap, companies);
                                             const checkedCount = poolData?.lines && poolData.lines.length > 0
@@ -3293,7 +3307,9 @@ export default function EditLacquerPlan() {
                                                 ? <div className="small text-danger">Missing Bottle Per Box master ({line.bottleName})</div>
                                                 : <>
                                                 <div className="small fw-semibold">{line.readyBoxes}</div>
-                                                  <div className="small text-muted">Loose: {line.looseQty}</div>
+                                                  {hasPositiveLooseQty(line.looseQty) && (
+                                                    <div className="small text-muted text-nowrap">{formatLooseText(line.looseQty)}</div>
+                                                  )}
                                                 <div className="small text-muted text-nowrap" style={{ fontSize: '0.65rem', lineHeight: 1.1 }}>({line.bottleName})</div>
                                                 </>}
                                             </div>
@@ -3304,18 +3320,62 @@ export default function EditLacquerPlan() {
                                             {stockWarningPreviewError || preview.readyBoxes === null || preview.readyBoxes === undefined
                                               ? '—'
                                               : preview.readyBoxes}
-                                            {!stockWarningPreviewError && preview.showLooseQty && preview.looseQty !== null && preview.looseQty !== undefined && (
-                                              <div className="small text-muted">Loose: {preview.looseQty}</div>
+                                            {!stockWarningPreviewError && preview.showLooseQty && hasPositiveLooseQty(preview.looseQty) && (
+                                              <div className="small text-muted text-nowrap">{formatLooseText(preview.looseQty)}</div>
                                             )}
                                           </>
                                         );
                                       })()}
                                     </td>
-                                    <td>
-                                      <input type="number" className="form-control form-control-sm shadow-none text-center" value={row.dispatchBalance} onChange={(e) => handleRowChange(index, 'dispatchBalance', e.target.value)} min="0" />
+                                    <td className="text-center align-middle">
+                                      {(() => {
+                                        const qty = Number(row.dispatchBalance) || 0;
+                                        const bpb = Number(row.boxQty) || 0;
+                                        const boxes = bpb > 0 ? Math.floor(qty / bpb) : qty;
+                                        const loose = bpb > 0 ? qty % bpb : 0;
+                                        return (
+                                          <>
+                                            <input
+                                              type="number"
+                                              className="form-control form-control-sm shadow-none text-center"
+                                              value={boxes}
+                                              onChange={(e) => {
+                                                const newBoxes = Math.max(0, Number(e.target.value) || 0);
+                                                handleRowChange(index, 'dispatchBalance', bpb > 0 ? newBoxes * bpb + loose : newBoxes);
+                                              }}
+                                              min="0"
+                                            />
+                                            {bpb > 0 && hasPositiveLooseQty(loose) && (
+                                              <div className="small text-muted text-nowrap mt-1">{formatLooseText(loose)}</div>
+                                            )}
+                                          </>
+                                        );
+                                      })()}
                                     </td>
-                                    <td>
-                                      <input type="number" className="form-control form-control-sm shadow-none text-center" value={row.soldQty} onChange={(e) => handleRowChange(index, 'soldQty', e.target.value)} min="0" />
+                                    <td className="text-center align-middle">
+                                      {(() => {
+                                        const qty = Number(row.soldQty) || 0;
+                                        const bpb = Number(row.boxQty) || 0;
+                                        const boxes = bpb > 0 ? Math.floor(qty / bpb) : qty;
+                                        const loose = bpb > 0 ? qty % bpb : 0;
+                                        return (
+                                          <>
+                                            <input
+                                              type="number"
+                                              className="form-control form-control-sm shadow-none text-center"
+                                              value={boxes}
+                                              onChange={(e) => {
+                                                const newBoxes = Math.max(0, Number(e.target.value) || 0);
+                                                handleRowChange(index, 'soldQty', bpb > 0 ? newBoxes * bpb + loose : newBoxes);
+                                              }}
+                                              min="0"
+                                            />
+                                            {bpb > 0 && hasPositiveLooseQty(loose) && (
+                                              <div className="small text-muted text-nowrap mt-1">{formatLooseText(loose)}</div>
+                                            )}
+                                          </>
+                                        );
+                                      })()}
                                     </td>
                                     <td>
                                       <input type="text" className="form-control form-control-sm shadow-none" value={row.remarks} onChange={(e) => handleRowChange(index, 'remarks', e.target.value)} />

@@ -273,12 +273,14 @@ async function buildNonShrenoWorkbook(workbook, company, incomingDocs, dispatchD
       const qty = Number(item.qty) || (bDoc ? (bDoc.bottlePerBox || bDoc.boxQty || 0) : 0);
       const totalQty = Number(item.totalQty) || (box * qty);
 
+      const isOldStock = Boolean(inc.isOldStock || inc.isOpeningBalance || /^\s*old\s*stock\s*$/i.test(String(challanNo || '')));
       bottleGroupMap.get(groupKey).incomingRows.push({
-        date: docDate,
-        challanNo,
+        isOldStock,
+        date: isOldStock ? null : docDate,
+        challanNo: isOldStock ? "" : challanNo,
         bottleName: rawName,
-        box,
-        qty,
+        box: isOldStock ? "" : box,
+        qty: isOldStock ? "" : qty,
         totalQty,
         isImported: Boolean(inc.isImported)
       });
@@ -895,16 +897,18 @@ async function buildShrenoWorkbook(workbook, company, shrenoDocs, dispatchDocs, 
       const qty = Number(item.qty) || 0;
       const totalQty = Number(item.totalQty) || (box * qty);
 
+      const isOldStock = Boolean(doc.isOldStock || doc.isOpeningBalance || /^\s*old\s*stock\s*$/i.test(String(challanNo || '')));
       productGroupMap.get(key).incomingRows.push({
+        isOldStock,
         srNo: productGroupMap.get(key).incomingRows.length + 1,
-        poDate: doc.poDate || null,
-        poNo: doc.poNo || "-",
-        poOrderQty: doc.poOrderQty || null,
+        poDate: isOldStock ? null : (doc.poDate || null),
+        poNo: isOldStock ? "" : (doc.poNo || "-"),
+        poOrderQty: isOldStock ? null : (doc.poOrderQty || null),
         description: prodName,
-        date: docDate,
-        challanNo,
-        box,
-        qty,
+        date: isOldStock ? null : docDate,
+        challanNo: isOldStock ? "" : challanNo,
+        box: isOldStock ? "" : box,
+        qty: isOldStock ? "" : qty,
         totalQty
       });
     }

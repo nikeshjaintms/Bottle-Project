@@ -21,7 +21,11 @@ export default function DispatchImportModal({ show, onClose, onImportComplete, c
   if (!show) return null;
 
   const getEffectiveCompanyId = () => {
-    return propCompanyId || routeCompanyId || previewData?.companyId || '';
+    return previewData?.companyId || propCompanyId || routeCompanyId || '';
+  };
+
+  const getContextCompanyId = () => {
+    return propCompanyId || routeCompanyId || '';
   };
 
   const handleBottleCreated = async () => {
@@ -34,7 +38,7 @@ export default function DispatchImportModal({ show, onClose, onImportComplete, c
     try {
       const formData = new FormData();
       formData.append('file', file);
-      const activeCompId = getEffectiveCompanyId();
+      const activeCompId = getContextCompanyId();
       if (activeCompId) formData.append('companyId', activeCompId);
 
       const res = await API.post('/dispatch/import/preview', formData, {
@@ -67,7 +71,7 @@ export default function DispatchImportModal({ show, onClose, onImportComplete, c
 
     const formData = new FormData();
     formData.append('file', file);
-    const activeCompId = getEffectiveCompanyId();
+    const activeCompId = getContextCompanyId();
     if (activeCompId) formData.append('companyId', activeCompId);
 
     setLoading(true);
@@ -117,7 +121,8 @@ export default function DispatchImportModal({ show, onClose, onImportComplete, c
       const activeCompId = getEffectiveCompanyId();
       const res = await API.post('/dispatch/import/commit', {
         sheetsToImport: previewData.sheets,
-        companyId: activeCompId
+        companyId: activeCompId,
+        fileName: file?.name || previewData?.fileName || ''
       });
       if (res.data.success) {
         const imported = res.data.data.dispatchImported ?? 0;
@@ -166,11 +171,12 @@ export default function DispatchImportModal({ show, onClose, onImportComplete, c
               </div>`;
           }
 
+          const targetCompName = res.data.data?.companyName || previewData.companyName;
           Swal.fire({
             title: 'Import Successful',
             html: `<div style="text-align: left;">
               <div style="background: #d4edda; padding: 12px; border-radius: 6px; border-left: 4px solid #28a745; margin-bottom: 8px;">
-                <strong style="color: #155724;">✓ Imported ${imported} of ${totalValidRows} valid lines.${skipped > 0 ? ` Skipped ${skipped} (already existing).` : ''}</strong>
+                <strong style="color: #155724;">✓ Imported ${imported} of ${totalValidRows} valid lines${targetCompName ? ` into ${targetCompName}` : ''}.${skipped > 0 ? ` Skipped ${skipped} (already existing).` : ''}</strong>
               </div>
               ${invalidHtml}
               ${skipHtml}
@@ -294,6 +300,11 @@ export default function DispatchImportModal({ show, onClose, onImportComplete, c
             <div>
               <h4 className="fw-bold mb-1">Dispatch Import Details</h4>
               <h6 className="text-muted mb-0">Bottle: {activeSheetTab}</h6>
+              {activeData.bottleMatchDetails?.matchNote && (
+                <div className="text-info small mt-1" style={{ fontSize: '12px' }}>
+                  {activeData.bottleMatchDetails.matchNote}
+                </div>
+              )}
             </div>
           </div>
         </div>
@@ -319,6 +330,84 @@ export default function DispatchImportModal({ show, onClose, onImportComplete, c
             </div>
           </div>
         </div>
+
+        {/* Read-only Sheet Stock Block (Informational Only) */}
+        {activeData.stockBlock && activeData.stockBlock.foundAny && (
+          <div className="mb-3 p-3 rounded-3 border bg-light">
+            <div className="d-flex justify-content-between align-items-center mb-2">
+              <span className="fw-bold small text-uppercase text-secondary">
+                <i className="bi bi-info-circle me-1"></i> Sheet Stock Summary (Informational Only)
+              </span>
+              {activeData.totalDispatchDiffNote && (
+                <span className="badge bg-warning text-dark">
+                  <i className="bi bi-exclamation-triangle me-1"></i>
+                  {activeData.totalDispatchDiffNote}
+                </span>
+              )}
+            </div>
+            <div className="d-flex flex-wrap gap-3 small">
+              {activeData.stockBlock.totalIncoming !== null && (
+                <div><span className="text-muted">Total Incoming:</span> <strong>{activeData.stockBlock.totalIncoming}</strong></div>
+              )}
+              {activeData.stockBlock.totalDispatch !== null && (
+                <div><span className="text-muted">Total Dispatch:</span> <strong>{activeData.stockBlock.totalDispatch}</strong></div>
+              )}
+              {activeData.stockBlock.coated !== null && (
+                <div><span className="text-muted">Coated:</span> <strong>{activeData.stockBlock.coated}</strong></div>
+              )}
+              {activeData.stockBlock.readyToDispatch !== null && (
+                <div><span className="text-muted">Ready To Dispatch:</span> <strong>{activeData.stockBlock.readyToDispatch}</strong></div>
+              )}
+              {activeData.stockBlock.plainBottleAvailable !== null && (
+                <div><span className="text-muted">Plain Bottle/Jar Avl:</span> <strong>{activeData.stockBlock.plainBottleAvailable}</strong></div>
+              )}
+              {activeData.stockBlock.sample !== null && (
+                <div><span className="text-muted">Sample:</span> <strong>{activeData.stockBlock.sample}</strong></div>
+              )}
+              {activeData.stockBlock.processRejectionBroken !== null && (
+                <div><span className="text-muted">Process Rejection/Broken:</span> <strong>{activeData.stockBlock.processRejectionBroken}</strong></div>
+              )}
+              {activeData.stockBlock.plainRejectionBroken !== null && (
+                <div><span className="text-muted">Plain Rejection/Broken:</span> <strong>{activeData.stockBlock.plainRejectionBroken}</strong></div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Read-only Rejection / Broken Rows (Informational Only) */}
+        {activeData.rejectionRows && activeData.rejectionRows.length > 0 && (
+          <div className="mb-3 p-3 rounded-3 border border-warning bg-warning bg-opacity-10">
+            <div className="fw-bold small text-uppercase text-dark mb-2">
+              <i className="bi bi-exclamation-octagon me-1 text-warning"></i> Rejection / Broken Rows (Informational Only — Not Imported as Dispatch)
+            </div>
+            <div className="table-responsive">
+              <table className="table table-sm mb-0" style={{ fontSize: '12px' }}>
+                <thead>
+                  <tr>
+                    <th>Excel Row</th>
+                    <th>Date</th>
+                    <th>Gate Pass</th>
+                    <th>Product</th>
+                    <th className="text-end">Broken Qty</th>
+                    <th>Remarks</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {activeData.rejectionRows.map((rej, idx) => (
+                    <tr key={`rej-${idx}`}>
+                      <td>{rej.excelRow}</td>
+                      <td>{rej.date || '-'}</td>
+                      <td>{rej.gatePass || '-'}</td>
+                      <td className="fw-semibold">{rej.productName}</td>
+                      <td className="text-end fw-bold">{rej.qty ?? '-'}</td>
+                      <td>{rej.remarks || '-'}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
 
         {/* Filter tabs */}
         <div className="d-flex gap-2 mb-3 dispatch-import-detail-filters">
@@ -387,9 +476,9 @@ export default function DispatchImportModal({ show, onClose, onImportComplete, c
                           <>
                             <td className="fw-500" rowSpan={group.filteredLines.length}>{group.date || '-'}</td>
                             <td className="fw-bold text-primary" rowSpan={group.filteredLines.length}>{group.gatePass || '-'}</td>
-                            <td className="fw-semibold" rowSpan={group.filteredLines.length}>{group.shade || '-'}</td>
                           </>
                         )}
+                        <td className="fw-semibold">{rec.shade || '-'}</td>
                         <td className="fw-500">{rec.variant || '-'}</td>
                         <td>{rec.printingType || '-'}</td>
                         <td className="text-center">{rec.box || '-'}</td>
@@ -481,17 +570,30 @@ export default function DispatchImportModal({ show, onClose, onImportComplete, c
           </div>
         )}
 
-        {/* Display detected format (same as Incoming) */}
-        {(previewData.detectedFormat || previewData.companyName) && (
+        {/* Display target company and detected format (same as Incoming) */}
+        {(previewData.companyName || previewData.detectedFormat) && (
           <div className="mb-4 p-3 rounded-3" style={{ backgroundColor: '#f0fdf4', border: '2px solid #86efac' }}>
-            <div className="d-flex align-items-center gap-2">
-              <i className="bi bi-info-circle-fill text-success" style={{ fontSize: '1.2rem' }}></i>
-              <div>
-                <span className="text-muted small fw-bold text-uppercase" style={{ letterSpacing: '0.5px' }}>Detected Format:</span>
-                <span className="ms-2 fw-bold text-dark">
-                  {previewData.detectedFormat || previewData.companyName}
-                </span>
+            <div className="d-flex flex-wrap align-items-center justify-content-between gap-2">
+              <div className="d-flex align-items-center gap-2">
+                <i className="bi bi-building-check text-success" style={{ fontSize: '1.2rem' }}></i>
+                <div>
+                  <span className="text-muted small fw-bold text-uppercase" style={{ letterSpacing: '0.5px' }}>Target Company:</span>
+                  <span className="ms-2 badge bg-success fs-6">
+                    {previewData.companyName || 'UNKNOWN'}
+                  </span>
+                  {previewData.companyResolutionSource === 'filename' && (
+                    <span className="ms-2 small text-success fw-semibold">(from file name)</span>
+                  )}
+                </div>
               </div>
+              {previewData.detectedFormat && (
+                <div>
+                  <span className="text-muted small fw-bold text-uppercase" style={{ letterSpacing: '0.5px' }}>Detected Format:</span>
+                  <span className="ms-2 fw-bold text-dark">
+                    {previewData.detectedFormat}
+                  </span>
+                </div>
+              )}
             </div>
           </div>
         )}
@@ -535,7 +637,14 @@ export default function DispatchImportModal({ show, onClose, onImportComplete, c
             <tbody>
               {previewData.sheets.map((sheet, idx) => (
                 <tr key={idx}>
-                  <td className="fw-bold">{sheet.sheetName}</td>
+                  <td className="fw-bold">
+                    <div>{sheet.sheetName}</div>
+                    {sheet.bottleMatchDetails?.matchNote && (
+                      <div className="text-info fw-normal small" style={{ fontSize: '11px' }}>
+                        {sheet.bottleMatchDetails.matchNote}
+                      </div>
+                    )}
+                  </td>
                   <td className="text-center">
                     <span className={`badge ${sheet.detectedFormat === 'SHRENO' ? 'bg-primary' : 'bg-secondary'}`}>
                       {sheet.detectedFormat || previewData.companyName || 'TPP'}

@@ -77,7 +77,17 @@ exports.getShrenoIncomings = async (req, res) => {
       const dateCondition = {};
       if (effectiveFrom) dateCondition.$gte = effectiveFrom;
       if (effectiveTo) dateCondition.$lte = effectiveTo;
-      andClauses.push({ date: dateCondition });
+      if (!fromDate && !toDate) {
+        andClauses.push({
+          $or: [
+            { date: dateCondition },
+            { date: null },
+            { date: { $exists: false } }
+          ]
+        });
+      } else {
+        andClauses.push({ date: dateCondition });
+      }
     }
 
     let connectedInfo = null;
@@ -112,9 +122,8 @@ exports.getShrenoIncomings = async (req, res) => {
     }
 
     const query = andClauses.length === 1 ? andClauses[0] : { $and: andClauses };
-    const total = await ShrenoIncoming.countDocuments(query);
-    const parsedPage = parseInt(page) || 1;
-    const parsedLimit = parseInt(limit) || 10;
+    const parsedPage = Math.max(1, parseInt(page) || 1);
+    const parsedLimit = Math.max(1, parseInt(limit) || 10);
     const skip = (parsedPage - 1) * parsedLimit;
 
     // OLD STOCK Row Calculation (Page 1 only, no search, FY active, fromDate <= FY start)
@@ -174,32 +183,75 @@ exports.getShrenoIncomings = async (req, res) => {
       isOldStock: { $ne: true }
     };
 
-    // if pagination=false
-    if (req.query.pagination === 'false') {
-      const oldStockDocs = await ShrenoIncoming.find(oldStockQuery)
+    const [oldStockDocsAll, regularDocsAll] = await Promise.all([
+      ShrenoIncoming.find(oldStockQuery)
         .populate('items.plainBottle')
         .populate('items.itemType')
-        .lean();
-
-      const regularDocs = await ShrenoIncoming.find(regularQuery)
+        .lean(),
+      ShrenoIncoming.find(regularQuery)
         .populate('items.plainBottle')
         .populate('items.itemType')
-        .sort({ createdAt: -1 })
-        .lean();
+        .sort({ date: 1, createdAt: 1, _id: 1 })
+        .lean()
+    ]);
 
-      const incomings = [...oldStockDocs, ...regularDocs];
+    const allOrderedDocs = [...oldStockDocsAll, ...regularDocsAll];
+    const searchLower = search ? String(search).trim().toLowerCase() : '';
+    const flatRows = [];
 
-      if (connectedInfo && connectedInfo.bottleIds && connectedInfo.bottleIds.length > 0) {
-        incomings.forEach(inc => {
-          if (inc.items && Array.isArray(inc.items)) {
-            inc.items = inc.items.filter(item => itemMatchesConnectedBottles(item, connectedInfo));
+    for (const inc of allOrderedDocs) {
+      const fullItems = inc.items || [];
+      const docMatchesChallan = searchLower && String(inc.challanNo || '').toLowerCase().includes(searchLower);
+
+      if (fullItems.length === 0) {
+        if (!targetBottle || targetBottle === 'all') {
+          if (!searchLower || docMatchesChallan) {
+            flatRows.push({ doc: inc, item: null, fullItemCount: 0 });
           }
-        });
+        }
+        continue;
       }
 
+      fullItems.forEach((item, origIdx) => {
+        if (connectedInfo && connectedInfo.bottleIds && connectedInfo.bottleIds.length > 0) {
+          if (!itemMatchesConnectedBottles(item, connectedInfo)) return;
+        }
+        if (searchLower && !docMatchesChallan) {
+          const bName = (item.plainBottle && typeof item.plainBottle === 'object')
+            ? (item.plainBottle.plainBottleName || item.plainBottle.bottleName || '')
+            : '';
+          if (!bName.toLowerCase().includes(searchLower)) return;
+        }
+        flatRows.push({
+          doc: inc,
+          item: { ...item, _originalItemIndex: origIdx },
+          fullItemCount: fullItems.length
+        });
+      });
+    }
+
+    const regroupShrenoRows = (rowsSlice) => {
+      const grouped = [];
+      let current = null;
+      for (const entry of rowsSlice) {
+        const docIdStr = String(entry.doc._id);
+        if (!current || String(current._id) !== docIdStr) {
+          current = { ...entry.doc, _fullItemCount: entry.fullItemCount, items: [] };
+          grouped.push(current);
+        }
+        if (entry.item) {
+          current.items.push(entry.item);
+        }
+      }
+      return grouped;
+    };
+
+    const total = flatRows.length;
+
+    if (req.query.pagination === 'false') {
       return res.status(200).json({
         success: true,
-        data: incomings,
+        data: regroupShrenoRows(flatRows),
         oldStockRows,
         total,
         financialYear: activeFY,
@@ -207,52 +259,16 @@ exports.getShrenoIncomings = async (req, res) => {
       });
     }
 
-    const oldStockCount = await ShrenoIncoming.countDocuments(oldStockQuery);
-    let incomings = [];
-
-    if (parsedPage === 1) {
-      const oldStockDocs = await ShrenoIncoming.find(oldStockQuery)
-        .populate('items.plainBottle')
-        .populate('items.itemType')
-        .lean();
-
-      const remainingLimit = Math.max(0, parsedLimit - oldStockDocs.length);
-      const regularDocs = remainingLimit > 0
-        ? await ShrenoIncoming.find(regularQuery)
-            .populate('items.plainBottle')
-            .populate('items.itemType')
-            .sort({ createdAt: -1 })
-            .limit(remainingLimit)
-            .lean()
-        : [];
-
-      incomings = [...oldStockDocs, ...regularDocs];
-    } else {
-      const regularSkip = Math.max(0, skip - oldStockCount);
-      incomings = await ShrenoIncoming.find(regularQuery)
-        .populate('items.plainBottle')
-        .populate('items.itemType')
-        .sort({ createdAt: -1 })
-        .skip(regularSkip)
-        .limit(parsedLimit)
-        .lean();
-    }
-
-    if (connectedInfo && connectedInfo.bottleIds && connectedInfo.bottleIds.length > 0) {
-      incomings.forEach(inc => {
-        if (inc.items && Array.isArray(inc.items)) {
-          inc.items = inc.items.filter(item => itemMatchesConnectedBottles(item, connectedInfo));
-        }
-      });
-    }
+    const incomings = regroupShrenoRows(flatRows.slice(skip, skip + parsedLimit));
 
     res.status(200).json({
       success: true,
       data: incomings,
       oldStockRows,
       total,
-      totalPages: Math.ceil(total / parsedLimit),
+      totalPages: Math.max(1, Math.ceil(total / parsedLimit)),
       page: parsedPage,
+      limit: parsedLimit,
       financialYear: activeFY,
       availableFinancialYears: availableFYs
     });

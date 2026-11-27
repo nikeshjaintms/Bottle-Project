@@ -17,7 +17,7 @@ import { buildMultipleContiguousGroups } from '../../utils/tableGrouping';
 import ZoomControl from '../../components/ZoomControl';
 import { downloadPrintingPlanExcel } from '../../utils/printingPlanExport';
 import { PrintingOrderQtyModal, PrintingReadyQtyModal } from '../../components/PrintingQuantityModals';
-import { getBalanceToMake } from '../../utils/planQuantityUtils';
+import { getBalanceToMake, hasPositiveLooseQty, formatLooseText } from '../../utils/planQuantityUtils';
 const DoubleScrollContainer = ({ children, onScrollNearBottom }) => {
   const topScrollRef = React.useRef(null);
   const bottomScrollRef = React.useRef(null);
@@ -496,18 +496,23 @@ export default function PrintingPlan() {
     if (totalPieces === 0 && breakdown.length <= 1) {
       return 0;
     }
+    const showBottleDetails = breakdown.length > 1;
     return (
       <>
         {breakdown.map((item, idx) => (
           <div key={idx} className="mb-1 text-center">
             <div className="small fw-semibold">{item.boxes}</div>
-            <div className="small text-muted">Loose: {item.loose}</div>
-            {item.bottleName && (
+            {hasPositiveLooseQty(item.loose) && (
+              <div className="small text-muted text-nowrap">{formatLooseText(item.loose)}</div>
+            )}
+            {showBottleDetails && item.bottleName && (
               <div className="small text-muted text-nowrap" style={{ fontSize: '0.65rem', lineHeight: 1.1 }}>
                 ({item.bottleName})
               </div>
             )}
-            <div className="small text-muted" style={{ fontSize: '0.65rem' }}>{item.pieces} pcs</div>
+            {showBottleDetails && (
+              <div className="small text-muted" style={{ fontSize: '0.65rem' }}>{item.pieces} pcs</div>
+            )}
           </div>
         ))}
       </>
@@ -599,7 +604,7 @@ export default function PrintingPlan() {
             <th className="py-3 text-uppercase fw-bolder text-center" style={{ width: 100, fontSize: '15px', backgroundColor: 'var(--accent)', color: 'white' }}>{labels.actions}</th>
           </tr>
         </thead>
-        <tbody>
+        <tbody style={{ fontSize: '17px', fontWeight: 800 }}>
           {contiguousPlanList.length > 0 ? contiguousPlanList.map((plan, index) => {
 
             const renderGroupedTd = (colKey, content, className = "py-3 text-center align-middle") => {
@@ -632,30 +637,30 @@ export default function PrintingPlan() {
             return (
               <tr key={plan._id || index} className={rowClasses}>
                 <td className="py-3 ps-4 text-start">
-                  <span className="text-muted fw-bold" style={{ fontSize: 13 }}>{(startSrNo + index + 1).toString().padStart(2, '0')}</span>
+                  <span className="text-muted fw-bolder" style={{ fontSize: 16, fontWeight: 800 }}>{(startSrNo + index + 1).toString().padStart(2, '0')}</span>
                 </td>
                 {showDate && <td className="py-3 text-center">{new Date(plan.planDate).toLocaleDateString()}</td>}
 
-                {renderGroupedTd('_cBottle', plan.plainBottleName || plan.plainBottle || plan.bottleName || '*', "py-3 text-center fw-600 text-dark align-middle")}
+                {renderGroupedTd('_cBottle', plan.plainBottleName || plan.plainBottle || plan.bottleName || '*', "py-3 text-center fw-bolder text-dark align-middle")}
 
                 {renderGroupedTd('_cShade', plan.coatingShade ? (
-                  <span className="badge bg-soft-warning text-warning-accent px-3 py-1.5 text-wrap shade-badge" style={{ fontSize: 14, fontWeight: 600, maxWidth: '280px', display: 'inline-block', whiteSpace: 'normal', wordBreak: 'break-word', lineHeight: '1.3' }}>{plan.coatingShade}</span>
+                  <span className="badge bg-soft-warning text-warning-accent px-3 py-2 text-wrap shade-badge" style={{ fontSize: 18, fontWeight: 800, maxWidth: '300px', display: 'inline-block', whiteSpace: 'normal', wordBreak: 'break-word', lineHeight: '1.3' }}>{plan.coatingShade}</span>
                 ) : '-')}
 
-                <td className="py-3 text-center text-accent fw-500 align-middle">
+                <td className="py-3 text-center text-accent fw-bolder align-middle" style={{ fontWeight: 800 }}>
                   {plan.brandId?.name || plan.brandName || '-'}
                 </td>
 
                 {hasPrintingToBeDone && (
                   <td className="py-3 text-center align-middle">
-                    <span className="badge bg-soft-primary text-primary px-3 py-1.5 text-wrap printing-badge" style={{ fontSize: 14, fontWeight: 600, maxWidth: '320px', display: 'inline-block', whiteSpace: 'normal', wordBreak: 'break-word', lineHeight: '1.3' }}>
+                    <span className="badge bg-soft-primary text-primary px-3 py-2 text-wrap printing-badge" style={{ fontSize: 18, fontWeight: 800, maxWidth: '340px', display: 'inline-block', whiteSpace: 'normal', wordBreak: 'break-word', lineHeight: '1.3' }}>
                       {plan.printingToBeDone || plan.variantId?.variantName || plan.variantName || '-'}
                     </span>
                   </td>
                 )}
 
                 {renderGroupedTd('_cTextColor', (
-                  <span className="badge bg-soft-secondary text-secondary px-3 py-1.5 text-wrap text-color-badge" style={{ fontSize: 14, fontWeight: 600, maxWidth: '220px', display: 'inline-block', whiteSpace: 'normal', wordBreak: 'break-word', lineHeight: '1.3' }}>{plan.textColor || '-'}</span>
+                  <span className="badge bg-soft-secondary text-secondary px-3 py-1.5 text-wrap text-color-badge" style={{ fontSize: 16, fontWeight: 800, maxWidth: '220px', display: 'inline-block', whiteSpace: 'normal', wordBreak: 'break-word', lineHeight: '1.3' }}>{plan.textColor || '-'}</span>
                 ))}
 
                 {renderGroupedTd('_cStock', (() => {
@@ -696,7 +701,7 @@ export default function PrintingPlan() {
                       )}
                     </>
                   );
-                })())}
+                })(), (!plan.isExcelViewOnly && plan.plainStockWarning?.hasWarning) ? 'py-3 text-center align-middle bg-warning text-dark' : 'py-3 text-center align-middle')}
 
                 <td
                   className={`py-3 text-center fw-bold align-middle ${!plan.isExcelViewOnly && plan.plainStockWarning?.hasWarning ? 'bg-warning' : ''}`}
@@ -762,7 +767,9 @@ export default function PrintingPlan() {
                             ? <div className="small text-danger">Missing Bottle Per Box master ({line.bottleName})</div>
                             : <>
                               <div className="small fw-semibold">{line.readyBoxes}</div>
-                              <div className="small text-muted">Loose: {line.looseQty}</div>
+                              {hasPositiveLooseQty(line.looseQty) && (
+                                <div className="small text-muted">{formatLooseText(line.looseQty)}</div>
+                              )}
                               <div className="small text-muted text-nowrap" style={{ fontSize: '0.65rem', lineHeight: 1.1 }}>({line.bottleName})</div>
                             </>}
                         </div>
@@ -771,8 +778,8 @@ export default function PrintingPlan() {
                   ) : (
                     <>
                       {plan.readyBoxes !== null && plan.readyBoxes !== undefined ? plan.readyBoxes : '—'}
-                      {plan.showLooseQty && plan.looseQty !== null && plan.looseQty !== undefined && (
-                        <div className="small text-muted">Loose: {plan.looseQty}</div>
+                      {plan.showLooseQty && hasPositiveLooseQty(plan.looseQty) && (
+                        <div className="small text-muted">{formatLooseText(plan.looseQty)}</div>
                       )}
                     </>
                   )}
@@ -789,8 +796,8 @@ export default function PrintingPlan() {
 
                 <td className="py-3 text-center">
                   <div className="d-flex gap-2 justify-content-center">
-                    <Link to={`/printing-plan/view/${plan._id}`} className="btn btn-sm btn-outline-info border-0 rounded-3 shadow-none p-2" title="View">
-                      <i className="bi bi-eye fs-6"></i>
+                    <Link to={`/printing-plan/view/${plan._id}`} className="btn btn-outline-info border-0 rounded-3 shadow-none p-2" title="View">
+                      <i className="bi bi-eye fs-4"></i>
                     </Link>
                     {plan.isExcelViewOnly ? (
                       <span className="badge bg-secondary align-self-center">Excel · View only</span>
@@ -821,24 +828,24 @@ export default function PrintingPlan() {
                               return matchingPlans.length > 0 ? matchingPlans : [plan];
                             })()
                           }}
-                          className="btn btn-sm btn-outline-primary border-0 rounded-3 shadow-none p-2"
+                          className="btn btn-outline-primary border-0 rounded-3 shadow-none p-2"
                           title="Edit Group"
                         >
-                          <i className="bi bi-pencil-square fs-6"></i>
+                          <i className="bi bi-pencil-square fs-4"></i>
                         </Link>
                         {ability && ability.can('send', 'printingplan') && Number(plan.producedQty || plan.printedQty || 0) > 0 && (
                           <button
                             type="button"
                             onClick={() => handleSendToReadyToDispatch(plan)}
                             disabled={sendingPlanId === plan._id}
-                            className="btn btn-sm btn-outline-success border-0 rounded-3 shadow-none p-2"
+                            className="btn btn-outline-success border-0 rounded-3 shadow-none p-2"
                             title="Send to Ready To Dispatch"
                           >
-                            <i className="bi bi-send fs-6"></i>
+                            <i className="bi bi-send fs-4"></i>
                           </button>
                         )}
-                        <button onClick={() => handleDelete(plan._id)} className="btn btn-sm btn-outline-danger border-0 rounded-3 shadow-none p-2" title="Delete">
-                          <i className="bi bi-trash fs-6"></i>
+                        <button onClick={() => handleDelete(plan._id)} className="btn btn-outline-danger border-0 rounded-3 shadow-none p-2" title="Delete">
+                          <i className="bi bi-trash fs-4"></i>
                         </button>
                       </>
                     )}
@@ -925,8 +932,8 @@ export default function PrintingPlan() {
                 </td>
                 <td className="text-center py-2 fw-bold">
                   <div>{totalReadyBoxes}</div>
-                  {totalLooseQty > 0 && (
-                    <div className="small text-muted fw-normal" style={{ fontSize: '0.75rem' }}>Loose: {totalLooseQty}</div>
+                  {hasPositiveLooseQty(totalLooseQty) && (
+                    <div className="small text-muted fw-normal" style={{ fontSize: '0.75rem' }}>{formatLooseText(totalLooseQty)}</div>
                   )}
                 </td>
                 <td className="text-center py-2 fw-bold">

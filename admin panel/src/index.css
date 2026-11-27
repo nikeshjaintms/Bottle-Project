@@ -1141,6 +1141,13 @@ body {
   box-shadow: 0 8px 24px var(--accent-glow);
 }
 
+.btn-accent:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+  transform: none;
+  box-shadow: none;
+}
+
 .btn-ghost {
   background: rgba(255, 255, 255, 0.05);
   border: 1px solid var(--card-border);

@@ -3,7 +3,7 @@ import { Link } from 'react-router-dom';
 import { Can } from '../../context/AbilityContext';
 import { formatDateDDMMYY } from '../../utils/dateFormatter';
 
-export default function ShrenoIncomingTable({ incomings, handleDelete, bottleFilter }) {
+export default function ShrenoIncomingTable({ incomings, handleDelete, bottleFilter, startIndex = 0 }) {
   // Process and group the data
   const groupedData = useMemo(() => {
     if (!incomings || !incomings.length) return [];
@@ -19,7 +19,7 @@ export default function ShrenoIncomingTable({ incomings, handleDelete, bottleFil
     const groups = [];
     let currentPo = null;
     let currentGroup = null;
-    let srNoCounter = 1;
+    let srNoCounter = startIndex + 1;
 
     sortedIncomings.forEach(inc => {
       // In this system, each incoming record can have multiple items
@@ -52,6 +52,7 @@ export default function ShrenoIncomingTable({ incomings, handleDelete, bottleFil
           id: inc._id,
           date: inc.documentDate || inc.createdAt,
           deliveryNumber: inc.deliveryNumber,
+          vehicleNo: inc.vehicleNo || '',
           bottleName: item.bottleId?.bottleName || 'Unknown',
           box: item.box || 0,
           qtyPerBox: item.qty || 0,
@@ -61,7 +62,12 @@ export default function ShrenoIncomingTable({ incomings, handleDelete, bottleFil
     });
 
     return groups;
-  }, [incomings]);
+  }, [incomings, bottleFilter, startIndex]);
+
+  const showVehicleCol = useMemo(
+    () => groupedData.some(g => g.challanRows.some(r => Boolean(r.vehicleNo && String(r.vehicleNo).trim()))),
+    [groupedData]
+  );
 
   // Calculate totals
   const totals = useMemo(() => {
@@ -92,6 +98,7 @@ export default function ShrenoIncomingTable({ incomings, handleDelete, bottleFil
             <th className="py-3 text-uppercase small fw-bold text-muted">Description</th>
             <th className="py-3 text-uppercase small fw-bold text-muted">Date</th>
             <th className="py-3 text-uppercase small fw-bold text-muted">Challan No</th>
+            {showVehicleCol && <th className="py-3 text-uppercase small fw-bold text-muted">Vehicle No</th>}
             <th className="py-3 text-uppercase small fw-bold text-muted text-center">No of box</th>
             <th className="py-3 text-uppercase small fw-bold text-muted text-center">Qty</th>
             <th className="py-3 text-uppercase small fw-bold text-muted text-center">Incoming Qty</th>
@@ -131,6 +138,11 @@ export default function ShrenoIncomingTable({ incomings, handleDelete, bottleFil
                 <td className="py-3">
                   <span className="fw-500">{row.deliveryNumber}</span>
                 </td>
+                {showVehicleCol && (
+                  <td className="py-3">
+                    <span className="fw-500">{row.vehicleNo?.trim() ? row.vehicleNo : '-'}</span>
+                  </td>
+                )}
                 <td className="py-3 text-center fw-500">{row.box}</td>
                 <td className="py-3 text-center text-muted">{row.qtyPerBox}</td>
                 <td className="py-3 text-center fw-bold text-success">{row.totalQty.toLocaleString()}</td>
@@ -160,7 +172,7 @@ export default function ShrenoIncomingTable({ incomings, handleDelete, bottleFil
             <tr className="bg-light fw-bold">
               <td colSpan={3} className="py-3 text-end">TOTAL</td>
               <td className="py-3 text-center text-primary fs-6">{totals.totalPoOrderQty.toLocaleString()}</td>
-              <td colSpan={3}></td>
+              <td colSpan={showVehicleCol ? 4 : 3}></td>
               <td className="py-3 text-center fs-6">{totals.totalBox.toLocaleString()}</td>
               <td></td>
               <td className="py-3 text-center text-success fs-6">{totals.totalIncomingQty.toLocaleString()}</td>

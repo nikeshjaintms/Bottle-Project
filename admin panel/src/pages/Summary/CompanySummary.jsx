@@ -42,12 +42,14 @@ export default function CompanySummary({ stockPosition = {} }) {
 
   // Stock position row definitions (static, never changes)
   const STOCK_POSITION_KEYS = [
+    { key: 'totalIncoming', label: 'TOTAL INCOMING' },
     { key: 'totalDispatch', label: 'TOTAL DISPATCH' },
     { key: 'coated', label: 'COATED' },
     { key: 'readyToDispatch', label: 'READY TO DISPATCH' },
     { key: 'pendingOrders', label: 'PENDING ORDERS' },
     { key: 'shayonaUse', label: 'SHAYONA USE' },
     { key: 'plainBottleAvailable', label: 'PLAIN BOTTLE AVL' },
+    { key: 'sample', label: 'SAMPLE' },
     { key: 'plainRejectionBroken', label: 'PLAIN REJECTION/BROKEN' },
     { key: 'processRejectionBroken', label: 'PROCESS REJECTION/BROKEN' }
   ];
@@ -78,47 +80,59 @@ export default function CompanySummary({ stockPosition = {} }) {
   const [sortField, setSortField] = useState('bottleName');
   const [sortOrder, setSortOrder] = useState('asc');
 
-  // Infinite scroll state for Incoming
+  const PAGE_SIZE = 10;
+
+  // Infinite-scroll cursor state for Incoming (10 rows per load)
   const [incomingItems, setIncomingItems] = useState([]);
   const [incomingTotals, setIncomingTotals] = useState(null);
-  const [incomingCursor, setIncomingCursor] = useState(null);
-  const [incomingHasMore, setIncomingHasMore] = useState(true);
+  const [incomingTotal, setIncomingTotal] = useState(0);
+  const [incomingHasMore, setIncomingHasMore] = useState(false);
   const [incomingLoading, setIncomingLoading] = useState(false);
+  const [incomingLoadingMore, setIncomingLoadingMore] = useState(false);
   const [incomingError, setIncomingError] = useState(null);
   const incomingAbortControllerRef = useRef(null);
   const incomingRequestIdRef = useRef(0);
-  const incomingLoadedIdsRef = useRef(new Set());
+  const incomingCursorRef = useRef(null);
+  const incomingHasMoreRef = useRef(false);
+  const incomingLoadingMoreRef = useRef(false);
+  const incomingScrollRef = useRef(null);
+  const incomingSentinelRef = useRef(null);
 
-  // Infinite scroll state for Dispatch
+  // Infinite-scroll cursor state for Dispatch (10 rows per load)
   const [dispatchItems, setDispatchItems] = useState([]);
   const [dispatchTotals, setDispatchTotals] = useState(null);
-  const [dispatchCursor, setDispatchCursor] = useState(null);
-  const [dispatchHasMore, setDispatchHasMore] = useState(true);
+  const [dispatchTotal, setDispatchTotal] = useState(0);
+  const [dispatchHasMore, setDispatchHasMore] = useState(false);
   const [dispatchLoading, setDispatchLoading] = useState(false);
+  const [dispatchLoadingMore, setDispatchLoadingMore] = useState(false);
   const [dispatchError, setDispatchError] = useState(null);
   const dispatchAbortControllerRef = useRef(null);
   const dispatchRequestIdRef = useRef(0);
-  const dispatchLoadedIdsRef = useRef(new Set());
+  const dispatchCursorRef = useRef(null);
+  const dispatchHasMoreRef = useRef(false);
+  const dispatchLoadingMoreRef = useRef(false);
+  const dispatchScrollRef = useRef(null);
+  const dispatchSentinelRef = useRef(null);
 
-  // Infinite scroll state for Packing Material (SHRENO only)
+  // Infinite-scroll cursor state for Packing Material (SHRENO only, 10 rows per load)
   const [packingItems, setPackingItems] = useState([]);
   const [packingTotals, setPackingTotals] = useState(null);
-  const [packingCursor, setPackingCursor] = useState(null);
-  const [packingHasMore, setPackingHasMore] = useState(true);
+  const [packingTotal, setPackingTotal] = useState(0);
+  const [packingHasMore, setPackingHasMore] = useState(false);
   const [packingLoading, setPackingLoading] = useState(false);
+  const [packingLoadingMore, setPackingLoadingMore] = useState(false);
   const [packingError, setPackingError] = useState(null);
   const packingAbortControllerRef = useRef(null);
   const packingRequestIdRef = useRef(0);
-  const packingLoadedIdsRef = useRef(new Set());
+  const packingCursorRef = useRef(null);
+  const packingHasMoreRef = useRef(false);
+  const packingLoadingMoreRef = useRef(false);
+  const packingScrollRef = useRef(null);
+  const packingSentinelRef = useRef(null);
 
   // Live Stock state (for PLAIN coating shade only)
   const [liveStockTotals, setLiveStockTotals] = useState(null);
   const [liveStockLoading, setLiveStockLoading] = useState(false);
-
-  // IntersectionObserver sentinels
-  const incomingSentinelRef = useRef(null);
-  const dispatchSentinelRef = useRef(null);
-  const packingSentinelRef = useRef(null);
 
   // Initialize stock position from prop on mount
   useEffect(() => {
@@ -176,12 +190,14 @@ export default function CompanySummary({ stockPosition = {} }) {
       // Build payload with all current stock position values
       const payload = {
         [key]: numValue,
+        totalIncoming: key === 'totalIncoming' ? numValue : (localStockPosition.totalIncoming ?? 0),
         totalDispatch: key === 'totalDispatch' ? numValue : (localStockPosition.totalDispatch ?? 0),
         coated: key === 'coated' ? numValue : (localStockPosition.coated ?? 0),
         readyToDispatch: key === 'readyToDispatch' ? numValue : (localStockPosition.readyToDispatch ?? 0),
         pendingOrders: key === 'pendingOrders' ? numValue : (localStockPosition.pendingOrders ?? 0),
         shayonaUse: key === 'shayonaUse' ? numValue : (localStockPosition.shayonaUse ?? 0),
         plainBottleAvailable: key === 'plainBottleAvailable' ? numValue : (localStockPosition.plainBottleAvailable ?? 0),
+        sample: key === 'sample' ? numValue : (localStockPosition.sample ?? 0),
         plainRejectionBroken: key === 'plainRejectionBroken' ? numValue : (localStockPosition.plainRejectionBroken ?? 0),
         processRejectionBroken: key === 'processRejectionBroken' ? numValue : (localStockPosition.processRejectionBroken ?? 0)
       };
@@ -309,7 +325,8 @@ export default function CompanySummary({ stockPosition = {} }) {
             companyId,
             fromDate,
             toDate,
-            search: searchFilter
+            search: searchFilter,
+            financialYear
           }
         });
         if (isMounted) {
@@ -373,7 +390,7 @@ export default function CompanySummary({ stockPosition = {} }) {
     }
   }, [companyId, selectedBottleId, fromDate, toDate, searchFilter, financialYear]);
 
-  const fetchPaginatedItems = useCallback(async (section, cursor, requestId) => {
+  const fetchPaginatedItems = useCallback(async (section, cursorVal, requestId) => {
     try {
       let url = '';
       if (section === 'incoming') {
@@ -387,29 +404,29 @@ export default function CompanySummary({ stockPosition = {} }) {
       if (!url) return null;
 
       const params = {
-        limit: 20,
+        limit: PAGE_SIZE,
         fromDate,
         toDate,
         search: searchFilter,
         financialYear
       };
+      if (cursorVal) {
+        params.cursor = cursorVal;
+      } else {
+        params.page = 1;
+      }
 
       if (section !== 'packing') {
         params.companyId = companyId;
-        // Send bottleId if not showing all
         if (selectedBottleId && selectedBottleId !== 'all') {
           params.bottleId = selectedBottleId;
         }
       }
 
-      if (cursor) {
-        params.cursor = cursor;
-      }
-
-      const abortController = section === 'incoming' 
-        ? incomingAbortControllerRef.current 
-        : section === 'dispatch' 
-        ? dispatchAbortControllerRef.current 
+      const abortController = section === 'incoming'
+        ? incomingAbortControllerRef.current
+        : section === 'dispatch'
+        ? dispatchAbortControllerRef.current
         : packingAbortControllerRef.current;
 
       const res = await api.get(url, {
@@ -417,11 +434,10 @@ export default function CompanySummary({ stockPosition = {} }) {
         signal: abortController?.signal
       });
 
-      // Check if this is a stale response
-      const currentRequestId = section === 'incoming' 
-        ? incomingRequestIdRef.current 
-        : section === 'dispatch' 
-        ? dispatchRequestIdRef.current 
+      const currentRequestId = section === 'incoming'
+        ? incomingRequestIdRef.current
+        : section === 'dispatch'
+        ? dispatchRequestIdRef.current
         : packingRequestIdRef.current;
 
       if (requestId !== currentRequestId) {
@@ -430,11 +446,11 @@ export default function CompanySummary({ stockPosition = {} }) {
 
       return {
         items: res.data?.data?.items || [],
+        total: Number(res.data?.data?.total) || 0,
         nextCursor: res.data?.data?.nextCursor || null,
-        hasMore: res.data?.data?.hasMore || false
+        hasMore: Boolean(res.data?.data?.hasMore)
       };
     } catch (err) {
-      // Silently handle abort errors (request canceled) - they're expected
       if (err.code === 'ECONNABORTED' || err.name === 'AbortError' || err.message?.includes('canceled')) {
         return null;
       }
@@ -443,174 +459,157 @@ export default function CompanySummary({ stockPosition = {} }) {
     }
   }, [companyId, selectedBottleId, fromDate, toDate, searchFilter, financialYear]);
 
-  const loadSectionStart = useCallback(async (section) => {
+  const getSectionRefs = useCallback((section) => {
     if (section === 'incoming') {
-      if (incomingAbortControllerRef.current) {
-        incomingAbortControllerRef.current.abort();
-      }
-      incomingAbortControllerRef.current = new AbortController();
-      incomingRequestIdRef.current += 1;
-      const requestId = incomingRequestIdRef.current;
-
-      setIncomingLoading(true);
-      setIncomingError(null);
-      setIncomingItems([]);
-      setIncomingCursor(null);
-      setIncomingHasMore(true);
-      incomingLoadedIdsRef.current = new Set();
-
-      try {
-        const [totals, pageData] = await Promise.all([
-          fetchTotals('incoming'),
-          fetchPaginatedItems('incoming', null, requestId)
-        ]);
-
-        if (requestId === incomingRequestIdRef.current && pageData) {
-          const sortedItems = sortOldStockFirst(pageData.items);
-          setIncomingTotals(totals);
-          setIncomingItems(sortedItems);
-          setIncomingCursor(pageData.nextCursor);
-          setIncomingHasMore(pageData.hasMore);
-          sortedItems.forEach(item => incomingLoadedIdsRef.current.add(item._id));
-        }
-      } catch (err) {
-        // Only set error if it's not an abort
-        if (requestId === incomingRequestIdRef.current && err.name !== 'AbortError' && err.code !== 'ECONNABORTED') {
-          setIncomingError(err.message || 'Failed to load incoming items');
-        }
-      } finally {
-        if (requestId === incomingRequestIdRef.current) {
-          setIncomingLoading(false);
-        }
-      }
-    } else if (section === 'dispatch') {
-      if (dispatchAbortControllerRef.current) {
-        dispatchAbortControllerRef.current.abort();
-      }
-      dispatchAbortControllerRef.current = new AbortController();
-      dispatchRequestIdRef.current += 1;
-      const requestId = dispatchRequestIdRef.current;
-
-      setDispatchLoading(true);
-      setDispatchError(null);
-      setDispatchItems([]);
-      setDispatchCursor(null);
-      setDispatchHasMore(true);
-      dispatchLoadedIdsRef.current = new Set();
-
-      try {
-        const [totals, pageData] = await Promise.all([
-          fetchTotals('dispatch'),
-          fetchPaginatedItems('dispatch', null, requestId)
-        ]);
-
-        if (requestId === dispatchRequestIdRef.current && pageData) {
-          setDispatchTotals(totals);
-          setDispatchItems(pageData.items);
-          setDispatchCursor(pageData.nextCursor);
-          setDispatchHasMore(pageData.hasMore);
-          pageData.items.forEach(item => dispatchLoadedIdsRef.current.add(item._id));
-        }
-      } catch (err) {
-        // Only set error if it's not an abort
-        if (requestId === dispatchRequestIdRef.current && err.name !== 'AbortError' && err.code !== 'ECONNABORTED') {
-          setDispatchError(err.message || 'Failed to load dispatch items');
-        }
-      } finally {
-        if (requestId === dispatchRequestIdRef.current) {
-          setDispatchLoading(false);
-        }
-      }
-    } else if (section === 'packing') {
-      if (packingAbortControllerRef.current) {
-        packingAbortControllerRef.current.abort();
-      }
-      packingAbortControllerRef.current = new AbortController();
-      packingRequestIdRef.current += 1;
-      const requestId = packingRequestIdRef.current;
-
-      setPackingLoading(true);
-      setPackingError(null);
-      setPackingItems([]);
-      setPackingCursor(null);
-      setPackingHasMore(true);
-      packingLoadedIdsRef.current = new Set();
-
-      try {
-        const [totals, pageData] = await Promise.all([
-          fetchTotals('packing'),
-          fetchPaginatedItems('packing', null, requestId)
-        ]);
-
-        if (requestId === packingRequestIdRef.current && pageData) {
-          const sortedItems = sortOldStockFirst(pageData.items);
-          setPackingTotals(totals);
-          setPackingItems(sortedItems);
-          setPackingCursor(pageData.nextCursor);
-          setPackingHasMore(pageData.hasMore);
-          sortedItems.forEach(item => packingLoadedIdsRef.current.add(item._id));
-        }
-      } catch (err) {
-        // Only set error if it's not an abort
-        if (requestId === packingRequestIdRef.current && err.name !== 'AbortError' && err.code !== 'ECONNABORTED') {
-          setPackingError(err.message || 'Failed to load packing items');
-        }
-      } finally {
-        if (requestId === packingRequestIdRef.current) {
-          setPackingLoading(false);
-        }
-      }
+      return {
+        abortRef: incomingAbortControllerRef,
+        reqRef: incomingRequestIdRef,
+        cursorRef: incomingCursorRef,
+        hasMoreRef: incomingHasMoreRef,
+        loadingMoreRef: incomingLoadingMoreRef,
+        scrollRef: incomingScrollRef,
+        sentinelRef: incomingSentinelRef,
+        setLoadingState: setIncomingLoading,
+        setLoadingMoreState: setIncomingLoadingMore,
+        setHasMoreState: setIncomingHasMore,
+        setErrorState: setIncomingError,
+        setItemsState: setIncomingItems,
+        setTotalState: setIncomingTotal,
+        setTotalsState: setIncomingTotals,
+      };
     }
-  }, [fetchTotals, fetchPaginatedItems]);
+    if (section === 'dispatch') {
+      return {
+        abortRef: dispatchAbortControllerRef,
+        reqRef: dispatchRequestIdRef,
+        cursorRef: dispatchCursorRef,
+        hasMoreRef: dispatchHasMoreRef,
+        loadingMoreRef: dispatchLoadingMoreRef,
+        scrollRef: dispatchScrollRef,
+        sentinelRef: dispatchSentinelRef,
+        setLoadingState: setDispatchLoading,
+        setLoadingMoreState: setDispatchLoadingMore,
+        setHasMoreState: setDispatchHasMore,
+        setErrorState: setDispatchError,
+        setItemsState: setDispatchItems,
+        setTotalState: setDispatchTotal,
+        setTotalsState: setDispatchTotals,
+      };
+    }
+    return {
+      abortRef: packingAbortControllerRef,
+      reqRef: packingRequestIdRef,
+      cursorRef: packingCursorRef,
+      hasMoreRef: packingHasMoreRef,
+      loadingMoreRef: packingLoadingMoreRef,
+      scrollRef: packingScrollRef,
+      sentinelRef: packingSentinelRef,
+      setLoadingState: setPackingLoading,
+      setLoadingMoreState: setPackingLoadingMore,
+      setHasMoreState: setPackingHasMore,
+      setErrorState: setPackingError,
+      setItemsState: setPackingItems,
+      setTotalState: setPackingTotal,
+      setTotalsState: setPackingTotals,
+    };
+  }, []);
 
-  const loadNextPage = useCallback(async (section) => {
-    const isIncoming = section === 'incoming';
-    const isDispatch = section === 'dispatch';
-    const isPacking = section === 'packing';
+  const loadSectionInitial = useCallback(async (section) => {
+    const s = getSectionRefs(section);
+    if (s.abortRef.current) {
+      s.abortRef.current.abort();
+    }
+    s.abortRef.current = new AbortController();
+    s.reqRef.current += 1;
+    const requestId = s.reqRef.current;
 
-    const loading = isIncoming ? incomingLoading : isDispatch ? dispatchLoading : packingLoading;
-    const hasMore = isIncoming ? incomingHasMore : isDispatch ? dispatchHasMore : packingHasMore;
-    const cursor = isIncoming ? incomingCursor : isDispatch ? dispatchCursor : packingCursor;
-    const requestIdRef = isIncoming ? incomingRequestIdRef : isDispatch ? dispatchRequestIdRef : packingRequestIdRef;
-
-    if (loading || !hasMore || !cursor) return;
-
-    const requestId = requestIdRef.current;
-
-    const setLoadingState = isIncoming ? setIncomingLoading : isDispatch ? setDispatchLoading : setPackingLoading;
-    const setItemsState = isIncoming ? setIncomingItems : isDispatch ? setDispatchItems : setPackingItems;
-    const setCursorState = isIncoming ? setIncomingCursor : isDispatch ? setDispatchCursor : setPackingCursor;
-    const setHasMoreState = isIncoming ? setIncomingHasMore : isDispatch ? setDispatchHasMore : setPackingHasMore;
-    const loadedIdsRef = isIncoming ? incomingLoadedIdsRef : isDispatch ? dispatchLoadedIdsRef : packingLoadedIdsRef;
-    const setErrorState = isIncoming ? setIncomingError : isDispatch ? setDispatchError : setPackingError;
-
-    setLoadingState(true);
+    s.cursorRef.current = null;
+    s.hasMoreRef.current = false;
+    s.loadingMoreRef.current = false;
+    s.setHasMoreState(false);
+    s.setLoadingMoreState(false);
+    s.setItemsState([]);
+    s.setLoadingState(true);
+    s.setErrorState(null);
+    if (s.scrollRef.current) {
+      s.scrollRef.current.scrollTop = 0;
+    }
 
     try {
-      const pageData = await fetchPaginatedItems(section, cursor, requestId);
+      const [totals, pageData] = await Promise.all([
+        fetchTotals(section),
+        fetchPaginatedItems(section, null, requestId)
+      ]);
 
-      if (requestId === requestIdRef.current && pageData) {
-        const newItems = pageData.items.filter(item => !loadedIdsRef.current.has(item._id));
-        pageData.items.forEach(item => loadedIdsRef.current.add(item._id));
-
-        setItemsState(prev => (isIncoming || isPacking) ? sortOldStockFirst([...prev, ...newItems]) : [...prev, ...newItems]);
-        setCursorState(pageData.nextCursor);
-        setHasMoreState(pageData.hasMore);
+      if (requestId === s.reqRef.current && pageData) {
+        if (totals !== undefined && totals !== null) {
+          s.setTotalsState(totals);
+        }
+        s.setItemsState(pageData.items);
+        s.setTotalState(pageData.total);
+        s.cursorRef.current = pageData.nextCursor;
+        s.hasMoreRef.current = Boolean(pageData.hasMore);
+        s.setHasMoreState(Boolean(pageData.hasMore));
       }
     } catch (err) {
-      if (requestId === requestIdRef.current) {
-        setErrorState(err.message);
+      if (requestId === s.reqRef.current && err.name !== 'AbortError' && err.code !== 'ECONNABORTED') {
+        s.setErrorState(err.message || `Failed to load ${section} items`);
       }
     } finally {
-      if (requestId === requestIdRef.current) {
-        setLoadingState(false);
+      if (requestId === s.reqRef.current) {
+        s.setLoadingState(false);
       }
     }
-  }, [fetchPaginatedItems, incomingLoading, incomingHasMore, incomingCursor, dispatchLoading, dispatchHasMore, dispatchCursor, packingLoading, packingHasMore, packingCursor]);
+  }, [getSectionRefs, fetchTotals, fetchPaginatedItems]);
+
+  const loadSectionMore = useCallback(async (section) => {
+    const s = getSectionRefs(section);
+    if (!s.hasMoreRef.current || s.loadingMoreRef.current || !s.cursorRef.current) return;
+
+    const requestId = s.reqRef.current;
+    s.loadingMoreRef.current = true;
+    s.setLoadingMoreState(true);
+    s.setErrorState(null);
+
+    try {
+      const pageData = await fetchPaginatedItems(section, s.cursorRef.current, requestId);
+      if (requestId === s.reqRef.current && pageData) {
+        s.setItemsState((prev) => {
+          const seen = new Set(prev.map((r) => r._id));
+          const merged = [...prev];
+          for (const row of pageData.items) {
+            if (!seen.has(row._id)) {
+              seen.add(row._id);
+              merged.push(row);
+            }
+          }
+          return merged;
+        });
+        s.setTotalState(pageData.total);
+        s.cursorRef.current = pageData.nextCursor;
+        s.hasMoreRef.current = Boolean(pageData.hasMore);
+        s.setHasMoreState(Boolean(pageData.hasMore));
+      }
+    } catch (err) {
+      if (requestId === s.reqRef.current && err.name !== 'AbortError' && err.code !== 'ECONNABORTED') {
+        s.setErrorState(err.message || `Failed to load more ${section} items`);
+      }
+    } finally {
+      if (requestId === s.reqRef.current) {
+        s.loadingMoreRef.current = false;
+        s.setLoadingMoreState(false);
+      }
+    }
+  }, [getSectionRefs, fetchPaginatedItems]);
 
   const retryLoad = useCallback((section) => {
-    loadNextPage(section);
-  }, [loadNextPage]);
+    const s = getSectionRefs(section);
+    if (s.cursorRef.current && s.hasMoreRef.current) {
+      loadSectionMore(section);
+    } else {
+      loadSectionInitial(section);
+    }
+  }, [getSectionRefs, loadSectionInitial, loadSectionMore]);
 
   const handleDispatchRemark = async (row) => {
     if (!row.docId || !row.itemId) {
@@ -655,73 +654,82 @@ export default function CompanySummary({ stockPosition = {} }) {
     }
   };
 
-  // ========== IntersectionObserver Setup ==========
-
-  useEffect(() => {
-    const observerOptions = {
-      root: null,
-      rootMargin: '600px',
-      threshold: 0.01
-    };
-
-    const incomingObserver = new IntersectionObserver((entries) => {
-      if (entries[0].isIntersecting && incomingHasMore && !incomingLoading) {
-        loadNextPage('incoming');
-      }
-    }, observerOptions);
-
-    const dispatchObserver = new IntersectionObserver((entries) => {
-      if (entries[0].isIntersecting && dispatchHasMore && !dispatchLoading) {
-        loadNextPage('dispatch');
-      }
-    }, observerOptions);
-
-    const packingObserver = new IntersectionObserver((entries) => {
-      if (entries[0].isIntersecting && packingHasMore && !packingLoading) {
-        loadNextPage('packing');
-      }
-    }, observerOptions);
-
-    if (incomingSentinelRef.current) {
-      incomingObserver.observe(incomingSentinelRef.current);
-    }
-    if (dispatchSentinelRef.current) {
-      dispatchObserver.observe(dispatchSentinelRef.current);
-    }
-    if (packingSentinelRef.current) {
-      packingObserver.observe(packingSentinelRef.current);
-    }
-
-    return () => {
-      incomingObserver.disconnect();
-      dispatchObserver.disconnect();
-      packingObserver.disconnect();
-    };
-  }, [incomingHasMore, incomingLoading, dispatchHasMore, dispatchLoading, packingHasMore, packingLoading, loadNextPage]);
-
-  // ========== Load sections when bottle detail changes ==========
+  // ========== Reset & reload first 10 rows on filter / bottle / company / FY change ==========
+  const filterKey = `${companyId}|${selectedBottleId}|${fromDate}|${toDate}|${searchFilter}|${financialYear}`;
 
   useEffect(() => {
     if (!selectedBottleId || selectedBottleId === 'all') return;
-
-    loadSectionStart('incoming');
-    loadSectionStart('dispatch');
+    loadSectionInitial('incoming');
+    loadSectionInitial('dispatch');
     if (isShreno) {
-      loadSectionStart('packing');
+      loadSectionInitial('packing');
     }
-  }, [selectedBottleId, loadSectionStart, isShreno]);
+  }, [filterKey, selectedBottleId, isShreno, loadSectionInitial]);
 
-  // ========== Reload sections on filter change ==========
-
+  // Attach IntersectionObserver (root = scroll box) + scroll listener for each section
   useEffect(() => {
     if (!selectedBottleId || selectedBottleId === 'all') return;
+    const sections = isShreno ? ['incoming', 'dispatch', 'packing'] : ['incoming', 'dispatch'];
+    const cleanups = [];
 
-    loadSectionStart('incoming');
-    loadSectionStart('dispatch');
-    if (isShreno) {
-      loadSectionStart('packing');
+    sections.forEach((section) => {
+      const s = getSectionRefs(section);
+      const rootEl = s.scrollRef.current;
+      const sentinelEl = s.sentinelRef.current;
+      if (!rootEl) return;
+
+      const onScroll = () => {
+        if (rootEl.scrollTop + rootEl.clientHeight >= rootEl.scrollHeight - 80) {
+          loadSectionMore(section);
+        }
+      };
+      rootEl.addEventListener('scroll', onScroll, { passive: true });
+      cleanups.push(() => rootEl.removeEventListener('scroll', onScroll));
+
+      if (sentinelEl && typeof IntersectionObserver !== 'undefined') {
+        const observer = new IntersectionObserver(
+          (entries) => {
+            if (entries.some((e) => e.isIntersecting)) {
+              loadSectionMore(section);
+            }
+          },
+          { root: rootEl, rootMargin: '80px', threshold: 0 }
+        );
+        observer.observe(sentinelEl);
+        cleanups.push(() => observer.disconnect());
+      }
+    });
+
+    return () => cleanups.forEach((fn) => fn());
+  }, [selectedBottleId, isShreno, getSectionRefs, loadSectionMore]);
+
+  // Auto-fill when loaded rows are too short to fill the scroll box
+  useEffect(() => {
+    if (!incomingLoading && !incomingLoadingMore && incomingHasMore && incomingScrollRef.current) {
+      const el = incomingScrollRef.current;
+      if (el.scrollHeight <= el.clientHeight + 20) {
+        loadSectionMore('incoming');
+      }
     }
-  }, [fromDate, toDate, searchFilter, loadSectionStart, isShreno, selectedBottleId, financialYear]);
+  }, [incomingItems, incomingHasMore, incomingLoading, incomingLoadingMore, loadSectionMore]);
+
+  useEffect(() => {
+    if (!dispatchLoading && !dispatchLoadingMore && dispatchHasMore && dispatchScrollRef.current) {
+      const el = dispatchScrollRef.current;
+      if (el.scrollHeight <= el.clientHeight + 20) {
+        loadSectionMore('dispatch');
+      }
+    }
+  }, [dispatchItems, dispatchHasMore, dispatchLoading, dispatchLoadingMore, loadSectionMore]);
+
+  useEffect(() => {
+    if (isShreno && !packingLoading && !packingLoadingMore && packingHasMore && packingScrollRef.current) {
+      const el = packingScrollRef.current;
+      if (el.scrollHeight <= el.clientHeight + 20) {
+        loadSectionMore('packing');
+      }
+    }
+  }, [isShreno, packingItems, packingHasMore, packingLoading, packingLoadingMore, loadSectionMore]);
 
   // ========== Fetch Live Stock for selected bottle (PLAIN coating shade) ==========
 
@@ -733,24 +741,16 @@ export default function CompanySummary({ stockPosition = {} }) {
       setLiveStockLoading(true);
       setLiveStockTotals(null);
       try {
-        const res = await api.get('/lacquer-plan/paginated', {
+        const res = await api.get('/summary/live-stock', {
           params: {
             companyId,
-            bottleId: selectedBottleId,
-            pagination: false,
-            limit: 1
+            bottleId: selectedBottleId
           }
         });
         if (isMounted) {
-          const items = Array.isArray(res.data?.data?.items) ? res.data.data.items : [];
-          const latestPlan = items[0];
-          
-          if (latestPlan) {
-            const totalAvailable = Number(latestPlan.plainStock) || 0;
-            const bottlePerBox = Number(latestPlan?.boxQty) || 1;
-            const availableBoxes = bottlePerBox > 0
-              ? Math.max(0, Math.floor(totalAvailable / bottlePerBox))
-              : 0;
+          if (res.data?.success && res.data?.data) {
+            const totalAvailable = Number(res.data.data.totalAvailable) || 0;
+            const availableBoxes = Number(res.data.data.availableBoxes) || 0;
             setLiveStockTotals({ totalAvailable, availableBoxes });
           } else {
             setLiveStockTotals(null);
@@ -1254,7 +1254,7 @@ export default function CompanySummary({ stockPosition = {} }) {
               </div>
               <div className="kpi-subtext">
                 {formatNum(incomingTotals?.totalBoxes || 0)} {labels.boxes} (
-                {formatNum(incomingItems.length)} {labels.records} loaded)
+                {formatNum(incomingTotals?.recordCount ?? incomingTotal)} {labels.records})
               </div>
             </div>
 
@@ -1265,7 +1265,7 @@ export default function CompanySummary({ stockPosition = {} }) {
               </div>
               <div className="kpi-subtext">
                 {formatNum(dispatchTotals?.totalBoxes || 0)} {labels.boxes} (
-                {formatNum(dispatchItems.length)} {labels.records} loaded)
+                {formatNum(dispatchTotals?.recordCount ?? dispatchTotal)} {labels.records})
               </div>
             </div>
 
@@ -1305,7 +1305,7 @@ export default function CompanySummary({ stockPosition = {} }) {
                   {formatNum(packingTotals?.totalQty || 0)}
                 </div>
                 <div className="kpi-subtext">
-                  {formatNum(packingItems.length)} {labels.records} loaded
+                  {formatNum(packingTotals?.recordCount ?? packingTotal)} {labels.records}
                 </div>
               </div>
             )}
@@ -1324,7 +1324,7 @@ export default function CompanySummary({ stockPosition = {} }) {
                 </span>
               </div>
 
-              <div className="summary-table-scroll incoming-table-scroll">
+              <div ref={incomingScrollRef} className="summary-table-scroll incoming-table-scroll">
                 <table className="summary-table">
                   <thead>
                     <tr>
@@ -1345,10 +1345,14 @@ export default function CompanySummary({ stockPosition = {} }) {
                     </tr>
                   </thead>
                   <tbody>
-                    {incomingItems.map((row, idx) => (
+                    {(() => {
+                      let srCounter = 0;
+                      return incomingItems.map((row) => {
+                        const srDisplay = row.isOldStock ? "—" : ++srCounter;
+                        return (
                       <tr key={row._id} style={row.isOldStock ? { backgroundColor: '#f8fafc' } : undefined}>
                         <td className="text-muted fw-semibold">
-                          {row.isOldStock ? "—" : idx + 1}
+                          {srDisplay}
                         </td>
                         <td className="fw-500 text-dark">
                           {row.bottleName || row.plainBottleName || '-'}
@@ -1365,7 +1369,7 @@ export default function CompanySummary({ stockPosition = {} }) {
                             <td className="num-col">{row.poOrderQty ? formatNum(row.poOrderQty) : '-'}</td>
                           </>
                         )}
-                        <td>{formatDate(row.date)}</td>
+                        <td>{(row.isOldStock || /^\s*old\s*stock\s*$/i.test(String(row.challanNo || row.deliveryNumber || ''))) ? '' : formatDate(row.date)}</td>
                         <td className="fw-bold text-dark">{row.challanNo}{row.isImported && <span className="badge bg-secondary-subtle text-secondary border ms-1" style={{ fontSize: 10 }}>Imported</span>}</td>
                         <td className="num-col">{formatNum(row.box)}</td>
                         <td className="num-col text-muted">{formatNum(row.qty)}</td>
@@ -1373,7 +1377,9 @@ export default function CompanySummary({ stockPosition = {} }) {
                           {formatNum(row.totalQty)}
                         </td>
                       </tr>
-                    ))}
+                        );
+                      });
+                    })()}
                     {incomingLoading && (
                       <tr>
                         <td colSpan={isShreno ? 10 : 7} className="py-3 text-center">
@@ -1393,10 +1399,10 @@ export default function CompanySummary({ stockPosition = {} }) {
                         </td>
                       </tr>
                     )}
-                    {!incomingHasMore && incomingItems.length > 0 && (
+                    {!incomingLoading && incomingItems.length === 0 && !incomingError && (
                       <tr>
-                        <td colSpan={isShreno ? 10 : 7} className="py-2 text-center text-muted small">
-                          No more records
+                        <td colSpan={isShreno ? 10 : 7} className="py-3 text-center text-muted small">
+                          {labels.noRecords}
                         </td>
                       </tr>
                     )}
@@ -1416,8 +1422,19 @@ export default function CompanySummary({ stockPosition = {} }) {
                     </tfoot>
                   )}
                 </table>
+                {incomingLoadingMore && (
+                  <div className="py-2 text-center text-muted small">
+                    <span className="spinner-border spinner-border-sm text-success me-2" />
+                    Loading more records...
+                  </div>
+                )}
+                {!incomingLoading && !incomingLoadingMore && !incomingHasMore && incomingItems.length > 0 && (
+                  <div className="py-2 text-center text-muted small">
+                    No more records
+                  </div>
+                )}
+                <div ref={incomingSentinelRef} style={{ height: 1, width: '100%' }} />
               </div>
-              <div ref={incomingSentinelRef} style={{ height: '1px' }} />
             </div>
 
             {/* DISPATCH BLOCK */}
@@ -1432,7 +1449,7 @@ export default function CompanySummary({ stockPosition = {} }) {
                 </span>
               </div>
 
-              <div className={`summary-table-scroll dispatch-table-scroll${isShreno ? ' shreno-dispatch-table-scroll' : ''}`}>
+              <div ref={dispatchScrollRef} className={`summary-table-scroll dispatch-table-scroll${isShreno ? ' shreno-dispatch-table-scroll' : ''}`}>
                 <table className="summary-table">
                   <thead>
                     <tr>
@@ -1528,10 +1545,10 @@ export default function CompanySummary({ stockPosition = {} }) {
                         </td>
                       </tr>
                     )}
-                    {!dispatchHasMore && dispatchItems.length > 0 && (
+                    {!dispatchLoading && dispatchItems.length === 0 && !dispatchError && (
                       <tr>
-                        <td colSpan={isShreno ? 9 : 11} className="py-2 text-center text-muted small">
-                          No more records
+                        <td colSpan={isShreno ? 9 : 11} className="py-3 text-center text-muted small">
+                          {labels.noRecords}
                         </td>
                       </tr>
                     )}
@@ -1552,8 +1569,19 @@ export default function CompanySummary({ stockPosition = {} }) {
                     </tfoot>
                   )}
                 </table>
+                {dispatchLoadingMore && (
+                  <div className="py-2 text-center text-muted small">
+                    <span className="spinner-border spinner-border-sm text-indigo me-2" />
+                    Loading more records...
+                  </div>
+                )}
+                {!dispatchLoading && !dispatchLoadingMore && !dispatchHasMore && dispatchItems.length > 0 && (
+                  <div className="py-2 text-center text-muted small">
+                    No more records
+                  </div>
+                )}
+                <div ref={dispatchSentinelRef} style={{ height: 1, width: '100%' }} />
               </div>
-              <div ref={dispatchSentinelRef} style={{ height: '1px' }} />
             </div>
 
             {/* PACKING MATERIAL BLOCK (SHRENO ONLY) */}
@@ -1569,7 +1597,7 @@ export default function CompanySummary({ stockPosition = {} }) {
                   </span>
                 </div>
 
-                <div className="summary-table-scroll packing-table-scroll">
+                <div ref={packingScrollRef} className="summary-table-scroll packing-table-scroll">
                   <table className="summary-table">
                     <thead>
                       <tr>
@@ -1582,7 +1610,7 @@ export default function CompanySummary({ stockPosition = {} }) {
                     <tbody>
                       {packingItems.map((row) => (
                         <tr key={row._id}>
-                          <td>{formatDate(row.date)}</td>
+                          <td>{(row.isOldStock || /^\s*old\s*stock\s*$/i.test(String(row.challanNo || row.deliveryNumber || ''))) ? '' : formatDate(row.date)}</td>
                           <td>{row.itemType}</td>
                           <td>{row.configuration}</td>
                           <td className="num-col bold-num text-warning-emphasis">
@@ -1609,10 +1637,10 @@ export default function CompanySummary({ stockPosition = {} }) {
                           </td>
                         </tr>
                       )}
-                      {!packingHasMore && packingItems.length > 0 && (
+                      {!packingLoading && packingItems.length === 0 && !packingError && (
                         <tr>
-                          <td colSpan={4} className="py-2 text-center text-muted small">
-                            No more records
+                          <td colSpan={4} className="py-3 text-center text-muted small">
+                            {labels.noRecords}
                           </td>
                         </tr>
                       )}
@@ -1628,8 +1656,19 @@ export default function CompanySummary({ stockPosition = {} }) {
                       </tfoot>
                     )}
                   </table>
+                  {packingLoadingMore && (
+                    <div className="py-2 text-center text-muted small">
+                      <span className="spinner-border spinner-border-sm text-warning me-2" />
+                      Loading more records...
+                    </div>
+                  )}
+                  {!packingLoading && !packingLoadingMore && !packingHasMore && packingItems.length > 0 && (
+                    <div className="py-2 text-center text-muted small">
+                      No more records
+                    </div>
+                  )}
+                  <div ref={packingSentinelRef} style={{ height: 1, width: '100%' }} />
                 </div>
-                <div ref={packingSentinelRef} style={{ height: '1px' }} />
               </div>
             )}
           </div>

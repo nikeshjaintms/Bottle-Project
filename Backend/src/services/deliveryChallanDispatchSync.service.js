@@ -98,18 +98,6 @@ async function syncChallanToDispatch(challanDocOrId) {
     const items = [];
 
     for (const it of dc.items || []) {
-      const bottleDoc = it.bottleId
-        ? allBottles.find((b) => String(b._id) === String(it.bottleId))
-        : resolveBottleFromTitle(it.title, allBottles);
-      const bottleId = bottleDoc ? bottleDoc._id : (it.bottleId || null);
-      const plainName = bottleDoc
-        ? bottleDoc.plainBottleName || bottleDoc.bottleName
-        : it.bottleName || it.title || "Unmapped";
-
-      if (plainName && plainName !== "Unmapped") {
-        plainBottleKeysSet.add(plainName.trim().toUpperCase());
-      }
-
       let matchedVariant = null;
       if (it.variantId) {
         matchedVariant = allVariants.find(
@@ -123,6 +111,55 @@ async function syncChallanToDispatch(challanDocOrId) {
           if (vName.length < 3) return false;
           return descUpper.includes(vName);
         });
+      }
+      const coatingShade = extractCoatingShade(it.description);
+
+      if (Array.isArray(it.bottleLines) && it.bottleLines.length > 0) {
+        for (const bl of it.bottleLines) {
+          const blBoxes = Number(bl.boxes) || 0;
+          const blLoose = Number(bl.loose) || 0;
+          const blUnit = Number(bl.bottlePerBox) || 1;
+          const blQty = Number(bl.qty) || (blBoxes * blUnit + blLoose);
+          if (blQty <= 0 && blBoxes <= 0 && blLoose <= 0) continue;
+          const bDoc = bl.bottleId
+            ? allBottles.find((b) => String(b._id) === String(bl.bottleId))
+            : resolveBottleFromTitle(bl.bottleName, allBottles);
+          const bId = bDoc ? bDoc._id : (bl.bottleId || null);
+          const pName = bDoc ? (bDoc.plainBottleName || bDoc.bottleName) : (bl.bottleName || it.title || "Unmapped");
+          if (pName && pName !== "Unmapped") {
+            plainBottleKeysSet.add(pName.trim().toUpperCase());
+          }
+          const bCount = blBoxes + (blLoose > 0 ? 1 : 0);
+          items.push({
+            bottleId: bId || null,
+            coatingShade: coatingShade || null,
+            printingTypeId: null,
+            detectedTextColor: matchedVariant?.detectedTextColor || "Not Detected",
+            variantId: matchedVariant ? matchedVariant._id : null,
+            productName: pName,
+            printing: it.description || null,
+            box: bCount,
+            qty: blUnit,
+            totalQty: blQty,
+            planId: it.planId || null,
+            planType: it.planType || null,
+            boxes: blBoxes,
+            loose: blLoose,
+          });
+        }
+        continue;
+      }
+
+      const bottleDoc = it.bottleId
+        ? allBottles.find((b) => String(b._id) === String(it.bottleId))
+        : resolveBottleFromTitle(it.title, allBottles);
+      const bottleId = bottleDoc ? bottleDoc._id : (it.bottleId || null);
+      const plainName = bottleDoc
+        ? bottleDoc.plainBottleName || bottleDoc.bottleName
+        : it.bottleName || it.title || "Unmapped";
+
+      if (plainName && plainName !== "Unmapped") {
+        plainBottleKeysSet.add(plainName.trim().toUpperCase());
       }
 
       const looseQty = Number(it.loose) || 0;
@@ -139,7 +176,6 @@ async function syncChallanToDispatch(challanDocOrId) {
       }
       const unit = Number(it.unit) || 1;
       const total = Number(it.total) || (Number(it.boxes) * unit + looseQty) || (boxCount * unit);
-      const coatingShade = extractCoatingShade(it.description);
 
       items.push({
         bottleId: bottleId || null,

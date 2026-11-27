@@ -557,8 +557,64 @@ function parseChallanData(ocrResult, companies, bottlePerBoxes) {
   const foundNames = new Set();
 
   let deliveryNumber = "";
+  let vehicleNo = "";
   let documentDate = "";
   let billToName = ""; // Will be assigned by our new company matcher
+
+  // Extract Vehicle Number from labelled lines or standard Indian registration plate pattern (AA 00 AA 0000 / AA00AA0000)
+  const extractVehicleNumberFromText = (rowLines, textBlob) => {
+    const labelRx = /(?:vehicle\s*(?:reg\.?\s*)?(?:no\.?|number|#)?|veh\.?\s*(?:no\.?|number|#)?|truck\s*(?:no\.?|number|#)?|lorry\s*(?:no\.?|number|#)?|gadi\s*(?:no\.?|number|#)?)/i;
+    const plateLabeledRx = /\b([A-Z]{2}[\s-]*\d{1,2}[\s-]*[A-Z]{1,3}[\s-]*\d{3,4})\b/;
+    const plateStrictRx = /\b([A-Z]{2}[\s-]?\d{2}[\s-]?[A-Z]{1,3}[\s-]?\d{4})\b/;
+    const invalidSeries = /^(?:ML|GM|KG|RS|NO|DT|PO|GST|PAN|TIN)$/i;
+    const normalizeExtractedPlate = (raw) => String(raw || '').replace(/\s+/g, ' ').trim().toUpperCase();
+
+    for (let idx = 0; idx < rowLines.length; idx++) {
+      const line = rowLines[idx] || '';
+      const labelMatch = line.match(labelRx);
+      if (!labelMatch) continue;
+      const afterLabel = line.slice(labelMatch.index + labelMatch[0].length)
+        .replace(/^[\s.:=#-]+/, '')
+        .split(/\b(?:date|dated|lr\s*no|transporter|transport|e-?way|destination|invoice|challan|delivery)\b/i)[0]
+        .trim()
+        .toUpperCase();
+
+      const plateOnSameLine = afterLabel.match(plateLabeledRx);
+      if (plateOnSameLine) {
+        return normalizeExtractedPlate(plateOnSameLine[1]);
+      }
+
+      // Check fallback token immediately after label (if alphanumeric registration like GJ01AB1234 or GJ 01 AB 1234)
+      const genericAfter = afterLabel.match(/^([A-Z]{2}[A-Z0-9\s-]{4,13}\d{2,4})\b/);
+      if (genericAfter && !/^(?:NA|NONE|NIL)$/i.test(genericAfter[1].trim())) {
+        return normalizeExtractedPlate(genericAfter[1]);
+      }
+
+      // If label sits alone on this line (e.g. Motor Vehicle No.), check next row
+      if (idx + 1 < rowLines.length) {
+        const nextUpper = String(rowLines[idx + 1] || '').trim().toUpperCase();
+        const plateOnNextLine = nextUpper.match(plateLabeledRx);
+        if (plateOnNextLine) {
+          return normalizeExtractedPlate(plateOnNextLine[1]);
+        }
+      }
+    }
+
+    // Fallback: standalone Indian registration pattern (AA 00 AA 0000 / AA00AA0000) anywhere in text
+    const allUpper = String(textBlob || '').toUpperCase();
+    const globalPlateRx = new RegExp(plateStrictRx.source, 'g');
+    let m;
+    while ((m = globalPlateRx.exec(allUpper)) !== null) {
+      const candidate = normalizeExtractedPlate(m[1]);
+      const seriesMatch = candidate.match(/^[A-Z]{2}[\s-]?\d{2}[\s-]?([A-Z]{1,3})[\s-]?\d{4}$/);
+      if (seriesMatch && !invalidSeries.test(seriesMatch[1])) {
+        return candidate;
+      }
+    }
+    return "";
+  };
+
+  vehicleNo = extractVehicleNumberFromText(rowStrings, fullText);
 
   // Extract Delivery / Challan / Invoice number using priority order
   const isInvalidDocNum = (s) => !s || s.length > 25 || /^[a-f0-9]{24,}$/i.test(s) || /^(tax|invoice|gst|delivery|ack)/i.test(s);
@@ -1357,6 +1413,7 @@ function parseChallanData(ocrResult, companies, bottlePerBoxes) {
 
   return {
     deliveryNumber,
+    vehicleNo: vehicleNo || null,
     documentDate,
     billToId: matchedCompanyId,
     billToName,

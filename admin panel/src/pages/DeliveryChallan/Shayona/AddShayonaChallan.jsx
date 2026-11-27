@@ -1,19 +1,23 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { useNavigate, Link } from 'react-router-dom';
 import { useDispatch, useSelector } from 'react-redux';
 import {
   createDeliveryChallan,
-  fetchNextChallanNo,
 } from '../../../redux/slices/deliveryChallanSlice';
 import { fetchCompanies } from '../../../redux/slices/companySlice';
 import API from '../../../services/api';
 import Swal from 'sweetalert2';
 import ChallanProductSelector from '../ChallanProductSelector';
+import BottleSubRowsEditor from '../BottleSubRowsEditor';
 import {
   setChallanVariantLine,
   withTrailingEmptyVariantLine,
   getEffectiveLineAvailability,
   capChallanLineQuantity,
+  buildBottleLinesFromAvailability,
+  updateBottleSubRow,
+  serializeBottleLinesForPayload,
+  getChallanAvailabilityError,
 } from '../challanVariantLines';
 
 async function submitChallanWithMaterialCodeConfirmation({ payload, submit, onReject }) {
@@ -49,10 +53,11 @@ export default function AddShayonaChallan() {
   const dispatch = useDispatch();
 
   const { companies = [] } = useSelector((state) => state.companies);
-  const { nextNo = '806', loading } = useSelector((state) => state.deliveryChallans);
+  const { loading } = useSelector((state) => state.deliveryChallans);
 
   // Form states
   const [challanNo, setChallanNo] = useState('');
+  const hasEditedChallanNoRef = useRef(false);
   const [challanDate, setChallanDate] = useState(new Date().toISOString().split('T')[0]);
   const [challanTime, setChallanTime] = useState(
     new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: true })
@@ -139,7 +144,15 @@ export default function AddShayonaChallan() {
 
   useEffect(() => {
     dispatch(fetchCompanies({ pagination: 'false' }));
-    dispatch(fetchNextChallanNo('shayoona'));
+
+    let cancelled = false;
+    API.get('/delivery-challan/next-no', { params: { challanType: 'shayoona' } })
+      .then((res) => {
+        if (!cancelled && !hasEditedChallanNoRef.current) {
+          setChallanNo(res.data?.nextNo ?? '');
+        }
+      })
+      .catch((err) => console.error('Failed to load next challan number:', err));
 
     // Fetch BottlePerBox master for automatic Unit (Pcs per Box) mapping
     API.get('/bottle-per-box', { params: { pagination: 'false' } })
@@ -149,14 +162,11 @@ export default function AddShayonaChallan() {
         }
       })
       .catch((err) => console.error('Failed to load BottlePerBox master:', err));
-  }, [dispatch]);
 
-  // Set default challan number
-  useEffect(() => {
-    if (nextNo && !challanNo) {
-      setChallanNo(nextNo);
-    }
-  }, [nextNo]);
+    return () => {
+      cancelled = true;
+    };
+  }, [dispatch]);
 
   // Fetch addresses and bottle specs when company changes
   const handleCompanyChange = async (selectedId) => {
@@ -365,6 +375,7 @@ export default function AddShayonaChallan() {
           targetLine.availableBoxes = d.availableBoxes;
           targetLine.availableLoose = d.availableLoose;
           targetLine.bottleName = d.bottleName || bottleName;
+          targetLine.bottleLines = buildBottleLinesFromAvailability(d.bottleLines, targetLine.bottleLines) || undefined;
           if (d.bottlePerBox && (!targetLine.unit || targetLine.unit === 1)) {
             targetLine.unit = d.bottlePerBox;
           }
@@ -569,6 +580,23 @@ export default function AddShayonaChallan() {
     const bpb = Number(selectedBottle.bottlePerBox) || 1;
     const titleKey = selectedBottle.bottleName || selectedPlan.productDescription || '';
     const desc = `${selectedBottle.bottleName || ''} - ${selectedPlan.coatingShade || ''} ${selectedPlan.variantName || selectedPlan.printingToBeDone || ''}`.replace(/^[\s-]+|[\s-]+$/g, '');
+    const readyBottles = (selectedPlan.bottles || []).filter(
+      (b) => (Number(b.availBoxes) || 0) > 0 || (Number(b.availLoose) || 0) > 0 || (Number(b.availablePieces) || 0) > 0
+    );
+    const initialBottleLines = readyBottles.length > 1
+      ? readyBottles.map((b) => ({
+          bottleId: b.bottleId || null,
+          bottleName: b.bottleName || '',
+          availableBoxes: Number(b.availBoxes) || 0,
+          availableLoose: Number(b.availLoose) || 0,
+          availablePieces: Number(b.availablePieces) || 0,
+          bottlePerBox: Number(b.bottlePerBox) || 1,
+          fullBox: '',
+          looseQty: '',
+          qty: 0,
+          box: '',
+        }))
+      : undefined;
 
     setSpecGroups((prev) => [
       ...prev.filter(g => g.variantLines.some(vl => vl.description || vl.planId)),
@@ -599,6 +627,7 @@ export default function AddShayonaChallan() {
             availablePieces: selectedBottle.availablePieces,
             availableBoxes: selectedBottle.availBoxes,
             availableLoose: selectedBottle.availLoose,
+            bottleLines: initialBottleLines,
           },
         ],
       },
@@ -676,6 +705,7 @@ export default function AddShayonaChallan() {
             unit: Number(vl.unit) || 1,
             total: Number(vl.total) || 0,
             remarks: vl.remarks || '',
+            ...(serializeBottleLinesForPayload(vl) ? { bottleLines: serializeBottleLinesForPayload(vl) } : {}),
           });
         }
       });
@@ -683,6 +713,11 @@ export default function AddShayonaChallan() {
 
     if (payloadItems.length === 0) {
       return Swal.fire('Error', 'Please add at least one item description', 'warning');
+    }
+
+    const availErr = getChallanAvailabilityError(specGroups);
+    if (availErr) {
+      return Swal.fire('Stock Limit Exceeded', availErr, 'warning');
     }
 
     const payload = {
@@ -841,7 +876,10 @@ export default function AddShayonaChallan() {
                   type="text"
                   className="form-control custom-input-field font-monospace fw-bold"
                   value={challanNo}
-                  onChange={(e) => setChallanNo(e.target.value)}
+                  onChange={(e) => {
+                    hasEditedChallanNoRef.current = true;
+                    setChallanNo(e.target.value);
+                  }}
                   placeholder="e.g. 806"
                   required
                   style={{ borderRadius: 12 }}
@@ -1380,6 +1418,15 @@ export default function AddShayonaChallan() {
                         {/* Box Details (Multiple based on variant) */}
                         <td>
                           <div className="d-flex flex-column gap-1">
+                            {Array.isArray(line.bottleLines) && line.bottleLines.length > 1 ? (
+                              <BottleSubRowsEditor
+                                bottleLines={line.bottleLines}
+                                onChange={(subIdx, field, val) =>
+                                  setSpecGroups((prev) => updateBottleSubRow(prev, gIdx, lIdx, subIdx, field, val))
+                                }
+                              />
+                            ) : (
+                              <>
                             <div className="d-flex gap-1 align-items-center">
                               <input
                                 type="number"
@@ -1425,6 +1472,8 @@ export default function AddShayonaChallan() {
                                 </>
                               );
                             })()}
+                              </>
+                            )}
                             {line.box && (
                               <div
                                 className="font-monospace text-primary fw-bold text-center"
@@ -1445,7 +1494,7 @@ export default function AddShayonaChallan() {
                               value={line.unit}
                               onChange={(e) => handleGroupUnitChange(gIdx, e.target.value)}
                               title="BottlePerBox for this plain bottle group"
-                              required
+                              required={Boolean(group.plainBottle || line.description)}
                               style={{ height: 38, fontSize: 13, borderRadius: 8 }}
                             />
                           </td>
@@ -1533,7 +1582,7 @@ export default function AddShayonaChallan() {
               <button
                 type="submit"
                 className="btn-accent px-5 py-3 flex-grow-1"
-                disabled={loading || hasLineAvailabilityError}
+                disabled={loading}
               >
                 {loading ? (
                   <>

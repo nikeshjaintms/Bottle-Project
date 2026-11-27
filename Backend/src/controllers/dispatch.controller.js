@@ -1,6 +1,7 @@
 const Dispatch = require("../models/Dispatch");
 const Company = require("../models/Company");
 const BottlePerBox = require("../models/BottlePerBox");
+const BottleSpec = require("../models/Bottlespecs");
 const Variant = require("../models/Variant");
 const PrintingType = require("../models/PrintingType");
 const mongoose = require("mongoose");
@@ -18,46 +19,54 @@ exports.getBottleOptions = async (req, res) => {
     const comp = await db.collection('companies').findOne({ _id: new mongoose.Types.ObjectId(companyId) });
     const isShreno = comp && /shreno/i.test(comp.name);
 
-    // Aggregate bottles that actually have entries in this company
-    const rawOptions = await db.collection('dispatches').aggregate([
-      {
-        $match: {
-          companyId: new mongoose.Types.ObjectId(companyId),
-          isDeleted: false,
-                    plainBottleKeys: { $exists: true, $ne: [] }
-        }
-      },
-      { $unwind: "$plainBottleKeys" },
-      {
-        $match: {
-          plainBottleKeys: { $ne: null, $ne: "" }
-        }
-      },
-      {
-        $group: {
-          _id: { docId: "$_id", bottle: "$plainBottleKeys" }
-        }
-      },
-      {
-        $group: {
-          _id: "$_id.bottle",
-          count: { $sum: 1 }
-        }
-      }
-    ]).toArray();
+    const [allDispatches, masterBottles, allSpecs] = await Promise.all([
+      db.collection('dispatches').find({
+        companyId: new mongoose.Types.ObjectId(companyId),
+        isDeleted: false
+      }).project({ plainBottleKeys: 1, items: 1 }).toArray(),
+      db.collection('bottleperboxes')
+        .find({ isDeleted: { $ne: true } })
+        .project({ plainBottleName: 1, bottleName: 1 })
+        .toArray(),
+      db.collection('bottlespecs')
+        .find({ isDeleted: { $ne: true } })
+        .project({ bottleName: 1 })
+        .toArray()
+    ]);
+
+    const bpbById = new Map(masterBottles.map(b => [String(b._id), normalizeBottleName(b.plainBottleName || b.bottleName)]));
+    const specById = new Map(allSpecs.map(s => [String(s._id), normalizeBottleName(s.bottleName)]));
 
     const optionsMap = new Map();
-    rawOptions.forEach(r => {
-      if (r.count > 0) optionsMap.set(r._id, r.count);
-    });
+    let unmappedCount = 0;
+
+    for (const d of allDispatches) {
+      const docBottles = new Set();
+      if (Array.isArray(d.plainBottleKeys) && d.plainBottleKeys.length > 0) {
+        d.plainBottleKeys.forEach(k => {
+          const norm = normalizeBottleName(k);
+          if (norm) docBottles.add(norm);
+        });
+      }
+      if (docBottles.size === 0 && Array.isArray(d.items)) {
+        for (const it of d.items) {
+          const bIdStr = it?.bottleId ? String(it.bottleId) : '';
+          const resolved = (bIdStr && (bpbById.get(bIdStr) || specById.get(bIdStr)))
+            || normalizeBottleName(it?.plainBottleName || it?.productName);
+          if (resolved) docBottles.add(resolved);
+        }
+      }
+      if (docBottles.size === 0) {
+        unmappedCount += 1;
+      } else {
+        docBottles.forEach(name => {
+          optionsMap.set(name, (optionsMap.get(name) || 0) + 1);
+        });
+      }
+    }
 
     // The bottle dropdown for SHRENO shows the plain bottles that have SHRENO lines plus the full master (zero-count allowed)
     if (isShreno) {
-      const masterBottles = await db.collection('bottleperboxes')
-        .find({ isDeleted: { $ne: true } })
-        .project({ plainBottleName: 1, bottleName: 1 })
-        .toArray();
-
       masterBottles.forEach(b => {
         const name = normalizeBottleName(b.plainBottleName || b.bottleName);
         if (name && !optionsMap.has(name)) {
@@ -72,16 +81,6 @@ exports.getBottleOptions = async (req, res) => {
       .sort((a, b) =>
         a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' })
       );
-
-    // Unmapped count: entries with empty or missing plainBottleKeys
-    const unmappedCount = await db.collection('dispatches').countDocuments({
-      companyId: new mongoose.Types.ObjectId(companyId),
-      isDeleted: false,
-      $or: [
-        { plainBottleKeys: { $exists: false } },
-        { plainBottleKeys: [] }
-      ]
-    });
 
     res.json({ data: options, unmappedCount });
   } catch (err) {
@@ -188,7 +187,17 @@ exports.getAllDispatch = async (req, res) => {
       const dateRange = {};
       if (effectiveFrom) dateRange.$gte = effectiveFrom;
       if (effectiveTo) dateRange.$lte = effectiveTo;
-      andClauses.push({ dispatchDate: dateRange });
+      if (!dateFrom && !dateTo) {
+        andClauses.push({
+          $or: [
+            { dispatchDate: dateRange },
+            { dispatchDate: null },
+            { dispatchDate: { $exists: false } }
+          ]
+        });
+      } else {
+        andClauses.push({ dispatchDate: dateRange });
+      }
     }
 
     let connectedInfo = null;
@@ -203,16 +212,32 @@ exports.getAllDispatch = async (req, res) => {
       } else {
         connectedInfo = await getConnectedBottleInfo(companyId, plainBottleName);
         if (connectedInfo && connectedInfo.bottleIds && connectedInfo.bottleIds.length > 0) {
+          const matchingSpecs = await BottleSpec.find({
+            bottleName: { $in: connectedInfo.bottleNames },
+            isDeleted: { $ne: true }
+          }).select('_id').lean();
+          const allMatchIds = [...connectedInfo.bottleIds, ...matchingSpecs.map(s => s._id)];
           andClauses.push({
             $or: [
               { plainBottleKeys: { $in: connectedInfo.normalizedNames } },
-              { "items.bottleId": { $in: connectedInfo.bottleIds } },
-              { "items.plainBottleName": { $in: connectedInfo.bottleNames } }
+              { "items.bottleId": { $in: allMatchIds } },
+              { "items.plainBottleName": { $in: connectedInfo.bottleNames } },
+              { "items.productName": { $in: connectedInfo.bottleNames } }
             ]
           });
         } else {
           const normalized = normalizeBottleName(plainBottleName);
-          andClauses.push({ plainBottleKeys: normalized || plainBottleName });
+          const matchingSpecs = await BottleSpec.find({
+            bottleName: new RegExp(`^${String(plainBottleName).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i'),
+            isDeleted: { $ne: true }
+          }).select('_id').lean();
+          andClauses.push({
+            $or: [
+              { plainBottleKeys: normalized || plainBottleName },
+              { "items.productName": plainBottleName },
+              ...(matchingSpecs.length ? [{ "items.bottleId": { $in: matchingSpecs.map(s => s._id) } }] : [])
+            ]
+          });
         }
       }
     }
@@ -257,33 +282,84 @@ exports.getAllDispatch = async (req, res) => {
 
     const availableFYs = await getAvailableFinancialYears('dispatches');
 
-    if (pagination === "false") {
-      const dispatches = await Dispatch.find(query)
-        .populate('companyId', 'name')
-        .lean()
-        .sort({ dispatchDate: -1, createdAt: -1 });
+    const allDispatches = await Dispatch.find(query)
+      .populate('companyId', 'name')
+      .lean()
+      .sort({ dispatchDate: 1, createdAt: 1, _id: 1 });
 
-      if (dispatches.length > 0) {
-        await batchPopulateItems(dispatches);
+    if (allDispatches.length > 0) {
+      await batchPopulateItems(allDispatches);
+    }
+
+    const normTargetBottle = plainBottleName ? normalizeBottleName(plainBottleName) : null;
+    const searchLower = search ? String(search).trim().toLowerCase() : '';
+    const printingLower = searchPrinting ? String(searchPrinting).trim().toLowerCase() : '';
+
+    const flatRows = [];
+    for (const d of allDispatches) {
+      const fullItems = Array.isArray(d.items) ? d.items : [];
+      const docMatchesGatePass = searchLower && String(d.gatePassNo || '').toLowerCase().includes(searchLower);
+
+      if (fullItems.length === 0) {
+        if (!plainBottleName && !printingLower && (!searchLower || docMatchesGatePass)) {
+          flatRows.push({ doc: d, item: null, fullItemCount: 0 });
+        }
+        continue;
       }
 
-      if (plainBottleName) {
-        dispatches.forEach(d => {
-          if (d.items && Array.isArray(d.items)) {
-            if (plainBottleName === 'Unmapped') {
-              d.items = d.items.filter(item => !item.bottleId || item.isUnmapped || !item.plainBottleName);
-            } else if (connectedInfo && connectedInfo.bottleIds && connectedInfo.bottleIds.length > 0) {
-              d.items = d.items.filter(item => itemMatchesConnectedBottles(item, connectedInfo));
-            } else {
-              d.items = d.items.filter(item => item.plainBottleName === plainBottleName);
-            }
+      for (const item of fullItems) {
+        if (plainBottleName) {
+          if (plainBottleName === 'Unmapped') {
+            if (item.bottleId && !item.isUnmapped && item.plainBottleName) continue;
+          } else if (connectedInfo && connectedInfo.bottleIds && connectedInfo.bottleIds.length > 0) {
+            const connMatch = itemMatchesConnectedBottles(item, connectedInfo);
+            const itemNorm = normalizeBottleName(item.plainBottleName || item.productName);
+            const nameMatch = itemNorm && connectedInfo.normalizedNames.includes(itemNorm.replace(/[\s\-+]+/g, ''));
+            const directNameMatch = connectedInfo.bottleNames.some(bn => normalizeBottleName(bn) === itemNorm);
+            if (!connMatch && !nameMatch && !directNameMatch) continue;
+          } else {
+            const itemNorm = normalizeBottleName(item.plainBottleName || item.productName);
+            if (itemNorm !== normTargetBottle && String(item.plainBottleName || '') !== plainBottleName) continue;
           }
-        });
-      }
+        }
 
-      const total = dispatches.length;
+        if (printingLower) {
+          const printTxt = String(item.printing || item.variantName || '').toLowerCase();
+          if (!printTxt.includes(printingLower)) continue;
+        }
+
+        if (searchLower && !docMatchesGatePass) {
+          const bTxt = String(item.plainBottleName || '').toLowerCase();
+          const pTxt = String(item.productName || '').toLowerCase();
+          const vTxt = String(item.variantName || item.printing || '').toLowerCase();
+          if (!bTxt.includes(searchLower) && !pTxt.includes(searchLower) && !vTxt.includes(searchLower)) continue;
+        }
+
+        flatRows.push({ doc: d, item, fullItemCount: fullItems.length });
+      }
+    }
+
+    const regroupDispatchRows = (rowsSlice) => {
+      const grouped = [];
+      let current = null;
+      for (const entry of rowsSlice) {
+        const docIdStr = String(entry.doc._id);
+        if (!current || String(current._id) !== docIdStr) {
+          current = { ...entry.doc, _fullItemCount: entry.fullItemCount, items: [] };
+          grouped.push(current);
+        }
+        if (entry.item) {
+          current.items.push(entry.item);
+        }
+      }
+      return grouped;
+    };
+
+    const total = flatRows.length;
+
+    if (pagination === "false") {
       return res.json({
-        data: dispatches,
+        data: regroupDispatchRows(flatRows),
         total,
         page: 1,
         limit: total,
@@ -293,42 +369,17 @@ exports.getAllDispatch = async (req, res) => {
       });
     }
 
-    const total = await Dispatch.countDocuments(query);
-    const parsedPage = parseInt(page) || 1;
-    const parsedLimit = parseInt(limit) || 10;
+    const parsedPage = Math.max(1, parseInt(page) || 1);
+    const parsedLimit = Math.max(1, parseInt(limit) || 10);
     const skip = (parsedPage - 1) * parsedLimit;
-
-    const dispatches = await Dispatch.find(query)
-      .populate('companyId', 'name')
-      .lean()
-      .sort({ dispatchDate: -1, createdAt: -1 })
-      .skip(skip)
-      .limit(parsedLimit);
-
-    if (dispatches.length > 0) {
-      await batchPopulateItems(dispatches);
-    }
-
-    if (plainBottleName) {
-      dispatches.forEach(d => {
-        if (d.items && Array.isArray(d.items)) {
-          if (plainBottleName === 'Unmapped') {
-            d.items = d.items.filter(item => !item.bottleId || item.isUnmapped || !item.plainBottleName);
-          } else if (connectedInfo && connectedInfo.bottleIds && connectedInfo.bottleIds.length > 0) {
-            d.items = d.items.filter(item => itemMatchesConnectedBottles(item, connectedInfo));
-          } else {
-            d.items = d.items.filter(item => item.plainBottleName === plainBottleName);
-          }
-        }
-      });
-    }
+    const dispatches = regroupDispatchRows(flatRows.slice(skip, skip + parsedLimit));
 
     res.json({
       data: dispatches,
       total,
       page: parsedPage,
       limit: parsedLimit,
-      totalPages: Math.ceil(total / parsedLimit),
+      totalPages: Math.max(1, Math.ceil(total / parsedLimit)),
       financialYear: activeFY,
       availableFinancialYears: availableFYs
     });
@@ -363,10 +414,14 @@ async function batchPopulateItems(dispatches) {
     }
   });
 
-  const [bottles, variants, printingTypes] = await Promise.all([
+  const [bottles, specs, variants, printingTypes] = await Promise.all([
     bottleIds.size > 0 ? mongoose.model('BottlePerBox').find(
       { _id: { $in: Array.from(bottleIds).map(id => new mongoose.Types.ObjectId(id)) } },
       'bottleName plainBottleName'
+    ).lean() : Promise.resolve([]),
+    bottleIds.size > 0 ? BottleSpec.find(
+      { _id: { $in: Array.from(bottleIds).map(id => new mongoose.Types.ObjectId(id)) } },
+      'bottleName'
     ).lean() : Promise.resolve([]),
     variantIds.size > 0 ? mongoose.model('Variant').find(
       { _id: { $in: Array.from(variantIds).map(id => new mongoose.Types.ObjectId(id)) } },
@@ -379,6 +434,7 @@ async function batchPopulateItems(dispatches) {
   ]);
 
   const bottleMap = new Map(bottles.map(b => [String(b._id), b]));
+  const specMap = new Map(specs.map(s => [String(s._id), s]));
   const variantMap = new Map(variants.map(v => [String(v._id), v]));
   const printingMap = new Map(printingTypes.map(p => [String(p._id), p]));
 
@@ -387,8 +443,11 @@ async function batchPopulateItems(dispatches) {
       dispatch.items.forEach(item => {
         if (item.bottleId) {
           const bottleData = bottleMap.get(String(item.bottleId));
+          const specData = specMap.get(String(item.bottleId));
           if (bottleData) {
             item.plainBottleName = normalizeBottleName(bottleData.plainBottleName || bottleData.bottleName);
+          } else if (specData && specData.bottleName) {
+            item.plainBottleName = normalizeBottleName(specData.bottleName);
           }
         } else if (!item.plainBottleName) {
           item.plainBottleName = null;

@@ -18,6 +18,7 @@ const renderUsedFrom = (allocation) => {
 };
 
 import { useEffect } from 'react';
+import { hasPositiveLooseQty, formatLooseText } from '../../utils/planQuantityUtils';
 import { useDispatch, useSelector } from 'react-redux';
 import { useNavigate, useParams } from 'react-router-dom';
 import { fetchPrintingPlanById, clearCurrentPlan } from '../../redux/slices/printingPlanSlice';
@@ -67,18 +68,23 @@ export default function ViewPrintingPlan() {
     if (totalPieces === 0 && breakdown.length <= 1) {
       return 0;
     }
+    const showBottleDetails = breakdown.length > 1;
     return (
       <>
         {breakdown.map((item, idx) => (
           <div key={idx} className="mb-1 text-center">
             <div className="small fw-semibold">{item.boxes}</div>
-            <div className="small text-muted">Loose: {item.loose}</div>
-            {item.bottleName && (
+            {hasPositiveLooseQty(item.loose) && (
+              <div className="small text-muted text-nowrap">{formatLooseText(item.loose)}</div>
+            )}
+            {showBottleDetails && item.bottleName && (
               <div className="small text-muted text-nowrap" style={{ fontSize: '0.65rem', lineHeight: 1.1 }}>
                 ({item.bottleName})
               </div>
             )}
-            <div className="small text-muted" style={{ fontSize: '0.65rem' }}>{item.pieces} pcs</div>
+            {showBottleDetails && (
+              <div className="small text-muted" style={{ fontSize: '0.65rem' }}>{item.pieces} pcs</div>
+            )}
           </div>
         ))}
       </>
@@ -197,7 +203,7 @@ export default function ViewPrintingPlan() {
                       {(currentPlan.coatingShade || '').trim().toUpperCase() === 'PLAIN' && renderUsedFrom(currentPlan.stockAllocation)}
                     </td>
                     <td>
-                      <input type="text" className={`form-control form-control-sm shadow-none bg-light text-center fw-bold ${Number(currentPlan.balanceToMake) > 0 ? 'text-danger' : 'text-success'}`} disabled value={currentPlan.balanceToMake ?? '0'} />
+                      <input type="text" className={`form-control form-control-sm shadow-none bg-light text-center fw-bold ${Number(currentPlan.balanceToMake) > 0 ? 'text-danger' : 'text-success'}`} disabled value={-Number(currentPlan.balanceToMake ?? 0)} />
                     </td>
                     <td>
                       {currentPlan.bottlePerBoxLines
@@ -233,14 +239,21 @@ export default function ViewPrintingPlan() {
                                 ? <div className="small text-danger">Missing Bottle Per Box master ({line.bottleName})</div>
                                 : <>
                                   <div className="small fw-semibold text-center">{line.readyBoxes}</div>
-                                  <div className="small text-muted text-center">Loose: {line.looseQty}</div>
+                                  {hasPositiveLooseQty(line.looseQty) && (
+                                    <div className="small text-muted text-center">{formatLooseText(line.looseQty)}</div>
+                                  )}
                                   <div className="small text-muted text-nowrap text-center" style={{ fontSize: '0.65rem', lineHeight: 1.1 }}>({line.bottleName})</div>
                                 </>}
                             </div>
                           ))}
                         </>
                       ) : (
-                        <input type="text" className="form-control form-control-sm shadow-none bg-light text-center" disabled value={currentPlan.readyBoxes || '0'} />
+                        <div className="d-flex flex-column align-items-center">
+                          <input type="text" className="form-control form-control-sm shadow-none bg-light text-center" disabled value={currentPlan.readyBoxes ?? '0'} />
+                          {currentPlan.showLooseQty && hasPositiveLooseQty(currentPlan.looseQty) && (
+                            <div className="small text-muted text-center mt-1">{formatLooseText(currentPlan.looseQty)}</div>
+                          )}
+                        </div>
                       )}
                     </td>
                     <td>

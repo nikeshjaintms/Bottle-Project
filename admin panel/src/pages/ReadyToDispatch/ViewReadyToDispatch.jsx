@@ -2,7 +2,7 @@ import React, { useEffect, useState, useRef } from 'react';
 import { useParams, Link, useNavigate, useSearchParams } from 'react-router-dom';
 import API from '../../services/api';
 import Swal from 'sweetalert2';
-import * as XLSX from 'xlsx';
+import { buildReadyToDispatchWorkbook } from '../../utils/readyToDispatchExcel';
 import { useAbility } from '@casl/react';
 import { AbilityContext } from '../../context/AbilityContext';
 
@@ -111,98 +111,32 @@ const getFormattedDescription = (vl) => {
   };
 
   // Export to Excel in Google Sheet format including Brand
-  const handleExportExcel = () => {
+  const handleExportExcel = async () => {
     if (!record) return;
 
-    const rows = [];
-
-    // Row 1: Title
-    rows.push([record.sheetTitle || 'Ready to Dispatch Material']);
-    // Row 2: Date
-    rows.push([formattedDate]);
-    // Row 3: Headers
-    rows.push([
-      'Sr.No',
-      'Description',
-      'No.Of Boxes',
-      'Produced Qty',
-      'Weight',
-      'Total Weight',
-    ]);
-
-    let srNo = 1;
     const groupsToExport = onlyFocused && focusedLineInfo
       ? [{ ...focusedLineInfo.grp, variantLines: [focusedLineInfo.line] }]
       : (record.groups || []);
 
-    groupsToExport.forEach((grp) => {
-      // Group Plain Bottle Header
-      rows.push([srNo++, grp.plainBottleName, '', '', '', '']);
-
-      // Variant Lines
-      (grp.variantLines || []).forEach((vl) => {
-        const descStr = getFormattedDescription(vl);
-        rows.push([
-          '',
-          descStr,
-          vl.noOfBoxes || 0,
-          vl.producedQty || 0,
-          vl.weight !== null && vl.weight !== undefined && vl.weight !== '' ? Number(vl.weight).toFixed(3) : '-',
-          vl.totalWeight !== null && vl.totalWeight !== undefined && vl.totalWeight !== '' ? Number(vl.totalWeight).toFixed(1) : '-',
-        ]);
-      });
-
-      // Spacer row
-      rows.push(['', '', '', '', '', '']);
+    const { wb, filename } = await buildReadyToDispatchWorkbook({
+      record,
+      formattedDate,
+      groupsToExport,
+      getFormattedDescription,
     });
 
-    // Grand Totals row
-    const totalBoxesCalc = groupsToExport.reduce((sum, g) => sum + (g.variantLines || []).reduce((s, l) => s + (Number(l.noOfBoxes) || 0), 0), 0);
-    const totalQtyCalc = groupsToExport.reduce((sum, g) => sum + (g.variantLines || []).reduce((s, l) => s + (Number(l.producedQty) || 0), 0), 0);
-    let totalWeightCalc = 0;
-    let hasWeightCalc = false;
-    groupsToExport.forEach((g) => {
-      (g.variantLines || []).forEach((l) => {
-        if (l.totalWeight !== null && l.totalWeight !== undefined && l.totalWeight !== '') {
-          totalWeightCalc += Number(l.totalWeight);
-          hasWeightCalc = true;
-        }
-      });
+    const buffer = await wb.xlsx.writeBuffer();
+    const blob = new Blob([buffer], {
+      type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
     });
-
-    rows.push([
-      '',
-      '',
-      totalBoxesCalc,
-      totalQtyCalc,
-      '',
-      hasWeightCalc ? totalWeightCalc.toFixed(1) : '-',
-    ]);
-
-    const ws = XLSX.utils.aoa_to_sheet(rows);
-
-    ws['!cols'] = [
-      { wch: 8 },
-      { wch: 45 },
-      { wch: 14 },
-      { wch: 14 },
-      { wch: 12 },
-      { wch: 14 },
-    ];
-
-    const wb = XLSX.utils.book_new();
-    const sheetName = record.sheetTitle
-      ? record.sheetTitle.slice(0, 30).replace(/[:\\\/\?\*\[\]]/g, '_')
-      : 'Ready_To_Dispatch';
-    XLSX.utils.book_append_sheet(wb, ws, sheetName);
-
-    const filename = `${(record.sheetTitle || 'Ready_To_Dispatch').replace(/\s+/g, '_')}_${new Date(
-      record.dispatchDate || Date.now()
-    )
-      .toISOString()
-      .slice(0, 10)}.xlsx`;
-
-    XLSX.writeFile(wb, filename);
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
   };
 
   if (loading) {
