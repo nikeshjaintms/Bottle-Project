@@ -1,4 +1,4 @@
-﻿/**
+/**
  * Generates official Shreno Delivery Challan HTML document matching the exact Shreno format.
  */
 const { getChallanLogoDataUri } = require("./challanLogo");
@@ -76,9 +76,19 @@ function buildItemsTableHtml(items = [], totalBoxes, totalQuantity) {
   let srNo = 1;
 
   items.forEach((item) => {
-    const boxVal = item.box || item.boxCount || '';
-    const unitVal = item.unit || '';
-    const totalVal = item.total ? Number(item.total).toLocaleString('en-IN') : '';
+    const hasBottleLines = Array.isArray(item.bottleLines) && item.bottleLines.length > 1;
+    const boxHtml = hasBottleLines
+      ? item.bottleLines.map(bl => `<div>${escapeHtml(Number(bl.loose) > 0 ? `${Number(bl.boxes) || 0} + (1*${Number(bl.loose)})` : String(Number(bl.boxes) || 0))}</div>`).join('')
+      : escapeHtml(item.box || item.boxCount || '');
+    const unitHtml = hasBottleLines
+      ? item.bottleLines.map(bl => `<div>${escapeHtml(bl.bottlePerBox || '')}</div>`).join('')
+      : escapeHtml(item.unit || '');
+    const totalHtml = hasBottleLines
+      ? item.bottleLines.map(bl => {
+          const blTotal = bl.total !== undefined ? Number(bl.total) : ((Number(bl.boxes) || 0) * (Number(bl.bottlePerBox) || 0) + (Number(bl.loose) || 0));
+          return `<div>${escapeHtml(blTotal ? blTotal.toLocaleString('en-IN') : '')}</div>`;
+        }).join('')
+      : escapeHtml(item.total ? Number(item.total).toLocaleString('en-IN') : '');
 
     rowsHtml += `
       <tr class="item-row">
@@ -88,9 +98,9 @@ function buildItemsTableHtml(items = [], totalBoxes, totalQuantity) {
           ${item.title ? `<div><u><b>${escapeHtml(item.title)}</b></u></div>` : ''}
           ${item.description ? `<div><b>${escapeHtml(item.description)}</b></div>` : ''}
         </td>
-        <td class="col-box fw-bold">${escapeHtml(boxVal)}</td>
-        <td class="col-unit fw-bold">${escapeHtml(unitVal)}</td>
-        <td class="col-qty fw-bold">${escapeHtml(totalVal)}</td>
+        <td class="col-box fw-bold">${boxHtml}</td>
+        <td class="col-unit fw-bold">${unitHtml}</td>
+        <td class="col-qty fw-bold">${totalHtml}</td>
       </tr>
     `;
   });

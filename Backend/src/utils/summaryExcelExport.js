@@ -1121,13 +1121,21 @@ async function buildShrenoWorkbook(workbook, company, shrenoDocs, dispatchDocs, 
     const maxDataRows = Math.max(incRows.length, dispRows.length);
     const startDataRow = 3;
 
+    let prevPoKey = null;
+
     for (let i = 0; i < maxDataRows; i++) {
       const curRow = startDataRow + i;
       const inc = incRows[i];
       const disp = dispRows[i];
 
       if (inc) {
-        ws.getCell(`A${curRow}`).value = inc.srNo;
+        const curPoKey = (!inc.isOldStock && (inc.poNo || inc.poDate || inc.poOrderQty))
+          ? `${inc.poDate ? formatDateDDMMYY(inc.poDate) : ""}|${String(inc.poNo || "").trim()}|${inc.poOrderQty || 0}`
+          : null;
+        const isFirstInPoGroup = !curPoKey || curPoKey !== prevPoKey;
+        prevPoKey = curPoKey;
+
+        ws.getCell(`A${curRow}`).value = isFirstInPoGroup ? inc.srNo : "";
         if (inc.isOldStock) {
           ws.getCell(`B${curRow}`).value = "";
           ws.getCell(`C${curRow}`).value = "";
@@ -1139,9 +1147,9 @@ async function buildShrenoWorkbook(workbook, company, shrenoDocs, dispatchDocs, 
           ws.getCell(`I${curRow}`).value = "";
           ws.getCell(`J${curRow}`).value = inc.totalQty;
         } else {
-          ws.getCell(`B${curRow}`).value = inc.poDate ? formatDateDDMMYY(inc.poDate) : "";
-          ws.getCell(`C${curRow}`).value = inc.poNo || "";
-          ws.getCell(`D${curRow}`).value = inc.poOrderQty || "";
+          ws.getCell(`B${curRow}`).value = (isFirstInPoGroup && inc.poDate) ? formatDateDDMMYY(inc.poDate) : "";
+          ws.getCell(`C${curRow}`).value = isFirstInPoGroup ? (inc.poNo || "") : "";
+          ws.getCell(`D${curRow}`).value = isFirstInPoGroup ? (inc.poOrderQty || "") : "";
           ws.getCell(`E${curRow}`).value = inc.description;
           ws.getCell(`F${curRow}`).value = formatDateDDMMYY(inc.date);
           ws.getCell(`G${curRow}`).value = inc.challanNo;

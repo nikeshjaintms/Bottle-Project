@@ -40,8 +40,10 @@ export default defineConfig({
               id.includes('node_modules/@casl')) {
             return 'vendor-utils';
           }
-          if (id.includes('node_modules/sweetalert2') || id.includes('node_modules/html2pdf') ||
-              id.includes('node_modules/react-barcode')) {
+          if (id.includes('node_modules/html2pdf') || id.includes('node_modules/jspdf') || id.includes('node_modules/html2canvas')) {
+            return 'vendor-pdf';
+          }
+          if (id.includes('node_modules/sweetalert2') || id.includes('node_modules/react-barcode')) {
             return 'vendor-other';
           }
         }

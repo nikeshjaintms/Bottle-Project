@@ -78,7 +78,8 @@ function getRejectionAllocationsForEntries(plan, isApplicableEntry, allowZeroQty
 function getStockRejectionAllocations(plan) {
   return getRejectionAllocationsForEntries(
     plan,
-    entry => entry.subType !== "carried" && isCoatingHistoryEntry(entry)
+    entry => entry.subType !== "carried" && isCoatingHistoryEntry(entry),
+    true
   );
 }
 
@@ -268,6 +269,22 @@ async function deriveRowLines(plan, session = null, isPrinting = false, depth = 
       );
       const recoveredMap = new Map();
       let recoveredTotal = 0;
+      const initialAllocs = Array.isArray(plan.stockAllocationInitial) && plan.stockAllocationInitial.length > 0
+        ? plan.stockAllocationInitial
+        : [];
+      for (const ia of initialAllocs) {
+        const cId = (ia.companyId?._id || ia.companyId)?.toString() || defaultCompId;
+        const bId = (ia.bottleId?._id || ia.bottleId)?.toString() || null;
+        const bName = ia.bottleName || defaultBottleName;
+        const key = `${cId}_${bId || bName}`;
+        const q = Number(ia.qty) || 0;
+        if (q <= 0) continue;
+        recoveredTotal += q;
+        if (!recoveredMap.has(key)) {
+          recoveredMap.set(key, { companyId: cId, bottleId: bId, bottleName: bName, bottlePerBox: Number(ia.bottlePerBox) || null, qty: 0 });
+        }
+        recoveredMap.get(key).qty += q;
+      }
       for (const e of activeEntries) {
         const eAllocs = Array.isArray(e.stockAllocation) && e.stockAllocation.length > 0
           ? e.stockAllocation

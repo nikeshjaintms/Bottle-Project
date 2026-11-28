@@ -10,6 +10,7 @@ import Select from 'react-select';
 import ShrenoIncomingImportModal from './ShrenoIncomingImportModal';
 import { formatDateDDMMYY } from '../../utils/dateFormatter';
 import FinancialYearDropdown from '../../components/FinancialYearDropdown';
+import { getSavedListState, clearListState, useListScrollPersistence } from '../../hooks/useListStateCache';
 
 function formatFYDisplay(fy) {
   if (!fy || String(fy).toLowerCase() === 'all') return 'All years';
@@ -25,17 +26,33 @@ export default function ShrenoIncomingList() {
   const dispatch = useDispatch();
   const { data: incomings, oldStockRows = [], loading, totalPages, total, page, availableFinancialYears = [] } = useSelector(state => state.shrenoIncoming);
 
-  const [searchTerm, setSearchTerm] = useState('');
-  const [selectedBottleId, setSelectedBottleId] = useState('');
+  const cacheKey = 'shreno-incoming';
+  const savedState = getSavedListState(cacheKey);
+  const [searchTerm, setSearchTerm] = useState(() => savedState?.searchTerm || '');
+  const [selectedBottleId, setSelectedBottleId] = useState(() => savedState?.selectedBottleId || '');
   const itemsPerPage = 10;
   const [showImportModal, setShowImportModal] = useState(false);
   const [bottleOptions, setBottleOptions] = useState([]);
-  const [initializedDefaultBottle, setInitializedDefaultBottle] = useState(false);
+  const [initializedDefaultBottle, setInitializedDefaultBottle] = useState(Boolean(savedState?.selectedBottleId));
     const { selectedFY: financialYear, setFinancialYear } = useFinancialYear();
   
   const [searchParams, setSearchParams] = useSearchParams();
   const urlPage = searchParams.get("page") || '';
-  const currentPage = Number(urlPage) || page || 1;
+  const currentPage = Number(urlPage) || savedState?.currentPage || page || 1;
+
+  useEffect(() => {
+    if (!urlPage && savedState?.currentPage > 1) {
+      setSearchParams({ page: savedState.currentPage }, { replace: true });
+    }
+  }, []);
+
+  const { resetScroll } = useListScrollPersistence({
+    cacheKey,
+    tableSelector: '.table-responsive',
+    savedState,
+    getSnapshot: () => ({ searchTerm, selectedBottleId, currentPage }),
+    deps: [incomings?.length]
+  });
 
   // Fetch data on mount
   useEffect(() => {
@@ -298,7 +315,7 @@ export default function ShrenoIncomingList() {
 
         <div className="p-0">
           <div className="companies-list-desktop" style={{ overflowX: 'auto' }}>
-            {loading ? (
+            {loading && (!incomings || incomings.length === 0) ? (
               <div className="text-center py-5">
                 <div className="spinner-border text-primary" role="status">
                   <span className="visually-hidden">Loading...</span>

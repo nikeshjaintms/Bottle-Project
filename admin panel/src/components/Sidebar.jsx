@@ -108,6 +108,27 @@ export default function Sidebar({ collapsed, onClose }) {
     dispatch(fetchUnits({ limit: 1000 }));
   }, [dispatch]);
 
+  useEffect(() => {
+    const preload = () => {
+      import('../pages/LacquerPlan/LacquerPlan').catch(() => {});
+      import('../pages/PrintingPlan/PrintingPlan').catch(() => {});
+    };
+    if (typeof window !== 'undefined' && 'requestIdleCallback' in window) {
+      const id = window.requestIdleCallback(preload, { timeout: 1500 });
+      return () => window.cancelIdleCallback(id);
+    }
+    const t = setTimeout(preload, 800);
+    return () => clearTimeout(t);
+  }, []);
+
+  const handleLinkPreload = (to) => {
+    if (to === '/lacquer-plan') {
+      import('../pages/LacquerPlan/LacquerPlan').catch(() => {});
+    } else if (to === '/printing-plan') {
+      import('../pages/PrintingPlan/PrintingPlan').catch(() => {});
+    }
+  };
+
   const dynamicNavItems = useMemo(() => {
     const activeUnits = (units || []).filter(u => u.status !== false && !u.isDeleted);
 
@@ -224,6 +245,9 @@ export default function Sidebar({ collapsed, onClose }) {
                     to={link.to}
                     end={link.to === '/'}
                     onClick={onClose}
+                    onMouseEnter={() => handleLinkPreload(link.to)}
+                    onFocus={() => handleLinkPreload(link.to)}
+                    onMouseDown={() => handleLinkPreload(link.to)}
                     className={({ isActive }) => `nav-item ${isActive ? 'active' : ''}`}
                   >
                     <i className={`bi ${link.icon} nav-icon me-2`} />

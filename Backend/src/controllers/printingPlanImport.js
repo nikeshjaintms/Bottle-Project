@@ -3,6 +3,7 @@ const mongoose = require('mongoose');
 const { detectPrintingHeaders, buildColumnMap, normalizeGujarati, detectComponentHeaders, GUJARATI_PRINTING_HEADER_MAP } = require('../utils/printingPlanHeaderMapping');
 const PrintingPlan = require('../models/PrintingPlan');
 const PrintingPlanComponent = require('../models/PrintingPlanComponent');
+const LacquerPlan = require('../models/LacquerPlan');
 const Company = require('../models/Company');
 const BottleSpec = require('../models/Bottlespecs');
 const Brand = require('../models/Brand');
@@ -12,6 +13,81 @@ const Variant = require('../models/Variant');
 const PlainBottleStock = require('../models/PlainBottleStock');
 const { resolveBottleAndShade } = require('../utils/bottleShadeParser');
 const { recomputePlainStock } = require('../utils/stockRecompute');
+const {
+    buildLacquerPrintingIdentity,
+    getLacquerPrintingDayRange
+} = require('../utils/lacquerPrintingIdentity');
+const { isPrintingProcess } = require('../utils/processRouting');
+const {
+    calculateBalanceToMake,
+    getCoatingCompletedQty
+} = require('../utils/lacquerPlanCalculations');
+
+const linkImportedPrintingPlan = async plan => {
+    if (!plan?.planDate || !plan.companyId || !plan.brandId || !plan.bottleName) {
+        return 'unmatched';
+    }
+
+    const identity = await buildLacquerPrintingIdentity(plan);
+    if (!identity) return 'unmatched';
+
+    const { start, end } = getLacquerPrintingDayRange(plan.planDate);
+    const candidates = await LacquerPlan.find({
+        planDate: { $gte: start, $lte: end },
+        companyId: plan.companyId,
+        brandId: plan.brandId,
+        isDeleted: { $ne: true },
+        isArchived: { $ne: true },
+        isSoftRemoved: { $ne: true },
+        isSibling: { $ne: true }
+    });
+
+    const matchingCandidates = [];
+    for (const candidate of candidates) {
+        if (isPrintingProcess(candidate.process) &&
+            await buildLacquerPrintingIdentity(candidate) === identity) {
+            matchingCandidates.push(candidate);
+        }
+    }
+    if (matchingCandidates.length === 0) return 'unmatched';
+    if (matchingCandidates.length > 1) return 'ambiguous';
+
+    const lacquerPlan = matchingCandidates[0];
+    const alreadyLinked = await PrintingPlan.exists({
+        lacquerPlanId: lacquerPlan._id,
+        _id: { $ne: plan._id },
+        isDeleted: { $ne: true },
+        isExcelViewOnly: { $ne: true }
+    });
+    if (alreadyLinked) return 'unmatched';
+
+    const orderQty = Number(plan.orderQty) || 0;
+    const activeOrderEntries = (lacquerPlan.qtyEntries || [])
+        .filter(entry => !entry.isDeleted && (
+            entry.subType === 'order' ||
+            entry.type === 'orderQty' ||
+            (entry.type === 'edit-adjustment' && entry.subType === 'order')
+        ))
+            .reduce((sum, entry) => sum + (Number(entry.qty) || 0), 0);
+        const orderQtyInitial = orderQty - activeOrderEntries;
+        if (orderQtyInitial < 0) return 'historyConflict';
+
+    plan.lacquerPlanId = lacquerPlan._id;
+    plan.lacquerCoatingCompletedQty = getCoatingCompletedQty(lacquerPlan);
+    await plan.save();
+
+    const coatedQty = getCoatingCompletedQty(lacquerPlan);
+    lacquerPlan.orderQty = orderQty;
+    lacquerPlan.orderQtyInitial = orderQtyInitial;
+    lacquerPlan.balanceToMake = calculateBalanceToMake(orderQty, coatedQty);
+    lacquerPlan.status = orderQty > 0 && coatedQty >= orderQty;
+    if (Number(lacquerPlan.boxQty) > 0) {
+        lacquerPlan.noOfBoxes = Math.ceil(orderQty / Number(lacquerPlan.boxQty));
+    }
+    await lacquerPlan.save();
+
+    return 'linked';
+};
 
 exports.importPreview = async (req, res) => {
     try {
@@ -1130,6 +1206,7 @@ exports.commitImport = async (req, res) => {
         }
 
         let totalImported = 0;
+        const syncSummary = { linked: 0, unmatched: 0, ambiguous: 0, historyConflict: 0 };
         const importedResults = [];
 
         for (const item of datesToImport) {
@@ -1216,7 +1293,11 @@ exports.commitImport = async (req, res) => {
                 });
 
                 if (p.companyId) {
-                    const brand = allBrands.find(b => b.name === p.brandName && b.companyId.toString() === p.companyId);
+                    const normalizedBrandName = String(p.brandName || '').trim().toUpperCase();
+                    const brand = allBrands.find(b =>
+                        String(b.name || '').trim().toUpperCase() === normalizedBrandName &&
+                        b.companyId.toString() === p.companyId
+                    );
                     if (brand) planToSave.brandId = brand._id;
                 }
 
@@ -1244,13 +1325,18 @@ exports.commitImport = async (req, res) => {
             }
 
             if (newPlans.length > 0) {
-                await PrintingPlan.insertMany(newPlans);
+                const insertedPlans = await PrintingPlan.insertMany(newPlans);
                 if (newComponents.length > 0) {
                     await PrintingPlanComponent.insertMany(newComponents);
                 }
+
+                for (const plan of insertedPlans) {
+                    const result = await linkImportedPrintingPlan(plan);
+                    syncSummary[result] += 1;
+                }
                 
                 // Sync plain stock deduction for PLAIN shade rows
-                for (const plan of newPlans) {
+                for (const plan of insertedPlans) {
                   const isPlainShade = (plan.coatingShade || "").trim().toUpperCase() === "PLAIN";
                   if (isPlainShade && plan.bottleName && plan.companyId) {
                     await recomputePlainStock(plan.bottleName, plan.companyId, req.user?._id);
@@ -1264,7 +1350,12 @@ exports.commitImport = async (req, res) => {
             }
         }
 
-        return res.status(200).json({ success: true, message: `${totalImported} plans imported successfully`, data: { totalImported, importedResults } });
+        const syncMessage = `${syncSummary.linked} linked to Lacquer; ${syncSummary.unmatched} unmatched; ${syncSummary.ambiguous} ambiguous; ${syncSummary.historyConflict} order-history conflicts.`;
+        return res.status(200).json({
+            success: true,
+            message: `${totalImported} plans imported successfully. ${syncMessage}`,
+            data: { totalImported, importedResults, syncSummary }
+        });
     } catch (error) {
         res.status(500).json({ success: false, message: error.message });
     }

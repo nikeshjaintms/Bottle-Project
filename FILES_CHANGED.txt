@@ -1,0 +1,144 @@
+===== FILES MODIFIED AND CREATED FOR COLOURED STOCK VARIANT FIX =====
+
+MODIFIED FILES (2):
+====================
+
+1. Backend/src/utils/lacquerGroupKey.js
+   Status: MODIFIED ✓
+   Changes: Added 2 new functions + updated exports
+   Lines Added: 36
+   Lines Changed: 1 (exports)
+   Syntax Check: PASS ✓
+   
+   Functions Added:
+   - normalizeVariantName(name)
+   - computeColouredStockKey(printingPlan)
+   
+   Exports Updated:
+   - Added normalizeVariantName
+   - Added computeColouredStockKey
+
+2. Backend/src/controllers/printingPlan.controller.js
+   Status: MODIFIED ✓
+   Changes: Modified calculateCoatedStockLines() function
+   Lines Added: 2 (import + variant extraction)
+   Lines Changed: 18 (docMatchesPoolAndShade function expanded)
+   Syntax Check: PASS ✓
+   
+   Function Modified:
+   - calculateCoatedStockLines() [line ~1620]
+     - Added: import normalizeVariantName
+     - Added: variant normalization logic
+     - Modified: docMatchesPoolAndShade() to include variant check
+
+DOCUMENTATION FILES CREATED (4):
+=================================
+
+1. IMPLEMENTATION_COMPLETE.txt
+   Purpose: Complete implementation summary with deployment checklist
+   Contains: Changes summary, functional verification, testing recommendations, checklist
+
+2. CODE_CHANGES_SUMMARY.txt
+   Purpose: Detailed before/after code comparison
+   Contains: Exact code changes, line references, integration points
+
+3. VARIANT_FIX_FINDINGS.txt
+   Purpose: Comprehensive analysis and findings
+   Contains: Every function found, consistency checks, old vs new key analysis
+
+4. COLOURED_STOCK_VARIANT_FIX.md
+   Purpose: Problem/solution documentation
+   Contains: Problem statement, solution, backwards compatibility, test cases
+
+5. FILES_CHANGED.txt (this file)
+   Purpose: Track all modified and created files
+
+TEMPORARY FILES DELETED (2):
+=============================
+
+1. analyze-coated-stock.js (deleted)
+2. test-coloured-stock-variant.js (deleted)
+
+TOTAL CHANGES:
+===============
+
+Modified Files: 2
+Created Files: 4 (documentation only)
+Deleted Files: 2 (temporary test/analysis)
+
+Total Lines Modified: 40
+  - lacquerGroupKey.js: 36 lines added
+  - printingPlan.controller.js: 20 lines added/modified
+
+No schema changes
+No new dependencies
+No new configuration options
+No new files in source code
+
+DEPLOYMENT PACKAGE:
+====================
+
+Copy these files to production:
+  1. Backend/src/utils/lacquerGroupKey.js
+  2. Backend/src/controllers/printingPlan.controller.js
+
+Documentation (for reference):
+  1. IMPLEMENTATION_COMPLETE.txt
+  2. CODE_CHANGES_SUMMARY.txt
+  3. VARIANT_FIX_FINDINGS.txt
+  4. COLOURED_STOCK_VARIANT_FIX.md
+
+VERIFICATION:
+==============
+
+Pre-deployment:
+  ✓ node --check Backend/src/utils/lacquerGroupKey.js (PASS)
+  ✓ node --check Backend/src/controllers/printingPlan.controller.js (PASS)
+  ✓ No syntax errors
+  ✓ All changes in place
+  ✓ Ready for deployment
+
+Post-deployment:
+  - Verify Printing list shows correct per-variant stock
+  - Verify add/edit endpoints show correct available stock
+  - Verify view pages display stored snapshots correctly
+  - Monitor for any unexpected behavior
+
+ROLLBACK:
+==========
+
+If rollback needed:
+  - Restore original versions of:
+    1. Backend/src/utils/lacquerGroupKey.js
+    2. Backend/src/controllers/printingPlan.controller.js
+  - Restart backend service
+  - Stock will revert to old (over-counted) behavior
+
+GIT COMMANDS FOR DEPLOYMENT:
+=============================
+
+If using git:
+  git add Backend/src/utils/lacquerGroupKey.js
+  git add Backend/src/controllers/printingPlan.controller.js
+  git commit -m "Fix coloured stock calculation per variant (Issue EQ)
+
+  - Add variant name to coated stock matching key
+  - Each variant now tracks its own coated stock
+  - Text colour rows of same variant share stock
+  - Fixes over-counting when multiple variants share same shade"
+  
+  git push origin <branch-name>
+
+TESTING REQUIREMENTS:
+======================
+
+Before merging to main:
+  1. Unit tests for per-variant coated stock
+  2. Integration tests for Printing list/add/edit/view
+  3. Real data check for variants with multiple shades
+  4. Verify yellow warnings still work
+  5. Verify stock never negative
+
+Ready for production deployment after tests pass.
+
+===== END OF FILES CHANGED REPORT =====

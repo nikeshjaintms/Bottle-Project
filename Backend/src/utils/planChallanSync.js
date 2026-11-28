@@ -1,6 +1,7 @@
 const mongoose = require("mongoose");
 const BottlePerBox = require("../models/BottlePerBox");
 const DeliveryChallan = require("../models/DeliveryChallan");
+require("../models/Dispatch");
 
 const normalizeName = (val) => String(val || "").trim().toUpperCase().replace(/\s+/g, "");
 
@@ -46,7 +47,7 @@ function getItemBoxesAndLoose(item, bpb = 1) {
  * Get active Delivery Challans linking to a set of plan IDs.
  * Deleted challans (isDeleted: true) are excluded.
  */
-async function getActiveChallanItemsForPlans(planIds, excludeChallanId = null) {
+async function getActiveChallanItemsForPlans(planIds, excludeChallanId = null, asOfDate = null) {
   if (!planIds || !planIds.length) return { byPlanAndBottle: new Map(), byPlan: new Map() };
 
   const validIds = planIds
@@ -61,6 +62,13 @@ async function getActiveChallanItemsForPlans(planIds, excludeChallanId = null) {
     "items.planId": { $in: validIds },
   };
 
+  if (asOfDate) {
+    const dateLimit = toDateEndOfDay(asOfDate);
+    if (Number.isFinite(dateLimit)) {
+      filter.challanDate = { $lte: new Date(dateLimit) };
+    }
+  }
+
   if (excludeChallanId) {
     const exId = (excludeChallanId?._id || excludeChallanId)?.toString();
     if (exId && mongoose.Types.ObjectId.isValid(exId)) {
@@ -73,8 +81,31 @@ async function getActiveChallanItemsForPlans(planIds, excludeChallanId = null) {
     .select("_id challanNo items")
     .lean();
 
+  const DispatchModel = mongoose.model("Dispatch");
+  const dispatchFilter = {
+    isDeleted: { $ne: true },
+    "items.planId": { $in: validIds }
+  };
+  if (asOfDate) {
+    const dateLimit = toDateEndOfDay(asOfDate);
+    if (Number.isFinite(dateLimit)) {
+      dispatchFilter.dispatchDate = { $lte: new Date(dateLimit) };
+    }
+  }
+
+  const dispatches = await DispatchModel.find(dispatchFilter)
+    .select("_id gatePassNo dispatchDate items")
+    .lean();
+
   const byPlanAndBottle = new Map();
   const byPlan = new Map();
+
+  const duplicateDispatchKeys = new Set();
+  for (const dc of challans) {
+    if (dc.challanNo) {
+      duplicateDispatchKeys.add(normalizeName(dc.challanNo));
+    }
+  }
 
   for (const dc of challans) {
     for (const item of dc.items || []) {
@@ -121,6 +152,39 @@ async function getActiveChallanItemsForPlans(planIds, excludeChallanId = null) {
     }
   }
 
+  for (const dispatch of dispatches) {
+    const gatePassKey = dispatch.gatePassNo ? normalizeName(dispatch.gatePassNo) : "";
+    if (gatePassKey && duplicateDispatchKeys.has(gatePassKey)) continue;
+
+    for (const item of dispatch.items || []) {
+      if (!item.planId) continue;
+      const pIdStr = item.planId.toString();
+
+      const addEntry = (map, key, entry) => {
+        const cur = map.get(key) || { pieces: 0, boxes: 0, loose: 0 };
+        map.set(key, {
+          pieces: cur.pieces + entry.total,
+          boxes: cur.boxes + entry.boxes,
+          loose: cur.loose + entry.loose,
+        });
+      };
+
+      const boxes = Number(item.boxes !== undefined && item.boxes !== null ? item.boxes : item.box) || 0;
+      const loose = Number(item.loose) || 0;
+      const unit = Number(item.unit) > 0 ? Number(item.unit) : 1;
+      const total = Number(item.totalQty) > 0
+        ? Number(item.totalQty)
+        : (Number(item.qty) > 0 ? Number(item.qty) : (boxes * unit + loose));
+      const parsed = { boxes, loose, total };
+
+      const bIdStr = item.bottleId ? item.bottleId.toString() : "";
+      const bNameStr = normalizeName(item.productName || item.bottleName);
+      if (bIdStr) addEntry(byPlanAndBottle, `${pIdStr}::id::${bIdStr}`, parsed);
+      if (bNameStr) addEntry(byPlanAndBottle, `${pIdStr}::name::${bNameStr}`, parsed);
+      addEntry(byPlan, pIdStr, parsed);
+    }
+  }
+
   return { byPlanAndBottle, byPlan };
 }
 
@@ -144,6 +208,9 @@ function getSoldStats(soldMaps, planId, bottleId, bottleName) {
     if (soldMaps.byPlanAndBottle.has(keyName)) {
       return soldMaps.byPlanAndBottle.get(keyName);
     }
+  }
+  if (soldMaps.byPlan && soldMaps.byPlan.has(pIdStr)) {
+    return soldMaps.byPlan.get(pIdStr);
   }
   return { pieces: 0, boxes: 0, loose: 0 };
 }
@@ -259,13 +326,13 @@ async function buildImportedChainMap(plans, planType = "LacquerPlan") {
  * - LacquerPlan: process C only (other processes get 0).
  * - PrintingPlan: all rows (plain and non-plain).
  */
-async function attachChallanSoldAndPending(plans, planType = "LacquerPlan", excludeChallanId = null) {
+async function attachChallanSoldAndPending(plans, planType = "LacquerPlan", excludeChallanId = null, asOfDate = null) {
   if (!plans) return plans;
   const list = Array.isArray(plans) ? plans : [plans];
   if (!list.length) return plans;
 
   const { allChainIds, chainIdsByPlan } = await buildImportedChainMap(list, planType);
-  const soldMaps = await getActiveChallanItemsForPlans(allChainIds, excludeChallanId);
+  const soldMaps = await getActiveChallanItemsForPlans(allChainIds, excludeChallanId, asOfDate);
 
   // Load bottlePerBox masters
   const masters = await BottlePerBox.find({ isDeleted: { $ne: true } })
@@ -445,11 +512,13 @@ async function attachChallanSoldAndPending(plans, planType = "LacquerPlan", excl
     if (totalSoldPieces > 0) {
       p.soldQty = totalSoldPieces;
       p.dispatchPendingQty = totalPendingPieces;
+      p.dispatchBalance = totalPendingPieces;
       p.soldBreakdown = soldBreakdown;
       p.pendingBreakdown = pendingBreakdown;
     } else {
       p.soldQty = null;
       p.dispatchPendingQty = null;
+      p.dispatchBalance = p.producedQty !== undefined ? Math.max(0, Number(p.producedQty) || 0) : null;
       p.soldBreakdown = null;
       p.pendingBreakdown = null;
     }
@@ -737,6 +806,23 @@ function isPlanRowFullySold(plan) {
   const order = Number(plan.orderQty) || 0;
   const sold = Number(plan.soldQty) || 0;
   return order > 0 && sold >= order;
+}
+
+/**
+ * Shared carry decision for previous-plan imports.
+ * A Printing row is carried only while its Sold column is below its Order Qty.
+ * A Lacquer row is carried while at least one linked Printing row is pending.
+ * With no linked Printing rows, preserve the existing Lacquer sold-column behavior.
+ */
+function isPreviousImportPrintingCarryable(plan) {
+  return Boolean(plan) && !isPlanRowFullySold(plan);
+}
+
+function isPreviousImportLacquerCarryable(lacquerPlan, linkedPrintingPlans = []) {
+  if (Array.isArray(linkedPrintingPlans) && linkedPrintingPlans.length > 0) {
+    return linkedPrintingPlans.some(plan => isPreviousImportPrintingCarryable(plan));
+  }
+  return Boolean(lacquerPlan) && !isPlanRowFullySold(lacquerPlan);
 }
 
 /**
@@ -1184,6 +1270,8 @@ module.exports = {
   checkPlanQuantityNotBelowSold,
   canDeletePlanRow,
   isPlanRowFullySold,
+  isPreviousImportPrintingCarryable,
+  isPreviousImportLacquerCarryable,
   getAvailableQuantityForChallanLine,
   linkChallanItemsToPlans,
 };

@@ -65,9 +65,48 @@ async function computePlanGroupKey(plan) {
   return `${dateStr}__${compId}__${brandId}__${canonicalBottle}`;
 }
 
+/**
+ * Normalizes variant names for consistent comparison.
+ * Uses the same normalization as the app already uses for variants.
+ * (case-insensitive, trims spaces, normalizes hyphens)
+ */
+function normalizeVariantName(name) {
+  if (!name) return '';
+  return String(name)
+    .trim()
+    .toUpperCase()
+    .replace(/\s+/g, ' ')
+    .replace(/\bROLL\s+ON\b/g, 'ROLLON')
+    .replace(/\bROLL-ON\b/g, 'ROLLON');
+}
+
+/**
+ * Computes the coloured stock key for a Printing row (non-Shreno).
+ * Coloured stock is specific to each variant, not aggregated by shade.
+ * 
+ * Key = [company, bottle, shade, variant]
+ * This ensures different variants (e.g. GODFATHER REVENGE vs GODFATHER) of the same
+ * shade (e.g. TR RED) each track their own coated stock separately.
+ * 
+ * @param {Object} printingPlan - The Printing Plan document
+ * @returns {string} The key for grouping coated stock
+ */
+function computeColouredStockKey(printingPlan) {
+  if (!printingPlan) return '';
+  
+  const compId = (printingPlan.companyId?._id || printingPlan.companyId || '').toString().trim();
+  const rawBottle = printingPlan.plainBottle || printingPlan.bottleName || '';
+  const shade = (printingPlan.coatingShade || '').trim().toUpperCase();
+  const variant = normalizeVariantName(printingPlan.printingToBeDone || printingPlan.printingVariant || '');
+  
+  return `${compId}|${rawBottle}|${shade}|${variant}`;
+}
+
 module.exports = {
   normalizeBottleName,
   formatPlanDate,
   resolveCanonicalPlainBottle,
-  computePlanGroupKey
+  computePlanGroupKey,
+  normalizeVariantName,
+  computeColouredStockKey
 };

@@ -1,6 +1,6 @@
-import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useMemo, useRef, useCallback, lazy, Suspense } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
-import { Link, useParams, useNavigate, useSearchParams } from 'react-router-dom';
+import { Link, useParams, useNavigate, useSearchParams, useOutlet, useLocation } from 'react-router-dom';
 import { fetchPrintingPlans, deletePrintingPlan } from '../../redux/slices/printingPlanSlice';
 import { fetchCompanies } from '../../redux/slices/companySlice';
 import { fetchBrands } from '../../redux/slices/brandSlice';
@@ -9,13 +9,17 @@ import { AbilityContext } from '../../context/AbilityContext';
 import API from '../../services/api';
 import Swal from 'sweetalert2';
 import Select from 'react-select';
-import ImportExcelModal from './ImportExcelModal';
+const ImportExcelModal = lazy(() => import('./ImportExcelModal'));
 import { usePrintingPlanLanguage } from '../../hooks/usePrintingPlanLanguage';
-import { usePrintingPlanInfiniteScroll } from '../../hooks/usePrintingPlanInfiniteScroll';
+import {
+  usePrintingPlanInfiniteScroll,
+  getSavedPrintingListState,
+  savePrintingListState,
+  clearSavedPrintingListState
+} from '../../hooks/usePrintingPlanInfiniteScroll';
 import { sortPrintingPlans } from '../../utils/printingPlanSort';
 import { buildMultipleContiguousGroups } from '../../utils/tableGrouping';
 import ZoomControl from '../../components/ZoomControl';
-import { downloadPrintingPlanExcel } from '../../utils/printingPlanExport';
 import { PrintingOrderQtyModal, PrintingReadyQtyModal } from '../../components/PrintingQuantityModals';
 import { getBalanceToMake, hasPositiveLooseQty, formatLooseText } from '../../utils/planQuantityUtils';
 const DoubleScrollContainer = ({ children, onScrollNearBottom }) => {
@@ -106,6 +110,9 @@ const DoubleScrollContainer = ({ children, onScrollNearBottom }) => {
 export default function PrintingPlan() {
   const dispatch = useDispatch();
   const navigate = useNavigate();
+  const outlet = useOutlet();
+  const location = useLocation();
+  const isChildRoute = /\/printing-plan\/(add|edit|view)(\/|$)/i.test(location.pathname);
   const [searchParams] = useSearchParams();
   const urlDate = searchParams.get('date');
   const ability = useAbility(AbilityContext);
@@ -121,7 +128,13 @@ export default function PrintingPlan() {
     const day = String(d.getDate()).padStart(2, '0');
     return `${year}-${month}-${day}`;
   };
-  const [selectedDate, setSelectedDate] = useState(urlDate || getTodayStr());
+  const initialSavedRef = useRef(undefined);
+  if (initialSavedRef.current === undefined) {
+    const rawSaved = getSavedPrintingListState();
+    initialSavedRef.current = (!urlDate || (rawSaved && rawSaved.selectedDate === urlDate)) ? rawSaved : null;
+  }
+  const savedState = initialSavedRef.current;
+  const [selectedDate, setSelectedDate] = useState(urlDate || savedState?.selectedDate || getTodayStr());
 
   useEffect(() => {
     if (urlDate) {
@@ -132,19 +145,15 @@ export default function PrintingPlan() {
   const [showImportModal, setShowImportModal] = useState(false);
   const [quantityModal, setQuantityModal] = useState({ type: null, plan: null });
 
-  const [fromDate, setFromDate] = useState('');
-  const [toDate, setToDate] = useState('');
-  const [search, setSearch] = useState('');
-  const [selectedCompanyId, setSelectedCompanyId] = useState('');
-  const [selectedBrandId, setSelectedBrandId] = useState('');
+  const [fromDate, setFromDate] = useState(savedState?.fromDate || '');
+  const [toDate, setToDate] = useState(savedState?.toDate || '');
+  const [search, setSearch] = useState(savedState?.search || '');
+  const [selectedCompanyId, setSelectedCompanyId] = useState(savedState?.selectedCompanyId || '');
+  const [selectedBrandId, setSelectedBrandId] = useState(savedState?.selectedBrandId || '');
 
   const [importing, setImporting] = useState(false);
   const [sendingPlanId, setSendingPlanId] = useState(null);
-
-  const [zoom, setZoom] = useState(() => {
-    const saved = localStorage.getItem('printingPlanZoom');
-    return saved ? parseInt(saved, 10) : 100;
-  });
+  const [zoom, setZoom] = useState(() => (savedState?.zoom ? savedState.zoom : 100));
 
   // Initialize infinite scroll hook with current filters
   const infiniteScroll = usePrintingPlanInfiniteScroll({
@@ -153,14 +162,66 @@ export default function PrintingPlan() {
     toDate,
     search,
     selectedCompanyId
-  });
+  }, savedState);
 
+  const hasLoadedOnceRef = useRef(Boolean(savedState && Array.isArray(savedState.items) && savedState.items.length > 0));
+  const lastLoadedAtRef = useRef(savedState?.lastLoadedAt || Date.now());
+  const wasChildRouteRef = useRef(isChildRoute);
+
+  const latestScrollRef = useRef({
+    scrollX: savedState?.scrollX || 0,
+    scrollY: savedState?.scrollY || 0,
+    tableScrollLeft: savedState?.tableScrollLeft || 0,
+    tableScrollTop: savedState?.tableScrollTop || 0
+  });
+  const isChildRouteRef = useRef(isChildRoute);
+  isChildRouteRef.current = isChildRoute;
   useEffect(() => {
-    localStorage.setItem('printingPlanZoom', zoom.toString());
-  }, [zoom]);
+    const onWinScroll = () => {
+      if (isChildRouteRef.current) return;
+      latestScrollRef.current.scrollX = window.scrollX;
+      latestScrollRef.current.scrollY = window.scrollY;
+    };
+    const onTableScroll = (e) => {
+      if (isChildRouteRef.current) return;
+      const target = e.target;
+      if (target && target.classList && target.classList.contains('printing-plan-main-scroll')) {
+        latestScrollRef.current.tableScrollLeft = target.scrollLeft;
+        latestScrollRef.current.tableScrollTop = target.scrollTop;
+      }
+    };
+    window.addEventListener('scroll', onWinScroll, { passive: true });
+    document.addEventListener('scroll', onTableScroll, { passive: true, capture: true });
+    return () => {
+      window.removeEventListener('scroll', onWinScroll);
+      document.removeEventListener('scroll', onTableScroll, { capture: true });
+    };
+  }, []);
+
+  const latestStateRef = useRef({});
+  latestStateRef.current = {
+    selectedDate, fromDate, toDate, search, selectedCompanyId, selectedBrandId, zoom,
+    items: infiniteScroll.items,
+    totals: infiniteScroll.totals,
+    cursor: infiniteScroll.cursor,
+    hasMore: infiniteScroll.hasMore,
+    lastLoadedAt: lastLoadedAtRef.current
+  };
+  useEffect(() => {
+    return () => {
+      const el = document.querySelector('.printing-plan-main-scroll');
+      savePrintingListState({
+        ...latestStateRef.current,
+        scrollX: latestScrollRef.current.scrollX,
+        scrollY: latestScrollRef.current.scrollY,
+        tableScrollLeft: el && !isChildRouteRef.current ? el.scrollLeft : latestScrollRef.current.tableScrollLeft,
+        tableScrollTop: el && !isChildRouteRef.current ? el.scrollTop : latestScrollRef.current.tableScrollTop
+      });
+    };
+  }, []);
 
   const fetchPlans = () => {
-    infiniteScroll.resetAndLoad();
+    infiniteScroll.refreshInBackground(Math.max(infiniteScroll.items.length, 10));
   };
 
   const openQuantityModal = (type, plan) => setQuantityModal({ type, plan });
@@ -198,14 +259,74 @@ export default function PrintingPlan() {
   useEffect(() => {
     if (isFirstMount.current) {
       isFirstMount.current = false;
-      infiniteScroll.resetAndLoad();
+      if (isChildRoute) return;
+      if (savedState && Array.isArray(savedState.items) && savedState.items.length > 0) {
+        hasLoadedOnceRef.current = true;
+        const restoreScroll = () => {
+          const el = document.querySelector('.printing-plan-main-scroll');
+          const topEl = document.querySelector('.top-scrollbar');
+          if (topEl) topEl.scrollLeft = savedState.tableScrollLeft || 0;
+          if (el) {
+            el.scrollLeft = savedState.tableScrollLeft || 0;
+            el.scrollTop = savedState.tableScrollTop || 0;
+          }
+          window.scrollTo(savedState.scrollX || 0, savedState.scrollY || 0);
+        };
+        requestAnimationFrame(() => {
+          restoreScroll();
+          setTimeout(restoreScroll, 60);
+        });
+        infiniteScroll.checkAndRefreshLight(savedState.lastLoadedAt, savedState.items.length).then((r) => {
+          if (r?.serverTime) lastLoadedAtRef.current = r.serverTime;
+          requestAnimationFrame(restoreScroll);
+        });
+      } else {
+        hasLoadedOnceRef.current = true;
+        lastLoadedAtRef.current = Date.now();
+        infiniteScroll.resetAndLoad();
+      }
       return;
     }
     const delayDebounceFn = setTimeout(() => {
+      clearSavedPrintingListState();
+      window.scrollTo(0, 0);
+      const el = document.querySelector('.printing-plan-main-scroll');
+      if (el) { el.scrollLeft = 0; el.scrollTop = 0; }
+      lastLoadedAtRef.current = Date.now();
       infiniteScroll.resetAndLoad();
     }, 400);
     return () => clearTimeout(delayDebounceFn);
   }, [selectedDate, fromDate, toDate, search, selectedCompanyId]);
+
+  // Restore scroll & run light delta check when returning from child route (Add/Edit/View)
+  useLayoutEffect(() => {
+    const prevChild = wasChildRouteRef.current;
+    wasChildRouteRef.current = isChildRoute;
+    if (prevChild && !isChildRoute) {
+      if (!hasLoadedOnceRef.current) {
+        hasLoadedOnceRef.current = true;
+        lastLoadedAtRef.current = Date.now();
+        infiniteScroll.resetAndLoad();
+        return;
+      }
+      const restoreScroll = () => {
+        const el = document.querySelector('.printing-plan-main-scroll');
+        const topEl = document.querySelector('.top-scrollbar');
+        if (topEl) topEl.scrollLeft = latestScrollRef.current.tableScrollLeft || 0;
+        if (el) {
+          el.scrollLeft = latestScrollRef.current.tableScrollLeft || 0;
+          el.scrollTop = latestScrollRef.current.tableScrollTop || 0;
+        }
+        window.scrollTo(latestScrollRef.current.scrollX || 0, latestScrollRef.current.scrollY || 0);
+      };
+      restoreScroll();
+      requestAnimationFrame(restoreScroll);
+      infiniteScroll.checkAndRefreshLight(lastLoadedAtRef.current, Math.max(infiniteScroll.items.length, 10)).then((r) => {
+        if (r?.serverTime) lastLoadedAtRef.current = r.serverTime;
+        requestAnimationFrame(restoreScroll);
+      });
+    }
+  }, [isChildRoute]);
 
   const handleCompanyChange = (companyId) => {
     setSelectedCompanyId(companyId);
@@ -223,6 +344,7 @@ export default function PrintingPlan() {
   };
 
   const handleReset = () => {
+    clearSavedPrintingListState();
     const todayStr = getTodayStr();
 
     setSelectedDate(todayStr);
@@ -253,7 +375,7 @@ export default function PrintingPlan() {
         }
 
         infiniteScroll.removeItem(id);
-        await infiniteScroll.resetAndLoad();
+        infiniteScroll.refreshInBackground(Math.max(infiniteScroll.items.length - 1, 10));
         Swal.fire('Deleted!', 'Plan has been deleted.', 'success');
       } catch (error) {
         Swal.fire('Delete failed', error?.message || 'Failed to delete plan', 'error');
@@ -435,6 +557,7 @@ export default function PrintingPlan() {
         Swal.fire('No Data', 'There is no data to export for the selected filters.', 'info');
         return;
       }
+      const { downloadPrintingPlanExcel } = await import('../../utils/printingPlanExport');
       await downloadPrintingPlanExcel({
         plans: infiniteScroll.items,
         date: (!fromDate && !toDate) ? selectedDate : '',
@@ -952,7 +1075,11 @@ export default function PrintingPlan() {
   };
 
   return (
-    <div className="page-content printing-plan-page printing-plan-list">
+    <>
+      <div
+        className="page-content printing-plan-page printing-plan-list"
+        style={isChildRoute ? { position: 'fixed', left: '-100000px', top: 0, width: '100%', visibility: 'hidden', pointerEvents: 'none' } : undefined}
+      >
       <style>{`
         tr.bottle-group-divider > td {
           border-top: 2px solid #adb5bd !important;
@@ -1132,12 +1259,29 @@ export default function PrintingPlan() {
           </div>
         </div>
 
-        <div className="p-0">
+        <div className="p-0 position-relative">
+          {infiniteScroll.isRefreshing && infiniteScroll.items.length > 0 && (
+            <div className="progress" style={{ height: '3px', borderRadius: 0, position: 'sticky', top: 0, zIndex: 20 }}>
+              <div className="progress-bar progress-bar-striped progress-bar-animated bg-primary" style={{ width: '100%' }} />
+            </div>
+          )}
           {/* Data Rendering */}
-          {infiniteScroll.status === 'loadingFirst' ? (
-            <div className="text-center py-5">
-              <div className="spinner-border text-primary" role="status">
-                <span className="visually-hidden">Loading...</span>
+          {infiniteScroll.status === 'loadingFirst' && infiniteScroll.items.length === 0 ? (
+            <div className="printing-plan-loading-first">
+              <div className="progress" style={{ height: '3px', borderRadius: 0 }}>
+                <div className="progress-bar progress-bar-striped progress-bar-animated bg-primary" style={{ width: '100%' }} />
+              </div>
+              <div className="p-3">
+                {[...Array(6)].map((_, idx) => (
+                  <div key={idx} className="placeholder-glow d-flex gap-3 py-2 border-bottom">
+                    <span className="placeholder col-1 rounded" style={{ height: '18px' }} />
+                    <span className="placeholder col-2 rounded" style={{ height: '18px' }} />
+                    <span className="placeholder col-2 rounded" style={{ height: '18px' }} />
+                    <span className="placeholder col-3 rounded" style={{ height: '18px' }} />
+                    <span className="placeholder col-2 rounded" style={{ height: '18px' }} />
+                    <span className="placeholder col-1 rounded" style={{ height: '18px' }} />
+                  </div>
+                ))}
               </div>
             </div>
           ) : infiniteScroll.status === 'error' ? (
@@ -1213,11 +1357,15 @@ export default function PrintingPlan() {
         </div>
       </div>
 
-      <ImportExcelModal
-        show={showImportModal}
-        onClose={() => setShowImportModal(false)}
-        onImportComplete={() => fetchPlans()}
-      />
+      {showImportModal && (
+        <Suspense fallback={null}>
+          <ImportExcelModal
+            show={showImportModal}
+            onClose={() => setShowImportModal(false)}
+            onImportComplete={() => fetchPlans()}
+          />
+        </Suspense>
+      )}
       {quantityModal.type === 'order' && (
         <PrintingOrderQtyModal
           show
@@ -1234,6 +1382,8 @@ export default function PrintingPlan() {
           onSave={fetchPlans}
         />
       )}
-    </div>
+      </div>
+      {outlet}
+    </>
   );
 }

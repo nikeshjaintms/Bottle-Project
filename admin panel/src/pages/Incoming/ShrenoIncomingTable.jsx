@@ -3,60 +3,105 @@ import { Link } from 'react-router-dom';
 import { Can } from '../../context/AbilityContext';
 import { formatDateDDMMYY } from '../../utils/dateFormatter';
 
-export default function ShrenoIncomingTable({ incomings, handleDelete, bottleFilter, startIndex = 0 }) {
-  // Process and group the data
+export default function ShrenoIncomingTable({
+  incomings = [],
+  oldStockRows = [],
+  currentPage = 1,
+  getOldStockBoxAndQty,
+  handleDelete,
+  handleDeleteItem,
+  bottleFilter,
+  startIndex = 0
+}) {
+  // Preserve backend chronological / OLD-STOCK-first order; group consecutive rows with the same non-empty PO No.
+  // Backend already filters items for bottleFilter (including unmatched_*, BottleSpec IDs, and connected bottles).
   const groupedData = useMemo(() => {
     if (!incomings || !incomings.length) return [];
-    
-    // Sort incomings by poNo (if exists), then by date
-    const sortedIncomings = [...incomings].sort((a, b) => {
-      const poA = a.poNo || `no-po-${a._id}`;
-      const poB = b.poNo || `no-po-${b._id}`;
-      if (poA !== poB) return poA.localeCompare(poB);
-      return new Date(a.date) - new Date(b.date);
-    });
 
     const groups = [];
-    let currentPo = null;
+    let currentGroupKey = null;
     let currentGroup = null;
-    let srNoCounter = startIndex + 1;
+    let rowCounter = startIndex + 1;
 
-    sortedIncomings.forEach(inc => {
-      // In this system, each incoming record can have multiple items
-      // We will flatten them into challanRows for easier rendering
-      let validItems = inc.items;
-      if (bottleFilter) {
-        validItems = inc.items.filter(item => {
-          const itemBottleId = item.bottleId?._id || item.bottleId;
-          return itemBottleId === bottleFilter;
-        });
-      }
-      if (validItems.length === 0) return;
+    incomings.forEach((inc) => {
+      const itemsToRender = Array.isArray(inc.items) ? inc.items : [];
+      const trimmedPo = inc.poNo ? String(inc.poNo).trim() : '';
+      const isOldStockDoc = Boolean(
+        inc.isOpeningBalance ||
+        inc.isOldStock ||
+        String(inc.deliveryNumber || inc.challanNo || '').trim().toUpperCase() === 'OLD STOCK'
+      );
 
-      validItems.forEach(item => {
-        const groupKey = inc.poNo || `no-po-${inc._id}`;
-
-        if (groupKey !== currentPo) {
-          currentPo = groupKey;
+      if (itemsToRender.length === 0) {
+        if (bottleFilter) return;
+        const groupKey = trimmedPo ? `po-${trimmedPo}` : `no-po-${inc._id}`;
+        if (groupKey !== currentGroupKey) {
+          currentGroupKey = groupKey;
           currentGroup = {
-            srNo: srNoCounter++,
             poDate: inc.poDate,
-            poNo: inc.poNo,
-            poOrderQty: inc.poOrderQty || 0,
+            poNo: trimmedPo || null,
+            poOrderQty: Number(inc.poOrderQty) || 0,
             challanRows: []
           };
           groups.push(currentGroup);
         }
-        
         currentGroup.challanRows.push({
           id: inc._id,
-          date: inc.documentDate || inc.createdAt,
-          deliveryNumber: inc.deliveryNumber,
+          inc,
+          itemIdx: -1,
+          originalItemIdx: -1,
+          rowSrNo: rowCounter++,
+          isEmptyItems: true,
+          isOldStockDoc,
+          isImported: Boolean(inc.isImported),
+          date: inc.documentDate || inc.date || inc.createdAt,
+          deliveryNumber: inc.deliveryNumber || inc.challanNo || '-',
           vehicleNo: inc.vehicleNo || '',
-          bottleName: item.bottleId?.bottleName || 'Unknown',
-          box: item.box || 0,
-          qtyPerBox: item.qty || 0,
-          totalQty: item.totalQty || 0
+          bottleName: '-',
+          box: 0,
+          qtyPerBox: 0,
+          totalQty: 0
+        });
+        return;
+      }
+
+      itemsToRender.forEach((item, itemIdx) => {
+        const groupKey = (!isOldStockDoc && trimmedPo) ? `po-${trimmedPo}` : `no-po-${inc._id}`;
+
+        if (groupKey !== currentGroupKey) {
+          currentGroupKey = groupKey;
+          currentGroup = {
+            poDate: isOldStockDoc ? null : inc.poDate,
+            poNo: isOldStockDoc ? null : (trimmedPo || null),
+            poOrderQty: isOldStockDoc ? 0 : (Number(inc.poOrderQty) || 0),
+            challanRows: []
+          };
+          groups.push(currentGroup);
+        }
+
+        const originalItemIdx = item._originalItemIndex !== undefined ? item._originalItemIndex : itemIdx;
+        const resolvedBottleName =
+          item.bottleId?.plainBottleName ||
+          item.bottleId?.bottleName ||
+          item.bottleName ||
+          'Unknown';
+
+        currentGroup.challanRows.push({
+          id: inc._id,
+          inc,
+          itemIdx,
+          originalItemIdx,
+          rowSrNo: rowCounter++,
+          isEmptyItems: false,
+          isOldStockDoc,
+          isImported: Boolean(inc.isImported),
+          date: inc.documentDate || inc.date || inc.createdAt,
+          deliveryNumber: inc.deliveryNumber || inc.challanNo || '-',
+          vehicleNo: inc.vehicleNo || '',
+          bottleName: resolvedBottleName,
+          box: Number(item.box) || 0,
+          qtyPerBox: Number(item.qty) || 0,
+          totalQty: Number(item.totalQty) || 0
         });
       });
     });
@@ -69,22 +114,24 @@ export default function ShrenoIncomingTable({ incomings, handleDelete, bottleFil
     [groupedData]
   );
 
-  // Calculate totals
+  // Calculate page totals
   const totals = useMemo(() => {
     let totalPoOrderQty = 0;
     let totalBox = 0;
     let totalIncomingQty = 0;
 
     groupedData.forEach(group => {
-      totalPoOrderQty += group.poOrderQty; // Summed ONCE per PO group
+      totalPoOrderQty += Number(group.poOrderQty) || 0; // Summed ONCE per PO group
       group.challanRows.forEach(row => {
-        totalBox += row.box;
-        totalIncomingQty += row.totalQty;
+        totalBox += Number(row.box) || 0;
+        totalIncomingQty += Number(row.totalQty) || 0;
       });
     });
 
     return { totalPoOrderQty, totalBox, totalIncomingQty };
   }, [groupedData]);
+
+  const hasCalculatedOldStock = currentPage === 1 && Array.isArray(oldStockRows) && oldStockRows.length > 0;
 
   return (
     <div className="table-responsive companies-list-desktop">
@@ -105,15 +152,55 @@ export default function ShrenoIncomingTable({ incomings, handleDelete, bottleFil
             <th className="py-3 text-uppercase small fw-bold text-muted text-center">Action</th>
           </tr>
         </thead>
-        <tbody>
+        <tbody className="fw-bold">
+          {/* Automatic Calculated OLD STOCK Row (Page 1 only, matching normal IncomingList) */}
+          {hasCalculatedOldStock && oldStockRows.map((osRow, osIdx) => {
+            const { box, qty } = getOldStockBoxAndQty
+              ? getOldStockBoxAndQty(osRow)
+              : { box: osRow.box ?? '—', qty: osRow.qty ?? '—' };
+            return (
+              <tr key={`old-stock-${osIdx}`} className="align-middle border-bottom" style={{ backgroundColor: '#f8fafc' }}>
+                <td className="py-3 ps-4 text-center text-muted fw-bold">—</td>
+                <td className="py-3 text-center text-muted">—</td>
+                <td className="py-3 text-center text-muted">—</td>
+                <td className="py-3 text-center text-muted">—</td>
+                <td className="py-3">
+                  <div className="d-flex align-items-center gap-2">
+                    <span className="fw-semibold text-dark">{osRow.bottleName}</span>
+                    <span className="badge bg-primary-subtle text-primary border border-primary-subtle px-2 py-0.5" style={{ fontSize: '10px', fontWeight: 600 }}>
+                      OLD STOCK
+                    </span>
+                  </div>
+                </td>
+                <td className="py-3 fw-500">
+                  {formatDateDDMMYY(osRow.documentDate || osRow.date)}
+                </td>
+                <td className="py-3 fw-bold text-muted">—</td>
+                {showVehicleCol && <td className="py-3 text-muted">—</td>}
+                <td className="py-3 text-center">
+                  {typeof box === 'number' ? box.toLocaleString() : box}
+                </td>
+                <td className="py-3 text-center">
+                  {typeof qty === 'number' ? qty.toLocaleString() : qty}
+                </td>
+                <td className={`py-3 text-center fw-bold ${osRow.totalQty < 0 ? 'text-danger' : 'text-success'}`}>
+                  {osRow.totalQty?.toLocaleString()}
+                </td>
+                <td className="py-3 text-center">
+                  {/* Calculated display-only row: no action buttons */}
+                </td>
+              </tr>
+            );
+          })}
+
           {groupedData.map((group) => {
             return group.challanRows.map((row, idx) => (
-              <tr key={`${row.id}-${idx}`} className="align-middle border-bottom transition-all hover-bg-light">
+              <tr key={`${row.id}-${row.itemIdx}-${idx}`} className="align-middle border-bottom transition-all hover-bg-light">
+                <td className="py-3 ps-4 text-center fw-bold text-muted" style={{ fontSize: 13 }}>
+                  {String(row.rowSrNo).padStart(2, '0')}
+                </td>
                 {idx === 0 && (
                   <>
-                    <td className="py-3 ps-4 text-center fw-bold" rowSpan={group.challanRows.length}>
-                      {group.srNo}
-                    </td>
                     <td className="py-3 text-center" rowSpan={group.challanRows.length}>
                       {group.poDate ? formatDateDDMMYY(group.poDate) : '-'}
                     </td>
@@ -125,48 +212,91 @@ export default function ShrenoIncomingTable({ incomings, handleDelete, bottleFil
                     </td>
                   </>
                 )}
-                <td className="py-3">
-                  <div className="d-flex align-items-center gap-2">
-                    <span className="fw-500">{row.bottleName}</span>
-                  </div>
-                </td>
-                <td className="py-3 text-muted">
-                  {row.deliveryNumber === 'OLD STOCK' 
-                    ? '-' 
-                    : formatDateDDMMYY(row.date)}
-                </td>
-                <td className="py-3">
-                  <span className="fw-500">{row.deliveryNumber}</span>
-                </td>
-                {showVehicleCol && (
-                  <td className="py-3">
-                    <span className="fw-500">{row.vehicleNo?.trim() ? row.vehicleNo : '-'}</span>
-                  </td>
+                {row.isEmptyItems ? (
+                  <>
+                    <td className="py-3 text-muted small">No items</td>
+                    <td className="py-3 text-muted">
+                      {row.isOldStockDoc ? '-' : formatDateDDMMYY(row.date)}
+                    </td>
+                    <td className="py-3">
+                      <span className="fw-500">{row.deliveryNumber}</span>
+                      {row.isImported && (
+                        <span className="badge bg-secondary-subtle text-secondary border ms-1" style={{ fontSize: 10 }}>Imported</span>
+                      )}
+                    </td>
+                    {showVehicleCol && (
+                      <td className="py-3">
+                        <span className="fw-500">{row.vehicleNo?.trim() ? row.vehicleNo : '-'}</span>
+                      </td>
+                    )}
+                    <td className="py-3 text-center fw-500">0</td>
+                    <td className="py-3 text-center text-muted">0</td>
+                    <td className="py-3 text-center fw-bold text-success">0</td>
+                  </>
+                ) : (
+                  <>
+                    <td className="py-3">
+                      <div className="d-flex align-items-center gap-2">
+                        <span className="fw-500">{row.bottleName}</span>
+                        {row.isOldStockDoc && (
+                          <span className="badge bg-primary-subtle text-primary border border-primary-subtle px-2 py-0.5" style={{ fontSize: '10px', fontWeight: 600 }}>
+                            OLD STOCK
+                          </span>
+                        )}
+                      </div>
+                    </td>
+                    <td className="py-3 text-muted">
+                      {row.isOldStockDoc
+                        ? '-'
+                        : formatDateDDMMYY(row.date)}
+                    </td>
+                    <td className="py-3">
+                      <span className="fw-500">{row.deliveryNumber}</span>
+                      {row.isImported && (
+                        <span className="badge bg-secondary-subtle text-secondary border ms-1" style={{ fontSize: 10 }}>Imported</span>
+                      )}
+                    </td>
+                    {showVehicleCol && (
+                      <td className="py-3">
+                        <span className="fw-500">{row.vehicleNo?.trim() ? row.vehicleNo : '-'}</span>
+                      </td>
+                    )}
+                    <td className="py-3 text-center fw-500">{row.box}</td>
+                    <td className="py-3 text-center text-muted">{row.qtyPerBox}</td>
+                    <td className="py-3 text-center fw-bold text-success">{row.totalQty.toLocaleString()}</td>
+                  </>
                 )}
-                <td className="py-3 text-center fw-500">{row.box}</td>
-                <td className="py-3 text-center text-muted">{row.qtyPerBox}</td>
-                <td className="py-3 text-center fw-bold text-success">{row.totalQty.toLocaleString()}</td>
                 <td className="py-3 text-center">
-                  <Can I="read" a="shreno-incoming">
-                    <Link to={`/incoming/view/${row.id}`} className="btn btn-sm btn-outline-info border-0 rounded-3 shadow-none p-2 mx-1" title="View">
-                      <i className="bi bi-eye" style={{ fontSize: '14px' }}></i>
-                    </Link>
-                  </Can>
-                  <Can I="edit" a="shreno-incoming">
-                    <Link to={`/incoming/edit/${row.id}`} className="btn btn-sm btn-outline-primary border-0 rounded-3 shadow-none p-2 mx-1" title="Edit">
-                      <i className="bi bi-pencil-square" style={{ fontSize: '14px' }}></i>
-                    </Link>
-                  </Can>
-                  <Can I="delete" a="shreno-incoming">
-                    <button onClick={() => handleDelete(row.id, row.deliveryNumber)} className="btn btn-sm btn-outline-danger border-0 rounded-3 shadow-none p-2 mx-1" title="Delete">
-                      <i className="bi bi-trash" style={{ fontSize: '14px' }}></i>
-                    </button>
-                  </Can>
+                  <div className="d-flex justify-content-center gap-2">
+                    <Can I="read" a="incoming">
+                      <Link to={`/incoming/view/${row.id}`} className="btn btn-sm btn-outline-info border-0 rounded-3 shadow-none p-2" title="View">
+                        <i className="bi bi-eye" style={{ fontSize: '14px' }}></i>
+                      </Link>
+                    </Can>
+                    <Can I="edit" a="incoming">
+                      <Link to={`/incoming/edit/${row.id}`} className="btn btn-sm btn-outline-primary border-0 rounded-3 shadow-none p-2" title="Edit">
+                        <i className="bi bi-pencil-square" style={{ fontSize: '14px' }}></i>
+                      </Link>
+                    </Can>
+                    <Can I="delete" a="incoming">
+                      <button
+                        onClick={() => (
+                          handleDeleteItem && !row.isEmptyItems
+                            ? handleDeleteItem(row.inc, row.originalItemIdx)
+                            : handleDelete(row.id, row.deliveryNumber)
+                        )}
+                        className="btn btn-sm btn-outline-danger border-0 rounded-3 shadow-none p-2"
+                        title="Delete"
+                      >
+                        <i className="bi bi-trash" style={{ fontSize: '14px' }}></i>
+                      </button>
+                    </Can>
+                  </div>
                 </td>
               </tr>
             ));
           })}
-          
+
           {/* Totals Row */}
           {groupedData.length > 0 && (
             <tr className="bg-light fw-bold">

@@ -49,11 +49,7 @@ export function compareBrands(aBrand, bBrand) {
   if (!aBrand) return 1;
   if (!bBrand) return -1;
 
-  const brandA = String(aBrand).toLowerCase();
-  const brandB = String(bBrand).toLowerCase();
-  if (brandA < brandB) return -1;
-  if (brandA > brandB) return 1;
-  return 0;
+  return String(aBrand).localeCompare(String(bBrand), undefined, { numeric: true, sensitivity: 'base' });
 }
 
 export function sortPrintingPlans(a, b) {
@@ -97,7 +93,13 @@ export function sortPrintingPlans(a, b) {
     return 0;
   }
 
-  // 1.5. Source Group ID (keeps Excel merged groups strictly contiguous)
+  // 1.5. Brand Name
+  const brandA = a.brandId?.name || a.brandName;
+  const brandB = b.brandId?.name || b.brandName;
+  const brandCompare = compareBrands(brandA, brandB);
+  if (brandCompare !== 0) return brandCompare;
+
+  // 2. Source Group ID (keeps each brand's Excel merged groups contiguous)
   if (a.sourceGroupId && b.sourceGroupId) {
       if (a.sourceGroupId < b.sourceGroupId) return -1;
       if (a.sourceGroupId > b.sourceGroupId) return 1;
@@ -106,12 +108,6 @@ export function sortPrintingPlans(a, b) {
   } else if (b.sourceGroupId) {
       return 1;
   }
-
-  // 2. Brand Name
-  const brandA = a.brandId?.name || a.brandName;
-  const brandB = b.brandId?.name || b.brandName;
-  const brandCompare = compareBrands(brandA, brandB);
-  if (brandCompare !== 0) return brandCompare;
 
   // 3. Import Group and Index / GroupId (strictly preserves same-group sequence as Lacquer Plan)
   const groupA = a.importGroupId || a.groupId || a.lacquerPlanId?.importGroupId || a.lacquerPlanId?.groupId ? String(a.importGroupId || a.groupId || a.lacquerPlanId?.importGroupId || a.lacquerPlanId?.groupId) : '';

@@ -647,12 +647,12 @@ function parseChallanData(ocrResult, companies, bottlePerBoxes) {
 
   // Find PO Number
   let poNo = "";
-  let poMatch = fullText.match(/(?:po|p\.o\.)[\s\W]*(?:no|number|#|:)[\s\W]*((?=[A-Za-z0-9/-\s]*\d)[A-Za-z0-9/-]+)/i);
+  let poMatch = fullText.match(/(?:po|p\.o\.|purchase\s*order)[\s\W]*(?:no|number|#|:)[\s\W]*((?=[A-Za-z0-9/-\s]*\d)[A-Za-z0-9/-]+)/i);
   if (poMatch) poNo = poMatch[1].trim();
 
   // Find PO Date
   let poDate = "";
-  const poDateMatch = fullText.match(new RegExp(`(?:po|p\\.o\\.)\\s*date[\\s:]*${dateRegexStr}`, "i"));
+  const poDateMatch = fullText.match(new RegExp(`(?:po|p\\.o\\.|purchase\\s*order)\\s*date[\\s:]*${dateRegexStr}`, "i"));
   if (poDateMatch) {
     poDate = poDateMatch[1].trim();
   }
@@ -716,8 +716,6 @@ function parseChallanData(ocrResult, companies, bottlePerBoxes) {
     } else {
       poDate = d;
     }
-  } else if (documentDate) {
-    poDate = documentDate; // fallback if PO date not found
   }
 
   let matchedCompanyId = null;

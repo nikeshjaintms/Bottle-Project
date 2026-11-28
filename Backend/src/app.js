@@ -33,8 +33,8 @@ app.use(express.json({ limit: "50mb" }));
 app.use(express.urlencoded({ limit: "50mb", extended: true }));
 const { initRequestCache } = require('./middleware/cache.middleware');
 app.use(initRequestCache);
-const { gzipCompression } = require('./middleware/compression.middleware');
-app.use(gzipCompression);
+const compression = require("compression");
+app.use(compression());
 
 app.use("/uploads", express.static("uploads"));
 

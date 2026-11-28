@@ -360,13 +360,40 @@ export default function ViewShernoChallan() {
                     )}
                   </td>
                   <td className="text-center p-2 border border-dark fw-bold align-middle">
-                    {item.box || item.boxCount || '-'}
+                    {Array.isArray(item.bottleLines) && item.bottleLines.length > 1 ? (
+                      <div className="d-flex flex-column gap-1">
+                        {item.bottleLines.map((bl, bIdx) => (
+                          <div key={bIdx}>
+                            {Number(bl.loose) > 0 ? `${Number(bl.boxes) || 0} + (1*${Number(bl.loose)})` : (Number(bl.boxes) || 0)}
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      item.box || item.boxCount || '-'
+                    )}
                   </td>
                   <td className="text-center p-2 border border-dark fw-bold align-middle">
-                    {item.unit || '-'}
+                    {Array.isArray(item.bottleLines) && item.bottleLines.length > 1 ? (
+                      <div className="d-flex flex-column gap-1">
+                        {item.bottleLines.map((bl, bIdx) => (
+                          <div key={bIdx}>{bl.bottlePerBox || '-'}</div>
+                        ))}
+                      </div>
+                    ) : (
+                      item.unit || '-'
+                    )}
                   </td>
                   <td className="text-center p-2 border border-dark fw-bold align-middle">
-                    {item.total ? Number(item.total).toLocaleString('en-IN') : '-'}
+                    {Array.isArray(item.bottleLines) && item.bottleLines.length > 1 ? (
+                      <div className="d-flex flex-column gap-1">
+                        {item.bottleLines.map((bl, bIdx) => {
+                          const blTotal = bl.total !== undefined ? Number(bl.total) : ((Number(bl.boxes) || 0) * (Number(bl.bottlePerBox) || 0) + (Number(bl.loose) || 0));
+                          return <div key={bIdx}>{blTotal ? blTotal.toLocaleString('en-IN') : '-'}</div>;
+                        })}
+                      </div>
+                    ) : (
+                      item.total ? Number(item.total).toLocaleString('en-IN') : '-'
+                    )}
                   </td>
                 </tr>
               ))}

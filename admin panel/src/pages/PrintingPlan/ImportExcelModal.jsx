@@ -74,7 +74,7 @@ export default function ImportExcelModal({ show, onClose, onImportComplete }) {
       try {
         const res = await API.post('/printing-plan/commit-import', { datesToImport });
         if (res.data.success) {
-          Swal.fire('Import Completed', `Imported ${res.data.data.totalImported} records for ${dateData.date}.`, 'success');
+          Swal.fire('Import Completed', `${res.data.message} Date: ${dateData.date}.`, 'success');
           onImportComplete();
           handleReset();
           onClose();
@@ -114,7 +114,7 @@ export default function ImportExcelModal({ show, onClose, onImportComplete }) {
       try {
         const res = await API.post('/printing-plan/commit-import', { datesToImport });
         if (res.data.success) {
-          Swal.fire('Import Completed', `Successfully imported ${res.data.data.totalImported} records.`, 'success');
+          Swal.fire('Import Completed', res.data.message, 'success');
           onImportComplete();
           handleReset();
           onClose();

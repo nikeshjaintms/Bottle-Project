@@ -1,4 +1,4 @@
-﻿import { useState, useEffect } from 'react';
+import { useState, useEffect } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { useDispatch, useSelector } from 'react-redux';
 import {
@@ -8,6 +8,7 @@ import {
 } from '../../../redux/slices/deliveryChallanSlice';
 import API from '../../../services/api';
 import Swal from 'sweetalert2';
+import { getSavedListState, clearListState, useListScrollPersistence } from '../../../hooks/useListStateCache';
 
 export default function ShernoChallanList() {
   const dispatch = useDispatch();
@@ -15,12 +16,28 @@ export default function ShernoChallanList() {
     (state) => state.deliveryChallans
   );
 
+  const cacheKey = 'challan:sherno';
+  const savedState = getSavedListState(cacheKey);
   const search = searchTerm || '';
   const [searchParams, setSearchParams] = useSearchParams();
   const urlPage = searchParams.get('page') || '';
-  const currentPage = Number(urlPage) || page || 1;
-  const [itemsPerPage, setItemsPerPage] = useState(10);
+  const currentPage = Number(urlPage) || savedState?.currentPage || page || 1;
+  const [itemsPerPage, setItemsPerPage] = useState(savedState?.itemsPerPage || 10);
   const [downloadingId, setDownloadingId] = useState(null);
+
+  useEffect(() => {
+    if (!urlPage && savedState?.currentPage > 1) {
+      setSearchParams({ page: savedState.currentPage }, { replace: true });
+    }
+  }, []);
+
+  const { resetScroll } = useListScrollPersistence({
+    cacheKey,
+    tableSelector: '.table-responsive',
+    savedState,
+    getSnapshot: () => ({ currentPage, itemsPerPage, search }),
+    deps: [challans.length]
+  });
 
   useEffect(() => {
     dispatch(
@@ -154,7 +171,7 @@ export default function ShernoChallanList() {
                 </tr>
               </thead>
               <tbody>
-                {loading ? (
+                {loading && challans.length === 0 ? (
                   <tr>
                     <td colSpan={8} className="text-center py-5">
                       <div className="spinner-border text-primary spinner-border-sm me-2" />

@@ -1,26 +1,53 @@
 import { useState, useRef, useCallback, useEffect } from 'react';
 import API from '../services/api';
 
+// In-memory state (survives SPA navigation, resets on F5 / refresh / new tab / user change)
+const getActiveUserId = () => {
+  try {
+    const raw = localStorage.getItem('user');
+    return raw ? String(JSON.parse(raw)?._id || '') : '';
+  } catch {
+    return '';
+  }
+};
+let savedPrintingListState = null;
+export const getSavedPrintingListState = () => {
+  if (!savedPrintingListState) return null;
+  if (savedPrintingListState.userId && savedPrintingListState.userId !== getActiveUserId()) {
+    savedPrintingListState = null;
+    return null;
+  }
+  return savedPrintingListState;
+};
+export const savePrintingListState = (state) => {
+  savedPrintingListState = state ? { ...state, userId: getActiveUserId() } : null;
+};
+export const clearSavedPrintingListState = () => { savedPrintingListState = null; };
+
 /**
  * Custom hook for infinite scroll pagination on Printing Plan list
  * Robust state machine: status = idle | loadingFirst | loadingMore | error | done
  * No timeout can leave status stuck; totals and list fetch independently
  */
-export const usePrintingPlanInfiniteScroll = (filters) => {
+export const usePrintingPlanInfiniteScroll = (filters, initialSavedState = null) => {
   const { selectedDate, fromDate, toDate, search, selectedCompanyId } = filters;
 
+  const hasInitialSaved = Boolean(initialSavedState && Array.isArray(initialSavedState.items) && initialSavedState.items.length > 0);
   // State machine for list (not a boolean 'loading')
   const [status, setStatus] = useState('idle'); // idle | loadingFirst | loadingMore | error | done
-  const [items, setItems] = useState([]);
-  const [totals, setTotals] = useState(null);
-  const [cursor, setCursor] = useState(null);
-  const [hasMore, setHasMore] = useState(true);
+  const [isRefreshing, setIsRefreshing] = useState(false);
+  const [items, setItems] = useState(() => hasInitialSaved ? initialSavedState.items : []);
+  const [totals, setTotals] = useState(() => hasInitialSaved ? (initialSavedState.totals || null) : null);
+  const [cursor, setCursor] = useState(() => hasInitialSaved ? (initialSavedState.cursor || null) : null);
+  const [hasMore, setHasMore] = useState(() => hasInitialSaved ? Boolean(initialSavedState.hasMore) : true);
   const [error, setError] = useState(null);
 
   // Request management
   const abortControllerRef = useRef(null);
   const requestIdRef = useRef(0);
-  const loadedIdsRef = useRef(new Set());
+  const loadedIdsRef = useRef(new Set(hasInitialSaved ? initialSavedState.items.map(i => String(i._id)) : []));
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
   const loadingMoreRef = useRef(false);
   const sentinelRef = useRef(null);
   const loadTimeoutRef = useRef(null);
@@ -59,7 +86,7 @@ export const usePrintingPlanInfiniteScroll = (filters) => {
   // Fetch paginated page with 20-second timeout
   const fetchPage = useCallback(async (pageC, requestId) => {
     const params = {
-      limit: 50,
+      limit: 10,
       date: (!fromDate && !toDate) ? selectedDate : '',
       fromDate,
       toDate,
@@ -194,6 +221,84 @@ export const usePrintingPlanInfiniteScroll = (filters) => {
     }
   }, [status, hasMore, cursor, fetchPage]);
 
+  // Background refresh: keep existing rows visible, re-fetch same number of pages (10 at a time), replace in place
+  const refreshInBackground = useCallback(async (targetCount = null) => {
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+    }
+    if (loadTimeoutRef.current) {
+      clearTimeout(loadTimeoutRef.current);
+    }
+
+    abortControllerRef.current = new AbortController();
+    requestIdRef.current += 1;
+    const requestId = requestIdRef.current;
+    loadingMoreRef.current = false;
+
+    const desiredCount = Math.max(10, targetCount || itemsRef.current.length || 10);
+    const pagesToFetch = Math.max(1, Math.ceil(desiredCount / 10));
+    setIsRefreshing(true);
+
+    try {
+      const collected = [];
+      const seenIds = new Set();
+      let nextC = null;
+      let more = false;
+
+      for (let p = 0; p < pagesToFetch; p++) {
+        const pageData = await fetchPage(p === 0 ? null : nextC, requestId);
+        if (requestId !== requestIdRef.current || !pageData) return;
+        for (const it of pageData.items) {
+          const idStr = String(it._id);
+          if (!seenIds.has(idStr)) {
+            seenIds.add(idStr);
+            collected.push(it);
+          }
+        }
+        nextC = pageData.nextCursor;
+        more = pageData.hasMore;
+        if (!more || !nextC) break;
+      }
+
+      if (requestId === requestIdRef.current) {
+        loadedIdsRef.current = seenIds;
+        setItems(collected);
+        setCursor(nextC);
+        setHasMore(more);
+        setError(null);
+        setStatus(collected.length === 0 ? 'done' : 'idle');
+      }
+    } catch (err) {
+      if (err.name === 'AbortError' || err.name === 'CanceledError' || err.code === 'ERR_CANCELED' || err.message === 'canceled') {
+        return;
+      }
+    } finally {
+      if (requestId === requestIdRef.current) {
+        setIsRefreshing(false);
+      }
+    }
+
+    fetchTotals().then(totalsData => {
+      if (requestId === requestIdRef.current && totalsData) {
+        setTotals(totalsData);
+      }
+    });
+  }, [fetchPage, fetchTotals]);
+
+  const checkAndRefreshLight = useCallback(async (sinceMs, targetCount = null) => {
+    try {
+      const res = await API.get('/printing-plan/changes', { params: { since: sinceMs || '' } });
+      if (res.data && res.data.changed === false) {
+        return { changed: false, serverTime: res.data.serverTime || Date.now() };
+      }
+      await refreshInBackground(targetCount);
+      return { changed: true, serverTime: res.data?.serverTime || Date.now() };
+    } catch {
+      await refreshInBackground(targetCount);
+      return { changed: true, serverTime: Date.now() };
+    }
+  }, [refreshInBackground]);
+
   // Retry on error
   const retryLoad = useCallback(() => {
     if (status === 'error' && cursor) {
@@ -224,10 +329,13 @@ export const usePrintingPlanInfiniteScroll = (filters) => {
     cursor,
     hasMore,
     loading,
+    isRefreshing,
     status,
     error,
     sentinelRef,
     resetAndLoad,
+    refreshInBackground,
+    checkAndRefreshLight,
     loadNextPage,
     retryLoad,
     updateItem,

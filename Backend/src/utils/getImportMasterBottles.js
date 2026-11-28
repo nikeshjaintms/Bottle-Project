@@ -42,8 +42,24 @@ async function getImportMasterBottles(companyId) {
             }).select('bottleName code _id').lean();
 
             for (const spec of specs) {
-                const bottleName = spec.bottleName || '';
-                if (!bottleName || bottleNamesSeen.has(bottleName)) continue;
+                const bottleName = (spec.bottleName || '').trim();
+                const code = (spec.code || '').trim();
+                if (!bottleName) continue;
+
+                const aliases = [bottleName];
+                if (code) {
+                    aliases.push(code, `${bottleName} ${code}`, `${bottleName} (${code})`);
+                }
+
+                if (bottleNamesSeen.has(bottleName)) {
+                    const existing = bottles.find(b => b.bottleName === bottleName && b.source === 'BottleSpec');
+                    if (existing && code) {
+                        for (const a of aliases) {
+                            if (!existing.bottleNames.includes(a)) existing.bottleNames.push(a);
+                        }
+                    }
+                    continue;
+                }
                 
                 bottleNamesSeen.add(bottleName);
                 bottles.push({
@@ -51,7 +67,7 @@ async function getImportMasterBottles(companyId) {
                     plainBottleName: bottleName,  // BottleSpec maps 1:1 with plain name in display
                     _id: spec._id,
                     source: 'BottleSpec',
-                    bottleNames: [bottleName],  // For compatibility with matching functions
+                    bottleNames: aliases,  // For compatibility with matching functions
                     code: spec.code
                 });
             }

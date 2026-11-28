@@ -1,4 +1,4 @@
-﻿import { useState, useEffect } from 'react';
+import { useState, useEffect } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { useDispatch, useSelector } from 'react-redux';
 import {
@@ -7,6 +7,7 @@ import {
   setSearchTerm,
 } from '../../../redux/slices/deliveryChallanSlice';
 import Swal from 'sweetalert2';
+import { getSavedListState, clearListState, useListScrollPersistence } from '../../../hooks/useListStateCache';
 
 export default function ShayonaChallanList() {
   const dispatch = useDispatch();
@@ -14,11 +15,27 @@ export default function ShayonaChallanList() {
     (state) => state.deliveryChallans
   );
 
+  const cacheKey = 'challan:shayona';
+  const savedState = getSavedListState(cacheKey);
   const search = searchTerm || '';
   const [searchParams, setSearchParams] = useSearchParams();
   const urlPage = searchParams.get('page') || '';
-  const currentPage = Number(urlPage) || page || 1;
-  const [itemsPerPage, setItemsPerPage] = useState(10);
+  const currentPage = Number(urlPage) || savedState?.currentPage || page || 1;
+  const [itemsPerPage, setItemsPerPage] = useState(savedState?.itemsPerPage || 10);
+
+  useEffect(() => {
+    if (!urlPage && savedState?.currentPage > 1) {
+      setSearchParams({ page: savedState.currentPage }, { replace: true });
+    }
+  }, []);
+
+  const { resetScroll } = useListScrollPersistence({
+    cacheKey,
+    tableSelector: '.table-responsive',
+    savedState,
+    getSnapshot: () => ({ currentPage, itemsPerPage, search }),
+    deps: [challans.length]
+  });
 
   useEffect(() => {
     dispatch(

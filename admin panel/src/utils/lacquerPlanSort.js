@@ -63,11 +63,7 @@ export function compareBrands(aBrand, bBrand) {
   if (!aBrand) return 1;
   if (!bBrand) return -1;
 
-  const brandA = String(aBrand).toLowerCase();
-  const brandB = String(bBrand).toLowerCase();
-  if (brandA < brandB) return -1;
-  if (brandA > brandB) return 1;
-  return 0;
+  return String(aBrand).localeCompare(String(bBrand), undefined, { numeric: true, sensitivity: 'base' });
 }
 
 /**
@@ -118,19 +114,19 @@ export function sortLacquerPlans(a, b) {
   const bottleCompare = compareBottleNames(bottleA, bottleB);
   if (bottleCompare !== 0) return bottleCompare;
 
-  // 3. Process
+  // 3. Brand Name
+  const brandA = a.brandId?.name || a.brandName;
+  const brandB = b.brandId?.name || b.brandName;
+  const brandCompare = compareBrands(brandA, brandB);
+  if (brandCompare !== 0) return brandCompare;
+
+  // 4. Process
   const processA = String(a.process || 'C').trim().toUpperCase();
   const processB = String(b.process || 'C').trim().toUpperCase();
   if (processA !== processB) {
     if (processA < processB) return -1;
     if (processA > processB) return 1;
   }
-
-  // 4. Brand Name
-  const brandA = a.brandId?.name || a.brandName;
-  const brandB = b.brandId?.name || b.brandName;
-  const brandCompare = compareBrands(brandA, brandB);
-  if (brandCompare !== 0) return brandCompare;
 
   // 5. Import Group and Index / GroupId
   const groupA = a.importGroupId || a.groupId ? String(a.importGroupId || a.groupId) : '';

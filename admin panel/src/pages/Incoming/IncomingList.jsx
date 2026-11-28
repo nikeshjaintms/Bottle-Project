@@ -16,6 +16,7 @@ import api from '../../services/api';
 import * as XLSX from 'xlsx';
 import { formatDateDDMMYY } from '../../utils/dateFormatter';
 import FinancialYearDropdown from '../../components/FinancialYearDropdown';
+import { getSavedListState, clearListState, useListScrollPersistence } from '../../hooks/useListStateCache';
 
 function formatFYDisplay(fy) {
   if (!fy || String(fy).toLowerCase() === 'all') return 'All years';
@@ -57,22 +58,38 @@ export default function IncomingList() {
   const { items: bottlePerBoxes } = useSelector(state => state.bottlePerBox);
   const { bottleSpecs } = useSelector(state => state.bottleSpecs);
 
-  const [searchTerm, setSearchTerm] = useState('');
-  const [statusFilter, setStatusFilter] = useState('');
+  const { companyId } = useParams();
+  const navigate = useNavigate();
+  const cacheKey = `incoming:${companyId || 'all'}`;
+  const savedState = getSavedListState(cacheKey);
+
+  const [searchTerm, setSearchTerm] = useState(() => savedState?.searchTerm || '');
+  const [statusFilter, setStatusFilter] = useState(() => savedState?.statusFilter || '');
   const itemsPerPage = 10;
   const [showImportModal, setShowImportModal] = useState(false);
   
-  const [fromDate, setFromDate] = useState('');
-  const [toDate, setToDate] = useState('');
-  const [bottleFilter, setBottleFilter] = useState('');
+  const [fromDate, setFromDate] = useState(() => savedState?.fromDate || '');
+  const [toDate, setToDate] = useState(() => savedState?.toDate || '');
+  const [bottleFilter, setBottleFilter] = useState(() => savedState?.bottleFilter || '');
   const { selectedFY, setFinancialYear } = useFinancialYear();
-  
-  const { companyId } = useParams();
-  const navigate = useNavigate();
   
   const [searchParams, setSearchParams] = useSearchParams();
   const urlPage = searchParams.get("page") || '';
-  const currentPage = Number(urlPage) || page || 1;
+  const currentPage = Number(urlPage) || savedState?.currentPage || page || 1;
+
+  useEffect(() => {
+    if (!urlPage && savedState?.currentPage > 1) {
+      setSearchParams({ page: savedState.currentPage }, { replace: true });
+    }
+  }, []);
+
+  const { resetScroll } = useListScrollPersistence({
+    cacheKey,
+    tableSelector: '.table-responsive',
+    savedState,
+    getSnapshot: () => ({ searchTerm, statusFilter, fromDate, toDate, bottleFilter, currentPage }),
+    deps: [incomings?.length]
+  });
 
   useEffect(() => {
     dispatch(fetchCompanies({ pagination: "false" }));
@@ -92,6 +109,21 @@ export default function IncomingList() {
     return false;
   }, [companyId, companies]);
 
+  const isPgpCompany = React.useMemo(() => {
+    if (!companyId || !companies) return false;
+    if (companyId === '6a17daebe933dc474615eb95') return true;
+    const selectedCompany = companies.find(c => c._id === companyId);
+    const name = String(selectedCompany?.name || '').trim().toUpperCase();
+    return name.includes('PGP') || name.includes('PGPL');
+  }, [companyId, companies]);
+
+  const showPgpPoCols = React.useMemo(() => {
+    if (!isPgpCompany || !Array.isArray(incomings)) return false;
+    return incomings.some(inc => Boolean(inc.poDate || (inc.poNo && String(inc.poNo).trim()) || (inc.poOrderQty !== null && inc.poOrderQty !== undefined && inc.poOrderQty !== 0)));
+  }, [isPgpCompany, incomings]);
+
+  const showPoCols = isShreno || showPgpPoCols;
+
   const selectedCompany = React.useMemo(() => {
     if (!companyId || !companies) return null;
     return companies.find(c => c._id === companyId);
@@ -102,19 +134,22 @@ export default function IncomingList() {
   const { data: allIncomings } = useSelector(state => state.incoming);
   const [allIncomingsForBottles, setAllIncomingsForBottles] = useState([]);
 
+  const [bottlesLoadedForCompany, setBottlesLoadedForCompany] = useState(false);
   useEffect(() => {
     if (companyId) {
+      setAllIncomingsForBottles([]);
+      setBottlesLoadedForCompany(false);
       // Fetch all incoming records for this company without pagination
       api.get('/incoming', { params: { pagination: 'false', companyId, search: '', status: '' } }).then(res => {
         if (res.data && res.data.data) {
           setAllIncomingsForBottles(res.data.data);
         }
-      }).catch(() => {});
+      }).catch(() => {}).finally(() => setBottlesLoadedForCompany(true));
     }
   }, [companyId, dispatch]);
 
   const availableBottlesWithRecords = React.useMemo(() => {
-    const dataToUse = allIncomingsForBottles.length > 0 ? allIncomingsForBottles : incomings;
+    const dataToUse = companyId ? allIncomingsForBottles : incomings;
     if (!dataToUse || !Array.isArray(dataToUse) || dataToUse.length === 0) return [];
     
     const bpbMap = new Map((bottlePerBoxes || []).map(b => [String(b._id), b]));
@@ -144,8 +179,18 @@ export default function IncomingList() {
       }
     });
     
-    return Array.from(foundMap.values());
-  }, [allIncomingsForBottles, incomings, bottlePerBoxes]);
+    const allFound = Array.from(foundMap.values());
+    const validNamed = allFound.filter(b => {
+      const name = String(b.bottleName || b.plainBottleName || '').trim().toLowerCase();
+      return name && name !== 'unmapped' && name !== 'unknown';
+    });
+    const list = validNamed.length > 0 ? validNamed : allFound;
+    return list.sort((a, b) => {
+      const nameA = (a.bottleName || a.plainBottleName || '').toLowerCase();
+      const nameB = (b.bottleName || b.plainBottleName || '').toLowerCase();
+      return nameA.localeCompare(nameB, undefined, { numeric: true, sensitivity: 'base' });
+    });
+  }, [allIncomingsForBottles, incomings, bottlePerBoxes, companyId]);
 
   const getOldStockBoxAndQty = React.useCallback((osRow) => {
     let qty = Number(osRow?.qty) > 0 ? Number(osRow.qty) : (Number(osRow?.bottlePerBox) > 0 ? Number(osRow.bottlePerBox) : null);
@@ -175,9 +220,11 @@ export default function IncomingList() {
   }, [bottlePerBoxes]);
 
   // Auto-select first bottle when company changes (only once per company)
-  const [autoSelectDone, setAutoSelectDone] = useState(false);
+  const [autoSelectDone, setAutoSelectDone] = useState(Boolean(savedState?.bottleFilter));
+  const prevCompanyIdRef = React.useRef(companyId);
   useEffect(() => {
-    if (companyId) {
+    if (companyId && prevCompanyIdRef.current !== companyId) {
+      prevCompanyIdRef.current = companyId;
       setAutoSelectDone(false);
       setBottleFilter('');
     }
@@ -193,8 +240,11 @@ export default function IncomingList() {
   }, [availableBottlesWithRecords, autoSelectDone, companyId, bottleFilter]);
 
   useEffect(() => {
+    if (companyId && (!bottlesLoadedForCompany || (!autoSelectDone && bottleFilter === '' && availableBottlesWithRecords.length > 0))) {
+      return;
+    }
     dispatch(fetchIncoming({ page: currentPage, limit: itemsPerPage, search: searchTerm, status: statusFilter, companyId, fromDate, toDate, bottleName: bottleFilter, financialYear: selectedFY }));
-  }, [dispatch, currentPage, itemsPerPage, searchTerm, statusFilter, companyId, fromDate, toDate, bottleFilter, selectedFY]);
+  }, [dispatch, currentPage, itemsPerPage, searchTerm, statusFilter, companyId, fromDate, toDate, bottleFilter, selectedFY, bottlesLoadedForCompany, autoSelectDone, availableBottlesWithRecords.length]);
   
   const handlePageChange = (newPage) => {
     setSearchParams({ page: newPage });
@@ -485,8 +535,8 @@ export default function IncomingList() {
                       .map(b => ({ value: b._id, label: b.bottleName || b.plainBottleName }))
                   }
                   value={
-                    bottleFilter && bottleFilter !== '' 
-                      ? { value: bottleFilter, label: availableBottlesWithRecords?.find(b => String(b._id) === String(bottleFilter))?.bottleName || availableBottlesWithRecords?.find(b => String(b._id) === String(bottleFilter))?.plainBottleName || 'Unknown' } 
+                    bottleFilter && bottleFilter !== '' && availableBottlesWithRecords?.some(b => String(b._id) === String(bottleFilter))
+                      ? { value: bottleFilter, label: availableBottlesWithRecords.find(b => String(b._id) === String(bottleFilter))?.bottleName || availableBottlesWithRecords.find(b => String(b._id) === String(bottleFilter))?.plainBottleName } 
                       : null
                   }
                   onChange={(selected) => {
@@ -574,7 +624,7 @@ export default function IncomingList() {
         </div>
         
         <div className="dash-card-body p-0">
-          {loading ? (
+          {loading && (!incomings || incomings.length === 0) && (!oldStockRows || oldStockRows.length === 0) ? (
             <div className="p-5 text-center text-muted">
               <div className="spinner-border text-primary mb-3" />
               <div>Loading Incoming Register...</div>
@@ -585,25 +635,34 @@ export default function IncomingList() {
               No incoming records found.
             </div>
           ) : isShreno ? (
-            <ShrenoIncomingTable incomings={sortedIncomings} handleDelete={handleDelete} bottleFilter={bottleFilter} startIndex={(currentPage - 1) * itemsPerPage} />
+            <ShrenoIncomingTable
+              incomings={sortedIncomings}
+              oldStockRows={oldStockRows}
+              currentPage={currentPage}
+              getOldStockBoxAndQty={getOldStockBoxAndQty}
+              handleDelete={handleDelete}
+              handleDeleteItem={handleDeleteItem}
+              bottleFilter={bottleFilter}
+              startIndex={(currentPage - 1) * itemsPerPage}
+            />
           ) : (
             <div className="table-responsive companies-list-desktop">
               <table className="data-table">
                 <thead>
                   <tr>
                     <th className="py-3 text-uppercase small fw-bold text-muted ps-4 text-start" style={{ width: 80 }}>Sr No</th>
-                    <th className="py-3 text-uppercase small fw-bold text-muted text-center" style={{ width: 80 }}>Image</th>
-                    <th className="py-3 text-uppercase small fw-bold text-muted">Date</th>
-                    <th className="py-3 text-uppercase small fw-bold text-muted">Challan / Delivery No</th>
-                    {showVehicleCol && <th className="py-3 text-uppercase small fw-bold text-muted text-nowrap">Vehicle No</th>}
-                    {!companyId && <th className="py-3 text-uppercase small fw-bold text-muted">Bill To</th>}
-                    {isShreno && (
+                    {showPoCols && (
                       <>
                         <th className="py-3 text-uppercase small fw-bold text-muted">PO Date</th>
                         <th className="py-3 text-uppercase small fw-bold text-muted">PO No</th>
                         <th className="py-3 text-uppercase small fw-bold text-muted">PO Qty</th>
                       </>
                     )}
+                    <th className="py-3 text-uppercase small fw-bold text-muted text-center" style={{ width: 80 }}>Image</th>
+                    <th className="py-3 text-uppercase small fw-bold text-muted">Date</th>
+                    <th className="py-3 text-uppercase small fw-bold text-muted">Challan / Delivery No</th>
+                    {showVehicleCol && <th className="py-3 text-uppercase small fw-bold text-muted text-nowrap">Vehicle No</th>}
+                    {!companyId && <th className="py-3 text-uppercase small fw-bold text-muted">Bill To</th>}
                     <th className="py-3 text-uppercase small fw-bold text-muted">Bottle Name</th>
                     <th className="py-3 text-uppercase small fw-bold text-muted text-center">No of boxes</th>
                     <th className="py-3 text-uppercase small fw-bold text-muted text-center">Qty</th>
@@ -611,13 +670,20 @@ export default function IncomingList() {
                     <th className="py-3 text-uppercase small fw-bold text-muted text-center">Action</th>
                   </tr>
                 </thead>
-                <tbody>
+                <tbody className="fw-bold">
                   {/* Automatic Calculated OLD STOCK Row (Prompt BX: Page 1 only) */}
                   {currentPage === 1 && oldStockRows && oldStockRows.map((osRow, osIdx) => (
                     <tr key={`old-stock-${osIdx}`} className="align-middle border-bottom" style={{ backgroundColor: '#f8fafc' }}>
                       <td className="py-3 ps-4 text-start">
                         <span className="text-muted fw-bold" style={{ fontSize: 13 }}>—</span>
                       </td>
+                      {showPoCols && (
+                        <>
+                          <td className="py-3 text-center border-bottom">—</td>
+                          <td className="py-3 text-center border-bottom">—</td>
+                          <td className="py-3 text-center border-bottom">—</td>
+                        </>
+                      )}
                       <td className="text-center py-3">
                         <div className="bg-light rounded p-1 d-inline-block text-muted">
                           <i className="bi bi-clock-history fs-5"></i>
@@ -630,13 +696,6 @@ export default function IncomingList() {
                       {showVehicleCol && <td className="border-bottom">—</td>}
                       {!companyId && (
                         <td className="border-bottom">—</td>
-                      )}
-                      {isShreno && (
-                        <>
-                          <td className="py-3 text-center border-bottom">—</td>
-                          <td className="py-3 text-center border-bottom">—</td>
-                          <td className="py-3 text-center border-bottom">—</td>
-                        </>
                       )}
                       <td className="py-3 border-bottom">
                         <div className="d-flex align-items-center gap-2">
@@ -671,6 +730,32 @@ export default function IncomingList() {
                     // Backend handles connected bottle filtering
                     let itemsToRender = inc.items || [];
 
+                    const getIncPoKey = (doc) => {
+                      if (!doc || doc.deliveryNumber === 'OLD STOCK') return null;
+                      const poNo = String(doc.poNo || '').trim();
+                      const poDate = doc.poDate ? formatDateDDMMYY(doc.poDate) : '';
+                      const poQty = Number(doc.poOrderQty) || 0;
+                      if (!poNo && !poDate && !poQty) return null;
+                      return `${poDate}|${poNo}|${poQty}`;
+                    };
+
+                    const curPoKey = showPoCols ? getIncPoKey(inc) : null;
+                    const prevPoKey = (showPoCols && index > 0) ? getIncPoKey(sortedIncomings[index - 1]) : null;
+                    const isFirstInPoGroup = !curPoKey || curPoKey !== prevPoKey;
+                    let poGroupRowSpan = itemsToRender.length || 1;
+                    if (showPoCols && curPoKey && isFirstInPoGroup) {
+                      for (let j = index + 1; j < sortedIncomings.length; j++) {
+                        const nextDoc = sortedIncomings[j];
+                        if (getIncPoKey(nextDoc) === curPoKey) {
+                          const nextItems = nextDoc.items || [];
+                          if (nextItems.length === 0 && bottleFilter) continue;
+                          poGroupRowSpan += nextItems.length || 1;
+                        } else {
+                          break;
+                        }
+                      }
+                    }
+
                     if (itemsToRender.length === 0) {
                       if (bottleFilter) return null; // Don't show empty challenges if filtering
                       return (
@@ -680,6 +765,13 @@ export default function IncomingList() {
                               {String((currentPage - 1) * itemsPerPage + index + 1).padStart(2, '0')}
                             </span>
                           </td>
+                          {showPoCols && isFirstInPoGroup && (
+                            <>
+                              <td rowSpan={poGroupRowSpan} className="py-3 text-center border-bottom">{inc.poDate ? formatDateDDMMYY(inc.poDate) : '-'}</td>
+                              <td rowSpan={poGroupRowSpan} className="py-3 text-center fw-bold text-primary border-bottom">{inc.poNo || '-'}</td>
+                              <td rowSpan={poGroupRowSpan} className="py-3 text-center border-bottom">{inc.poOrderQty ? inc.poOrderQty.toLocaleString() : '-'}</td>
+                            </>
+                          )}
                           <td className="text-center py-3">
                             {(inc.images && inc.images.length > 0) || inc.image ? (
                               <img 
@@ -710,13 +802,6 @@ export default function IncomingList() {
                             <td className="fw-500 text-nowrap">{inc.vehicleNo?.trim() ? inc.vehicleNo : '-'}</td>
                           )}
                           {!companyId && <td>{inc.billToId?.name || '-'}</td>}
-                          {isShreno && (
-                            <>
-                              <td className="py-3 text-center">{inc.poDate ? formatDateDDMMYY(inc.poDate) : '-'}</td>
-                              <td className="py-3 text-center fw-bold text-primary">{inc.poNo || '-'}</td>
-                              <td className="py-3 text-center">{inc.poOrderQty ? inc.poOrderQty.toLocaleString() : '-'}</td>
-                            </>
-                          )}
                           <td colSpan={4} className="text-center text-muted small py-3">No items</td>
                           <td className="py-3 text-center">
                             <div className="d-flex justify-content-center gap-2">
@@ -752,6 +837,19 @@ export default function IncomingList() {
                                       {String((currentPage - 1) * itemsPerPage + index + 1).padStart(2, '0')}
                                     </span>
                                   </td>
+                                  {showPoCols && isFirstInPoGroup && (
+                                    <>
+                                      <td rowSpan={poGroupRowSpan} className="py-3 text-center border-bottom">
+                                        {inc.poDate ? formatDateDDMMYY(inc.poDate) : '-'}
+                                      </td>
+                                      <td rowSpan={poGroupRowSpan} className="py-3 text-center fw-bold text-primary border-bottom">
+                                        {inc.poNo || '-'}
+                                      </td>
+                                      <td rowSpan={poGroupRowSpan} className="py-3 text-center border-bottom">
+                                        {inc.poOrderQty ? inc.poOrderQty.toLocaleString() : '-'}
+                                      </td>
+                                    </>
+                                  )}
                                   <td rowSpan={itemsToRender.length} className="text-center py-3 border-bottom">
                                     {(inc.images && inc.images.length > 0) || inc.image ? (
                                       <img 
@@ -787,19 +885,6 @@ export default function IncomingList() {
                                     <td rowSpan={itemsToRender.length} className="border-bottom">
                                       {inc.billToId?.name || '-'}
                                     </td>
-                                  )}
-                                  {isShreno && (
-                                    <>
-                                      <td rowSpan={itemsToRender.length} className="py-3 text-center border-bottom">
-                                        {inc.poDate ? formatDateDDMMYY(inc.poDate) : '-'}
-                                      </td>
-                                      <td rowSpan={itemsToRender.length} className="py-3 text-center fw-bold text-primary border-bottom">
-                                        {inc.poNo || '-'}
-                                      </td>
-                                      <td rowSpan={itemsToRender.length} className="py-3 text-center border-bottom">
-                                        {inc.poOrderQty ? inc.poOrderQty.toLocaleString() : '-'}
-                                      </td>
-                                    </>
                                   )}
                                 </>
                               )}

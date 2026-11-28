@@ -10,6 +10,7 @@ router.post("/", lacquerPlanController.createPlan);
 router.post("/layout", auth, lacquerPlanController.previewPlanLayout);
 router.get("/paginated", lacquerPlanController.getPlansPaginated);
 router.get("/totals", lacquerPlanController.getPlansTotals);
+router.get("/changes", lacquerPlanController.getPlanChanges);
 router.get("/", lacquerPlanController.getPlans);
 router.get("/validate-stock", lacquerPlanController.validateStockWarning);
 router.get("/month-status", lacquerPlanController.getMonthStatus);

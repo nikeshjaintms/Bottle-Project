@@ -172,6 +172,13 @@ const findExactMasterBottle = (text, exactBottles) => {
 };
 
 /**
+ * Strip leading zeros from integer numeric runs (e.g. "PSR-0198-0185" -> "PSR-198-185")
+ * while keeping decimals like "1.55" or "0.5" intact.
+ */
+const stripLeadingZerosFromNumbers = (str) =>
+  String(str || '').replace(/(^|[^0-9.])0+(\d+)/g, '$1$2');
+
+/**
  * Match bottle name using the same multi-stage master matcher as TPP
  * (exact + alias -> alphanumeric strict -> word-prefix -> fuzzy >= 0.75),
  * trying primaryText first and falling back to sheetName if primaryText is unmatched.
@@ -192,7 +199,23 @@ const matchShrenoBottleLikeTpp = (primaryText, sheetName, masterBottles) => {
     return { bottle: null, res };
   };
 
-  const primaryAttempt = tryMatch(primaryText);
+  const tryMatchWithZeroFallback = (candidateText) => {
+    const firstAttempt = tryMatch(candidateText);
+    if (firstAttempt?.bottle || firstAttempt?.res?.ambiguous) {
+      return firstAttempt;
+    }
+    const clean = normText(candidateText);
+    const noZeros = stripLeadingZerosFromNumbers(clean);
+    if (noZeros && noZeros !== clean) {
+      const zeroAttempt = tryMatch(noZeros);
+      if (zeroAttempt?.bottle || zeroAttempt?.res?.ambiguous) {
+        return zeroAttempt;
+      }
+    }
+    return firstAttempt;
+  };
+
+  const primaryAttempt = tryMatchWithZeroFallback(primaryText);
   if (primaryAttempt?.bottle) {
     return {
       bottle: primaryAttempt.bottle,
@@ -216,7 +239,7 @@ const matchShrenoBottleLikeTpp = (primaryText, sheetName, masterBottles) => {
 
   const sheetClean = normText(sheetName);
   if (sheetClean && normBottleExact(sheetClean) !== normBottleExact(primaryText)) {
-    const sheetAttempt = tryMatch(sheetClean);
+    const sheetAttempt = tryMatchWithZeroFallback(sheetClean);
     if (sheetAttempt?.bottle) {
       return {
         bottle: sheetAttempt.bottle,
@@ -236,6 +259,22 @@ const matchShrenoBottleLikeTpp = (primaryText, sheetName, masterBottles) => {
         suggestedBottles: sheetAttempt.res.suggestedBottles,
         suggestion: sheetAttempt.res.suggestion || null
       };
+    }
+
+    // Fallback when sheet name encodes "<CODE>-<DESIGN>" without parentheses (e.g. "PSR-550-425-14OZ BABY BOY")
+    const codePrefixMatch = sheetClean.match(/^([A-Z]{1,5}-?\d{2,4}-\d{2,4})(?:\s*-\s*|\s+)(.+)$/i);
+    if (codePrefixMatch && codePrefixMatch[1]) {
+      const prefixAttempt = tryMatchWithZeroFallback(codePrefixMatch[1]);
+      if (prefixAttempt?.bottle) {
+        return {
+          bottle: prefixAttempt.bottle,
+          method: prefixAttempt.res?.isFuzzy ? 'SHEET_FUZZY_TPP' : 'SHEET_FALLBACK_TPP',
+          ambiguous: false,
+          matchNote: prefixAttempt.res?.matchNote || null,
+          suggestedBottles: [],
+          suggestion: prefixAttempt.res?.suggestion || null
+        };
+      }
     }
   }
 

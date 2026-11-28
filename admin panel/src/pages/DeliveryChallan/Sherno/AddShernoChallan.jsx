@@ -1255,16 +1255,32 @@ export default function AddShernoChallan() {
 
                         {lIdx === 0 && (
                           <td rowSpan={numLines}>
-                            <input
-                              type="number"
-                              className="form-control text-center font-monospace"
-                              placeholder="64"
-                              value={line.unit}
-                              onChange={(e) => handleGroupUnitChange(gIdx, e.target.value)}
-                              title="BottlePerBox for this plain bottle group"
-                              required={Boolean(group.plainBottle || line.description)}
-                              style={{ height: 38, fontSize: 13, borderRadius: 8 }}
-                            />
+                            {Array.isArray(line.bottleLines) && line.bottleLines.length > 1 ? (
+                              <div className="d-flex flex-column gap-1 align-items-center">
+                                {line.bottleLines.map((sr, srIdx) => (
+                                  <input
+                                    key={srIdx}
+                                    type="number"
+                                    className="form-control text-center font-monospace bg-light"
+                                    value={sr.bottlePerBox || ''}
+                                    readOnly
+                                    title={`${sr.bottleName || 'Bottle'} BPB`}
+                                    style={{ height: 34, fontSize: 13, borderRadius: 8 }}
+                                  />
+                                ))}
+                              </div>
+                            ) : (
+                              <input
+                                type="number"
+                                className="form-control text-center font-monospace"
+                                placeholder="64"
+                                value={line.unit}
+                                onChange={(e) => handleGroupUnitChange(gIdx, e.target.value)}
+                                title="BottlePerBox for this plain bottle group"
+                                required={Boolean(group.plainBottle || line.description)}
+                                style={{ height: 38, fontSize: 13, borderRadius: 8 }}
+                              />
+                            )}
                           </td>
                         )}
 

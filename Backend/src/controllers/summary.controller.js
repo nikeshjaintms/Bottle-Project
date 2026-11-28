@@ -644,23 +644,60 @@ async function computeSummaryShrenoData({ bottleId, fromDate, toDate, search, fi
 
 exports.getIncomingPaginated = async (req, res) => {
   try {
-    const { companyId, bottleId, page = 1, limit = DEFAULT_LIMIT, cursor, fromDate, toDate, search, financialYear } = req.query;
+    const { companyId, bottleId, page = 1, limit = DEFAULT_LIMIT, cursor, fromDate, toDate, search, financialYear, includeTotals } = req.query;
     if (!companyId) {
       return res.status(400).json({ success: false, message: "companyId parameter is required" });
     }
 
-    const { allItems, oldStockItems } = await computeSummaryIncomingData({
+    const { allItems, processedItems, oldStockItems } = await computeSummaryIncomingData({
       companyId, bottleId, fromDate, toDate, search, financialYear
     });
 
     const paged = paginateSummaryRows(allItems, { cursor, page, limit });
+    const data = {
+      ...paged,
+      oldStockItems: (!cursor && paged.page === 1) ? oldStockItems : []
+    };
+
+    if (includeTotals === '1') {
+      let totalQty = 0;
+      let totalBoxes = 0;
+      let oldStockTotal = 0;
+      const bottleMap = new Map();
+      for (const row of processedItems) {
+        totalQty += Number(row.totalQty) || 0;
+        totalBoxes += Number(row.box) || 0;
+        if (!bottleMap.has(row.bottleId)) {
+          bottleMap.set(row.bottleId, { name: row.bottleName, qty: 0, boxes: 0 });
+        }
+        const bData = bottleMap.get(row.bottleId);
+        bData.qty += Number(row.totalQty) || 0;
+        bData.boxes += Number(row.box) || 0;
+      }
+      for (const r of oldStockItems) {
+        oldStockTotal += Number(r.totalQty) || 0;
+      }
+      totalQty += oldStockTotal;
+      const recordCount = allItems.length;
+      data.totals = {
+        totalCount: recordCount,
+        totalQty,
+        totalBoxes,
+        recordCount,
+        oldStockTotal,
+        bottleCount: bottleMap.size,
+        bottles: Array.from(bottleMap.entries()).map(([id, b]) => ({
+          bottleId: id,
+          bottleName: b.name,
+          qty: b.qty,
+          boxes: b.boxes
+        }))
+      };
+    }
 
     res.json({
       success: true,
-      data: {
-        ...paged,
-        oldStockItems: (!cursor && paged.page === 1) ? oldStockItems : []
-      }
+      data
     });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
@@ -673,7 +710,7 @@ exports.getIncomingPaginated = async (req, res) => {
  */
 exports.getDispatchPaginated = async (req, res) => {
   try {
-    const { companyId, bottleId, page = 1, limit = DEFAULT_LIMIT, cursor, fromDate, toDate, search, financialYear } = req.query;
+    const { companyId, bottleId, page = 1, limit = DEFAULT_LIMIT, cursor, fromDate, toDate, search, financialYear, includeTotals } = req.query;
     if (!companyId) {
       return res.status(400).json({ success: false, message: "companyId parameter is required" });
     }
@@ -683,10 +720,41 @@ exports.getDispatchPaginated = async (req, res) => {
     });
 
     const paged = paginateSummaryRows(allItems, { cursor, page, limit });
+    const data = { ...paged };
+
+    if (includeTotals === '1') {
+      let totalQty = 0;
+      let totalBoxes = 0;
+      const bottleMap = new Map();
+      for (const row of allItems) {
+        totalQty += Number(row.totalQty) || 0;
+        totalBoxes += Number(row.box) || 0;
+        if (!bottleMap.has(row.bottleId)) {
+          bottleMap.set(row.bottleId, { name: row.bottleName, qty: 0, boxes: 0 });
+        }
+        const bData = bottleMap.get(row.bottleId);
+        bData.qty += Number(row.totalQty) || 0;
+        bData.boxes += Number(row.box) || 0;
+      }
+      const recordCount = allItems.length;
+      data.totals = {
+        totalCount: recordCount,
+        totalQty,
+        totalBoxes,
+        recordCount,
+        bottleCount: bottleMap.size,
+        bottles: Array.from(bottleMap.entries()).map(([id, b]) => ({
+          bottleId: id,
+          bottleName: b.name,
+          qty: b.qty,
+          boxes: b.boxes
+        }))
+      };
+    }
 
     res.json({
       success: true,
-      data: paged
+      data
     });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
@@ -699,19 +767,50 @@ exports.getDispatchPaginated = async (req, res) => {
  */
 exports.getShrenoIncomingPaginated = async (req, res) => {
   try {
-    const { page = 1, limit = DEFAULT_LIMIT, cursor, fromDate, toDate, search, bottleId, financialYear } = req.query;
-    const { allItems, oldStockItems } = await computeSummaryShrenoData({
+    const { page = 1, limit = DEFAULT_LIMIT, cursor, fromDate, toDate, search, bottleId, financialYear, includeTotals } = req.query;
+    const { allItems, processedItems, oldStockItems } = await computeSummaryShrenoData({
       bottleId, fromDate, toDate, search, financialYear
     });
 
     const paged = paginateSummaryRows(allItems, { cursor, page, limit });
+    const data = {
+      ...paged,
+      oldStockItems: (!cursor && paged.page === 1) ? oldStockItems : []
+    };
+
+    if (includeTotals === '1') {
+      let totalQty = 0;
+      let oldStockTotal = 0;
+      const bottleMap = new Map();
+      for (const row of processedItems) {
+        totalQty += Number(row.totalQty) || 0;
+        if (!bottleMap.has(row.bottleId)) {
+          bottleMap.set(row.bottleId, { name: row.bottleName, qty: 0 });
+        }
+        bottleMap.get(row.bottleId).qty += Number(row.totalQty) || 0;
+      }
+      for (const r of oldStockItems) {
+        oldStockTotal += Number(r.totalQty) || 0;
+      }
+      totalQty += oldStockTotal;
+      const recordCount = allItems.length;
+      data.totals = {
+        totalCount: recordCount,
+        totalQty,
+        recordCount,
+        oldStockTotal,
+        bottleCount: bottleMap.size,
+        bottles: Array.from(bottleMap.entries()).map(([id, b]) => ({
+          bottleId: id,
+          bottleName: b.name,
+          qty: b.qty
+        }))
+      };
+    }
 
     res.json({
       success: true,
-      data: {
-        ...paged,
-        oldStockItems: (!cursor && paged.page === 1) ? oldStockItems : []
-      }
+      data
     });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
@@ -1618,6 +1717,76 @@ exports.getLiveStock = async (req, res) => {
       return res.status(400).json({ success: false, message: "companyId and bottleId are required" });
     }
 
+    const BottleConnection = require("../models/BottleConnection");
+    const connectionId = String(bottleId).startsWith("conn_")
+      ? String(bottleId).slice(5)
+      : bottleId;
+
+    if (mongoose.Types.ObjectId.isValid(connectionId)) {
+      const connection = await BottleConnection.findOne({
+        _id: connectionId,
+        isDeleted: false
+      }).populate("bottles", "plainBottleName bottleName bottlePerBox bottleNames").lean();
+
+      if (connection) {
+        const companyObjectId = mongoose.Types.ObjectId.isValid(companyId)
+          ? new mongoose.Types.ObjectId(companyId)
+          : null;
+        if (!companyObjectId) {
+          return res.status(200).json({
+            success: true,
+            data: {
+              isConnection: true,
+              totalAvailable: 0,
+              availableBoxes: 0,
+              bottles: [],
+              bottleId,
+              companyId
+            }
+          });
+        }
+
+        const asOfDate = toDate ? new Date(toDate) : new Date();
+        if (Number.isNaN(asOfDate.getTime())) {
+          return res.status(400).json({ success: false, message: "toDate must be a valid date." });
+        }
+
+        const members = (connection.bottles || []).filter(bottle => bottle && !bottle.isDeleted);
+        const memberStocks = await Promise.all(members.map(async (bottle) => {
+          const stock = await computeLivePlainStock(bottle._id, companyObjectId, asOfDate);
+          const totalAvailable = Number(stock?.available ?? stock?.plainStock ?? stock) || 0;
+          const bottlePerBox = Number(bottle.bottlePerBox);
+          const availableBoxes = Number.isFinite(bottlePerBox) && bottlePerBox > 0
+            ? Math.max(0, Math.floor(totalAvailable / bottlePerBox))
+            : 0;
+
+          return {
+            bottleId: bottle._id.toString(),
+            bottleName: bottle.plainBottleName || bottle.bottleName || "Unnamed Bottle",
+            totalAvailable,
+            availableBoxes
+          };
+        }));
+
+        const totalAvailable = memberStocks.reduce((sum, bottle) => sum + bottle.totalAvailable, 0);
+        const availableBoxes = memberStocks.reduce((sum, bottle) => sum + bottle.availableBoxes, 0);
+
+        return res.status(200).json({
+          success: true,
+          data: {
+            isConnection: true,
+            connectionId: connection._id.toString(),
+            connectionName: connection.name || memberStocks.map(bottle => bottle.bottleName).join(" + "),
+            totalAvailable,
+            availableBoxes,
+            bottles: memberStocks,
+            bottleId,
+            companyId
+          }
+        });
+      }
+    }
+
     const validBottleId = String(bottleId || '').trim();
     const bp = mongoose.Types.ObjectId.isValid(validBottleId)
       ? await BottlePerBox.findOne({ _id: validBottleId, isDeleted: { $ne: true } }).lean()
@@ -2050,4 +2219,3 @@ exports.getFinancialYears = async (req, res) => {
     res.status(500).json({ success: false, message: error.message });
   }
 };
-

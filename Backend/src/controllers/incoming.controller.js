@@ -916,9 +916,9 @@ exports.updateIncoming = async (req, res) => {
       incoming.vehicleNo = normalizedVehicleNo || undefined;
     }
     
-    if (poDate) incoming.poDate = new Date(poDate);
-    if (poNo !== undefined) incoming.poNo = poNo;
-    if (poOrderQty !== undefined) incoming.poOrderQty = Number(poOrderQty);
+    if (poDate !== undefined) incoming.poDate = poDate ? new Date(poDate) : null;
+    if (poNo !== undefined) incoming.poNo = poNo ? String(poNo).trim() : null;
+    if (poOrderQty !== undefined) incoming.poOrderQty = poOrderQty !== '' && poOrderQty !== null ? Number(poOrderQty) : null;
     
     if (req.files && req.files.length > 0) {
       incoming.images = req.files.map(file => `/uploads/${file.filename}`);

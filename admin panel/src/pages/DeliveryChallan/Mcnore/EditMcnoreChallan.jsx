@@ -1437,13 +1437,28 @@ export default function EditMcnoreChallan() {
                               </td>
                               {lineIdx === 0 && (
                                 <td data-label="BottlePerBox" rowSpan={variantLines.length}>
-                                  <input
-                                    type="number"
-                                    className="form-control form-control-sm text-center"
-                                    value={vl.unit}
-                                    onChange={(e) => handleGroupUnitChange(grpIdx, e.target.value)}
-                                    placeholder="BottlePerBox"
-                                  />
+                                  {Array.isArray(vl.bottleLines) && vl.bottleLines.length > 1 ? (
+                                    <div className="d-flex flex-column gap-1 align-items-center">
+                                      {vl.bottleLines.map((sr, srIdx) => (
+                                        <input
+                                          key={srIdx}
+                                          type="number"
+                                          className="form-control form-control-sm text-center font-monospace bg-light"
+                                          value={sr.bottlePerBox || ''}
+                                          readOnly
+                                          title={`${sr.bottleName || 'Bottle'} BPB`}
+                                        />
+                                      ))}
+                                    </div>
+                                  ) : (
+                                    <input
+                                      type="number"
+                                      className="form-control form-control-sm text-center"
+                                      value={vl.unit}
+                                      onChange={(e) => handleGroupUnitChange(grpIdx, e.target.value)}
+                                      placeholder="BottlePerBox"
+                                    />
+                                  )}
                                 </td>
                               )}
                               <td data-label="Total Qty">

@@ -1,6 +1,29 @@
 import { useState, useRef, useCallback, useEffect } from 'react';
 import API from '../services/api';
 
+// In-memory state (survives SPA navigation, resets on F5 / refresh / new tab / user change)
+const getActiveUserId = () => {
+  try {
+    const raw = localStorage.getItem('user');
+    return raw ? String(JSON.parse(raw)?._id || '') : '';
+  } catch {
+    return '';
+  }
+};
+let savedLacquerListState = null;
+export const getSavedLacquerListState = () => {
+  if (!savedLacquerListState) return null;
+  if (savedLacquerListState.userId && savedLacquerListState.userId !== getActiveUserId()) {
+    savedLacquerListState = null;
+    return null;
+  }
+  return savedLacquerListState;
+};
+export const saveLacquerListState = (state) => {
+  savedLacquerListState = state ? { ...state, userId: getActiveUserId() } : null;
+};
+export const clearSavedLacquerListState = () => { savedLacquerListState = null; };
+
 /**
  * Custom hook for infinite scroll pagination on Lacquer Plan list
  * State machine: status = 'idle' | 'loadingFirst' | 'loadingMore' | 'error' | 'done'
@@ -10,20 +33,24 @@ import API from '../services/api';
  * - Independent totals aggregation fetch
  * - In-place updates/removals for actions without scroll jumps
  */
-export const useLacquerPlanInfiniteScroll = (filters) => {
+export const useLacquerPlanInfiniteScroll = (filters, initialSavedState = null) => {
   const { selectedDate, fromDate, toDate, search, selectedCompanyId, selectedBrandId } = filters;
 
+  const hasInitialSaved = Boolean(initialSavedState && Array.isArray(initialSavedState.items) && initialSavedState.items.length > 0);
   const [status, setStatus] = useState('idle'); // idle | loadingFirst | loadingMore | error | done
-  const [items, setItems] = useState([]);
-  const [totals, setTotals] = useState(null);
-  const [cursor, setCursor] = useState(null);
-  const [hasMore, setHasMore] = useState(true);
+  const [isRefreshing, setIsRefreshing] = useState(false);
+  const [items, setItems] = useState(() => hasInitialSaved ? initialSavedState.items : []);
+  const [totals, setTotals] = useState(() => hasInitialSaved ? (initialSavedState.totals || null) : null);
+  const [cursor, setCursor] = useState(() => hasInitialSaved ? (initialSavedState.cursor || null) : null);
+  const [hasMore, setHasMore] = useState(() => hasInitialSaved ? Boolean(initialSavedState.hasMore) : true);
   const [error, setError] = useState(null);
 
   // Request management
   const abortControllerRef = useRef(null);
   const requestIdRef = useRef(0);
-  const loadedIdsRef = useRef(new Set());
+  const loadedIdsRef = useRef(new Set(hasInitialSaved ? initialSavedState.items.map(i => String(i._id)) : []));
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
   const sentinelRef = useRef(null);
   const loadTimeoutRef = useRef(null);
 
@@ -52,7 +79,7 @@ export const useLacquerPlanInfiniteScroll = (filters) => {
     return new Promise(async (resolve, reject) => {
       try {
         const params = {
-          limit: 20,
+          limit: 10,
           date: (!fromDate && !toDate) ? selectedDate : '',
           fromDate,
           toDate,
@@ -182,6 +209,83 @@ export const useLacquerPlanInfiniteScroll = (filters) => {
     }
   }, [status, hasMore, cursor, fetchPage]);
 
+  // Background refresh: keep existing rows visible, re-fetch same number of pages (10 at a time), replace in place
+  const refreshInBackground = useCallback(async (targetCount = null) => {
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+    }
+    if (loadTimeoutRef.current) {
+      clearTimeout(loadTimeoutRef.current);
+    }
+
+    abortControllerRef.current = new AbortController();
+    requestIdRef.current += 1;
+    const requestId = requestIdRef.current;
+
+    const desiredCount = Math.max(10, targetCount || itemsRef.current.length || 10);
+    const pagesToFetch = Math.max(1, Math.ceil(desiredCount / 10));
+    setIsRefreshing(true);
+
+    try {
+      const collected = [];
+      const seenIds = new Set();
+      let nextC = null;
+      let more = false;
+
+      for (let p = 0; p < pagesToFetch; p++) {
+        const pageData = await fetchPage(p === 0 ? null : nextC, requestId);
+        if (requestId !== requestIdRef.current || !pageData) return;
+        for (const it of pageData.items) {
+          const idStr = String(it._id);
+          if (!seenIds.has(idStr)) {
+            seenIds.add(idStr);
+            collected.push(it);
+          }
+        }
+        nextC = pageData.nextCursor;
+        more = pageData.hasMore;
+        if (!more || !nextC) break;
+      }
+
+      if (requestId === requestIdRef.current) {
+        loadedIdsRef.current = seenIds;
+        setItems(collected);
+        setCursor(nextC);
+        setHasMore(more);
+        setError(null);
+        setStatus(collected.length === 0 ? 'done' : 'idle');
+      }
+    } catch (err) {
+      if (err.name === 'AbortError' || err.name === 'CanceledError' || err.code === 'ERR_CANCELED' || err.message === 'canceled') {
+        return;
+      }
+    } finally {
+      if (requestId === requestIdRef.current) {
+        setIsRefreshing(false);
+      }
+    }
+
+    fetchTotals().then(totalsData => {
+      if (requestId === requestIdRef.current && totalsData) {
+        setTotals(totalsData);
+      }
+    });
+  }, [fetchPage, fetchTotals]);
+
+  const checkAndRefreshLight = useCallback(async (sinceMs, targetCount = null) => {
+    try {
+      const res = await API.get('/lacquer-plan/changes', { params: { since: sinceMs || '' } });
+      if (res.data && res.data.changed === false) {
+        return { changed: false, serverTime: res.data.serverTime || Date.now() };
+      }
+      await refreshInBackground(targetCount);
+      return { changed: true, serverTime: res.data?.serverTime || Date.now() };
+    } catch {
+      await refreshInBackground(targetCount);
+      return { changed: true, serverTime: Date.now() };
+    }
+  }, [refreshInBackground]);
+
   // Retry on error
   const retryLoad = useCallback(() => {
     if (status === 'error' && cursor) {
@@ -252,10 +356,13 @@ export const useLacquerPlanInfiniteScroll = (filters) => {
     cursor,
     hasMore,
     loading,
+    isRefreshing,
     status,
     error,
     sentinelRef,
     resetAndLoad,
+    refreshInBackground,
+    checkAndRefreshLight,
     loadNextPage,
     retryLoad,
     updateItem,

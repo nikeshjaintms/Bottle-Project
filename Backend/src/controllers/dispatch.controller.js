@@ -65,16 +65,6 @@ exports.getBottleOptions = async (req, res) => {
       }
     }
 
-    // The bottle dropdown for SHRENO shows the plain bottles that have SHRENO lines plus the full master (zero-count allowed)
-    if (isShreno) {
-      masterBottles.forEach(b => {
-        const name = normalizeBottleName(b.plainBottleName || b.bottleName);
-        if (name && !optionsMap.has(name)) {
-          optionsMap.set(name, 0);
-        }
-      });
-    }
-
     // Natural numeric sort
     const options = Array.from(optionsMap.entries())
       .map(([name, count]) => ({ name, count }))

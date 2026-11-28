@@ -1,7 +1,7 @@
 
 const LacquerPlan = require("../models/LacquerPlan");
 const PlainBottleStock = require("../models/PlainBottleStock");
-const { deriveRowLines, resolveEffectivePlanSplits, recomputePlainStock, computeLivePlainStock, computeSelectedPlainStock, deductDraftQuantitiesFromLines, replayStockAllocations, validateStockBeforeSave, validateStockAllocation, getBottleSourcesInfo, computePlanBottleBreakdowns, evaluateStockWarning } = require("../utils/stockRecompute");
+const { deriveRowLines, resolveEffectivePlanSplits, resolveBottlePerBoxDoc, recomputePlainStock, computeLivePlainStock, computeSelectedPlainStock, deductDraftQuantitiesFromLines, replayStockAllocations, validateStockBeforeSave, validateStockAllocation, getBottleSourcesInfo, computePlanBottleBreakdowns, evaluateStockWarning } = require("../utils/stockRecompute");
 const { computePlanGroupKey, resolveCanonicalPlainBottle, normalizeBottleName: normalizeBottleCanonical } = require("../utils/lacquerGroupKey");
 const BottlePerBox = require("../models/BottlePerBox");
 const CoatingProduction = require("../models/CoatingProduction");
@@ -32,6 +32,7 @@ const {
   attachChallanSoldAndPending,
   checkPlanQuantityNotBelowSold,
   isPlanRowFullySold,
+  isPreviousImportLacquerCarryable,
   getSoldPieces,
   getActiveChallanItemsForPlans,
 } = require("../utils/planChallanSync");
@@ -351,20 +352,39 @@ const getInitialStockAllocation = (plan, currentCoatedQty) => {
   const currentAllocation = Array.isArray(plan.stockAllocation) ? plan.stockAllocation : [];
   const activeEntries = (plan.qtyEntries || []).filter(entry => !entry.isDeleted);
   if (currentAllocation.length > 0) {
-    const initialByCompany = new Map();
+    const initialByKey = new Map();
+    const makeKey = alloc => {
+      const cId = (alloc.companyId?._id || alloc.companyId)?.toString() || '';
+      const bId = (alloc.bottleId?._id || alloc.bottleId)?.toString() || '';
+      const bName = (alloc.bottleName || '').trim();
+      return `${cId}__${bId || bName}`;
+    };
     currentAllocation.forEach(allocation => {
       const companyId = (allocation.companyId?._id || allocation.companyId)?.toString();
-      if (companyId) initialByCompany.set(companyId, (initialByCompany.get(companyId) || 0) + (Number(allocation.qty) || 0));
+      if (!companyId) return;
+      const key = makeKey(allocation);
+      if (!initialByKey.has(key)) {
+        initialByKey.set(key, {
+          companyId: new mongoose.Types.ObjectId(companyId),
+          bottleId: allocation.bottleId ? new mongoose.Types.ObjectId(allocation.bottleId._id || allocation.bottleId) : undefined,
+          bottleName: allocation.bottleName || undefined,
+          bottlePerBox: Number(allocation.bottlePerBox) || undefined,
+          qty: 0
+        });
+      }
+      initialByKey.get(key).qty += Number(allocation.qty) || 0;
     });
     activeEntries.forEach(entry => {
       (entry.stockAllocation || []).forEach(allocation => {
         const companyId = (allocation.companyId?._id || allocation.companyId)?.toString();
-        if (companyId) initialByCompany.set(companyId, (initialByCompany.get(companyId) || 0) - (Number(allocation.qty) || 0));
+        if (!companyId) return;
+        const key = makeKey(allocation);
+        if (initialByKey.has(key)) {
+          initialByKey.get(key).qty -= Number(allocation.qty) || 0;
+        }
       });
     });
-    return Array.from(initialByCompany.entries())
-      .filter(([, qty]) => qty > 0)
-      .map(([companyId, qty]) => ({ companyId: new mongoose.Types.ObjectId(companyId), qty }));
+    return Array.from(initialByKey.values()).filter(item => item.qty > 0);
   }
 
   const initialQty = Math.max(0, currentCoatedQty - getActiveCoatingEntryQty(activeEntries));
@@ -599,6 +619,48 @@ const syncLacquerPlanStockDeduction = async (planDocOrId, newCoatedQty, userId =
   }
 };
 
+// Batch the previous-plan import stock writes. Recomputing the same plain-bottle
+// stock pool once is enough; recomputing separately for every imported row is
+// both redundant and the main slow part of large lacquer imports.
+const syncImportedLacquerPlanStockDeductions = async (plans, userId = null) => {
+  if (!Array.isArray(plans) || plans.length === 0) return;
+
+  const bulkOperations = plans.map(plan => ({
+    updateOne: {
+      filter: { _id: plan._id },
+      update: {
+        $set: {
+          appliedStockDeduction: Math.max(
+            0,
+            getCoatedQty(plan) - Number(plan.carriedFromCoatedQty || 0)
+          )
+        }
+      }
+    }
+  }));
+
+  await LacquerPlan.bulkWrite(bulkOperations, { ordered: false });
+
+  const uniquePools = new Map();
+  for (const plan of plans) {
+    if (!plan.bottleName) continue;
+    const companyId = String(plan.canonicalCompanyId || plan.companyId || "");
+    const bottleKey = String(plan.bottleName).trim().toUpperCase();
+    const key = `${companyId}|${bottleKey}`;
+    if (!uniquePools.has(key)) {
+      uniquePools.set(key, {
+        bottleName: plan.bottleName,
+        companyId: plan.canonicalCompanyId || plan.companyId,
+        userId
+      });
+    }
+  }
+
+  await Promise.all(Array.from(uniquePools.values()).map(pool =>
+    recomputePlainStock(pool.bottleName, pool.companyId, pool.userId)
+  ));
+};
+
 // Revert applied stock deduction completely (e.g. on soft delete or replacing existing)
 const revertLacquerPlanStockDeduction = async (planDocOrId, userId = null) => {
   let plan = typeof planDocOrId === 'object' && planDocOrId._id ? planDocOrId : await LacquerPlan.findById(planDocOrId);
@@ -791,7 +853,7 @@ const syncPrintingPlanForLacquerPlan = async (plan, userId = null, { session = n
   if (plan.isSibling || plan.isSoftRemoved) return null;
 
   if (plan.isDeleted || plan.isClosed || plan.productionStatus === 'CLOSED' ||
-      !isPrintingProcess(plan.process)) {
+    !isPrintingProcess(plan.process)) {
     if (plan._id) {
       await PrintingPlan.updateMany(
         { lacquerPlanId: plan._id, isDeleted: false, isExcelViewOnly: { $ne: true } },
@@ -1261,6 +1323,28 @@ const calculatePoolStockWarnings = async (
   const warningByPool = new Map();
   await Promise.all(Array.from(candidatePools.entries()).map(async ([key, pool]) => {
     if (!targetPoolKeys.has(key)) return;
+    const bottleMaster = await resolveBottlePerBoxDoc(pool.identity.canonicalBottle);
+    if (!bottleMaster) {
+      const stockResolutionWarning = `Live plain stock is unavailable because "${pool.identity.canonicalBottle}" is not in the Bottle Per Box master.`;
+      console.warn(`[Lacquer Plan stock unavailable] ${stockResolutionWarning}`);
+      warningByPool.set(key, {
+        stockWarning: false,
+        poolOrderTotal: pool.rows.reduce((total, row) => total + (Number(row.orderQty) || 0), 0),
+        poolCompletedTotal: pool.rows.reduce((total, row) => total + getCoatedQty(row), 0),
+        openingStock: null,
+        poolPlainStock: null,
+        shortBy: 0,
+        warningMessage: stockResolutionWarning,
+        stockResolutionWarning,
+        sourceStockBreakdown: [],
+        lines: [],
+        linesInUse: [],
+        poolKey: key,
+        badgeText: "",
+        badgeCompanies: []
+      });
+      return;
+    }
     const stockRows = pool.rows.map(row => ({
       ...row,
       companyId: row.canonicalCompanyId || row.companyId || companyIdsByBrand.get(String(row.brandId?._id || row.brandId || "")) || pool.identity.companyId
@@ -1358,8 +1442,8 @@ const calculatePoolStockWarnings = async (
     const poolPlainStock = linesInUse.length > 0
       ? linesInUse.reduce((sum, l) => sum + (Number(l.available) || 0), 0)
       : (updatedLines.length > 0
-          ? updatedLines.reduce((sum, l) => sum + (Number(l.available) || 0), 0)
-          : (Number.isFinite(Number(stock.plainStock)) ? Number(stock.plainStock) : null));
+        ? updatedLines.reduce((sum, l) => sum + (Number(l.available) || 0), 0)
+        : (Number.isFinite(Number(stock.plainStock)) ? Number(stock.plainStock) : null));
 
     const poolOpeningStock = linesInUse.length > 0
       ? linesInUse.reduce((sum, l) => sum + (Number(l.openingStock) || 0), 0)
@@ -1474,6 +1558,7 @@ const calculatePoolStockWarnings = async (
     const warnedRow = {
       ...row,
       ...result,
+      stockResolutionWarning: result.stockResolutionWarning || null,
       lines: warning?.lines || [],
       checkedLines,
       checkedLineKeys: checkedLines.map(l => l.key),
@@ -1958,6 +2043,7 @@ exports.createPlan = async (req, res) => {
 
       const plan = new LacquerPlan(req.body);
       const printingSyncResult = await savePlanWithPrintingSync(plan, req.user?._id);
+      await propagateLacquerChainUpdates(plan);
       await syncLacquerPlanStockDeduction(plan, Math.max(0, getCoatedQty(plan) - Number(plan.carriedFromCoatedQty || 0)), req.user?._id);
 
       await replayStockAllocations(
@@ -2009,7 +2095,7 @@ function compareBrandsForGrouping(aBrand, bBrand) {
   if (!aBrand && !bBrand) return 0;
   if (!aBrand) return 1;
   if (!bBrand) return -1;
-  return String(aBrand).localeCompare(String(bBrand));
+  return String(aBrand).localeCompare(String(bBrand), undefined, { numeric: true, sensitivity: 'base' });
 }
 
 function compareVariantsForGrouping(aVariant, bVariant) {
@@ -2331,6 +2417,7 @@ exports.getPlans = async (req, res) => {
     const augmentedPlans = await Promise.all(plans.map(async (plan) => {
       const viewOnlyImport = isExcelViewOnlyPlan(plan);
       let plainStock = viewOnlyImport ? plan.plainStock : 0;
+      let stockResolutionWarning = null;
       const coatedQty = viewOnlyImport
         ? (plan.coatingCompletedQty ?? plan.coatedQty)
         : getCoatedQty(plan);
@@ -2351,13 +2438,23 @@ exports.getPlans = async (req, res) => {
           const cached = stockCache.get(cacheKey);
           plainStock = cached.plainStock;
           openingStock = cached.openingStock;
+          stockResolutionWarning = cached.stockResolutionWarning || null;
         } else {
-          const stock = await computeLivePlainStock(canonicalBottle, stockSources, plan.planDate);
-          const rawPlain = stock && stock.plainStock !== undefined ? stock.plainStock : stock;
-          const rawOpening = stock && stock.openingStock !== undefined ? stock.openingStock : rawPlain;
-          plainStock = Number.isFinite(Number(rawPlain)) ? Number(rawPlain) : 0;
-          openingStock = Number.isFinite(Number(rawOpening)) ? Number(rawOpening) : 0;
-          stockCache.set(cacheKey, { plainStock, openingStock });
+          const bottleMaster = await resolveBottlePerBoxDoc(canonicalBottle);
+          if (!bottleMaster) {
+            stockResolutionWarning = `Live plain stock is unavailable because "${canonicalBottle}" is not in the Bottle Per Box master.`;
+            console.warn(`[Lacquer Plan stock unavailable] ${stockResolutionWarning}`);
+            plainStock = null;
+            openingStock = null;
+            stockCache.set(cacheKey, { plainStock, openingStock, stockResolutionWarning });
+          } else {
+            const stock = await computeLivePlainStock(bottleMaster._id, stockSources, plan.planDate);
+            const rawPlain = stock && stock.plainStock !== undefined ? stock.plainStock : stock;
+            const rawOpening = stock && stock.openingStock !== undefined ? stock.openingStock : rawPlain;
+            plainStock = Number.isFinite(Number(rawPlain)) ? Number(rawPlain) : 0;
+            openingStock = Number.isFinite(Number(rawOpening)) ? Number(rawOpening) : 0;
+            stockCache.set(cacheKey, { plainStock, openingStock });
+          }
         }
       }
 
@@ -2378,11 +2475,16 @@ exports.getPlans = async (req, res) => {
         }
       }
 
+      if (!viewOnlyImport) {
+        await resolveEffectivePlanSplits(plan);
+      }
+
       return {
         ...plan,
         groupKey: plan.groupKey,
         rowSeq: plan.rowSeq || 1,
         plainBottleName,
+        stockResolutionWarning,
         availableStock: viewOnlyImport ? null : plainStock,
         livePlainStock: viewOnlyImport ? null : plainStock,
         liveCoatedQty: viewOnlyImport ? null : coatedQty,
@@ -2473,16 +2575,15 @@ exports.getPlans = async (req, res) => {
       const bottleCmp = compareBottleNamesForGrouping(bottleA, bottleB);
       if (bottleCmp !== 0) return bottleCmp;
 
-      // 3. Process
-      const procA = String(a.process || '').trim().toUpperCase();
-      const procB = String(b.process || '').trim().toUpperCase();
-      if (procA !== procB) return procA.localeCompare(procB);
-
-      // 4. Brand
+      // 3. Brand
       const brandA = a.brandId?.name || a.brandName || '';
       const brandB = b.brandId?.name || b.brandName || '';
       const brandCmp = compareBrandsForGrouping(brandA, brandB);
       if (brandCmp !== 0) return brandCmp;
+
+      const procA = String(a.process || '').trim().toUpperCase();
+      const procB = String(b.process || '').trim().toUpperCase();
+      if (procA !== procB) return procA.localeCompare(procB);
 
       // 5. Import Group and Index
       const grpA = String(a.importGroupId || a.groupId || '');
@@ -2784,7 +2885,7 @@ exports.getPlansTotals = async (req, res) => {
 exports.getPlansPaginated = async (req, res) => {
   try {
     const { limit: limitParam, cursor, date, fromDate, toDate, companyId, brandId, search } = req.query;
-    const limit = parseLimit(limitParam, 20, 50);
+    const limit = parseLimit(limitParam, 10, 500);
 
     let query = { isDeleted: false, isArchived: { $ne: true }, isSoftRemoved: { $ne: true }, isSibling: { $ne: true } };
     if (brandId && mongoose.Types.ObjectId.isValid(brandId)) {
@@ -2872,9 +2973,9 @@ exports.getPlansPaginated = async (req, res) => {
                 $expr: {
                   $and: [
                     { $ne: ["$isDeleted", true] },
-                    { $ne: [{ $type: "$cName" }, "missing"] },
-                    { $ne: ["$cName", null] },
-                    { $eq: [{ $toLower: { $trim: { input: "$name" } } }, { $toLower: { $trim: { input: "$cName" } } }] }
+                    { $ne: [{ $type: "$$cName" }, "missing"] },
+                    { $ne: ["$$cName", null] },
+                    { $eq: [{ $toLower: { $trim: { input: "$name" } } }, { $toLower: { $trim: { input: "$$cName" } } }] }
                   ]
                 }
               }
@@ -2956,14 +3057,14 @@ exports.getPlansPaginated = async (req, res) => {
       const bottleCmp = compareBottleNamesForGrouping(bottleA, bottleB);
       if (bottleCmp !== 0) return bottleCmp;
 
-      const procA = String(a.process || '').trim().toUpperCase();
-      const procB = String(b.process || '').trim().toUpperCase();
-      if (procA !== procB) return procA.localeCompare(procB);
-
       const brandA = a.brandId?.name || a.brandName || '';
       const brandB = b.brandId?.name || b.brandName || '';
       const brandCmp = compareBrandsForGrouping(brandA, brandB);
       if (brandCmp !== 0) return brandCmp;
+
+      const procA = String(a.process || '').trim().toUpperCase();
+      const procB = String(b.process || '').trim().toUpperCase();
+      if (procA !== procB) return procA.localeCompare(procB);
 
       const grpA = String(a.importGroupId || a.groupId || '');
       const grpB = String(b.importGroupId || b.groupId || '');
@@ -3092,7 +3193,22 @@ exports.getPlansPaginated = async (req, res) => {
     }
 
     await Promise.all(Array.from(uniquePools.entries()).map(async ([poolKey, pInfo]) => {
-      const stock = await computeLivePlainStock(pInfo.canonicalBottle, Array.from(pInfo.sourceIds), pInfo.planDate);
+      const bottleMaster = await resolveBottlePerBoxDoc(pInfo.canonicalBottle);
+      if (!bottleMaster) {
+        const stockResolutionWarning = `Live plain stock is unavailable because "${pInfo.canonicalBottle}" is not in the Bottle Per Box master.`;
+        console.warn(`[Lacquer Plan stock unavailable] ${stockResolutionWarning}`);
+        poolStockMap.set(poolKey, {
+          plainStock: null,
+          openingStock: null,
+          connectedBottles: [],
+          hasConnections: false,
+          sources: [],
+          stockResolutionWarning
+        });
+        return;
+      }
+
+      const stock = await computeLivePlainStock(bottleMaster._id, Array.from(pInfo.sourceIds), pInfo.planDate);
       const rawPlain = stock && stock.plainStock !== undefined ? stock.plainStock : stock;
       const rawOpening = stock && stock.openingStock !== undefined ? stock.openingStock : rawPlain;
       const plainStock = Number.isFinite(Number(rawPlain)) ? Number(rawPlain) : 0;
@@ -3174,6 +3290,10 @@ exports.getPlansPaginated = async (req, res) => {
           : calculateBalanceToMake(row.orderQty, coatedQty);
         const isCompleted = !viewOnlyImport && (row.orderQty || 0) > 0 && coatedQty >= (row.orderQty || 0);
 
+        if (!viewOnlyImport) {
+          await resolveEffectivePlanSplits(row);
+        }
+
         let rowUsedFrom = [];
         let rowUsedFromTooltip = '';
         if (Array.isArray(row.stockAllocation) && row.stockAllocation.length > 0) {
@@ -3199,11 +3319,13 @@ exports.getPlansPaginated = async (req, res) => {
 
         const displayedPlainStock = viewOnlyImport
           ? row.plainStock
-          : (row.plainStock !== null && row.plainStock !== undefined
+          : (poolStock.stockResolutionWarning
+            ? null
+            : (row.plainStock !== null && row.plainStock !== undefined
             ? Number(row.plainStock)
             : (row.poolPlainStock !== null && row.poolPlainStock !== undefined
               ? Number(row.poolPlainStock)
-              : poolStock.plainStock));
+              : poolStock.plainStock)));
 
         const bNameKey = String(row.bottleName || "").trim().toUpperCase();
         const pNameKey = String(row.plainBottle || row.plainBottleName || row.canonicalBottle || "").trim().toUpperCase();
@@ -3226,6 +3348,7 @@ exports.getPlansPaginated = async (req, res) => {
           stockSpan: (i === 0) ? blockSize : 0,
           boxSpan: (i === 0) ? blockSize : 0,
           plainStock: displayedPlainStock,
+          stockResolutionWarning: row.stockResolutionWarning || poolStock.stockResolutionWarning || null,
           openingStock: viewOnlyImport ? null : (row.openingStock ?? poolStock.openingStock),
           availableStock: viewOnlyImport ? null : displayedPlainStock,
           livePlainStock: viewOnlyImport ? null : displayedPlainStock,
@@ -3250,22 +3373,22 @@ exports.getPlansPaginated = async (req, res) => {
           groupStockWarningTooltip: viewOnlyImport ? "" : (row.warningMessage || ""),
           bottleSplits: (row.bottleSplits && row.bottleSplits.length > 0)
             ? row.bottleSplits.map(b => {
-                const bpb = Number(b.bottlePerBox) || effectiveBoxQty || null;
-                return {
-                  ...b,
-                  bottlePerBox: bpb,
-                  readyBoxes: bpb > 0 ? Math.floor((Number(b.qty) || coatedQty) / bpb) : 0,
-                  looseQty: bpb > 0 ? ((Number(b.qty) || coatedQty) % bpb) : 0
-                };
-              })
+              const bpb = Number(b.bottlePerBox) || effectiveBoxQty || null;
+              return {
+                ...b,
+                bottlePerBox: bpb,
+                readyBoxes: bpb > 0 ? Math.floor((Number(b.qty) || coatedQty) / bpb) : 0,
+                looseQty: bpb > 0 ? ((Number(b.qty) || coatedQty) % bpb) : 0
+              };
+            })
             : [{
-                bottleId: row.bottleId || null,
-                bottleName: row.bottleName,
-                qty: coatedQty,
-                bottlePerBox: effectiveBoxQty || null,
-                readyBoxes: effectiveBoxQty > 0 ? Math.floor(coatedQty / effectiveBoxQty) : 0,
-                looseQty: effectiveBoxQty > 0 ? (coatedQty % effectiveBoxQty) : 0
-              }],
+              bottleId: row.bottleId || null,
+              bottleName: row.bottleName,
+              qty: coatedQty,
+              bottlePerBox: effectiveBoxQty || null,
+              readyBoxes: effectiveBoxQty > 0 ? Math.floor(coatedQty / effectiveBoxQty) : 0,
+              looseQty: effectiveBoxQty > 0 ? (coatedQty % effectiveBoxQty) : 0
+            }],
           bottlePerBoxLines: (row.bottleSplits || []).filter(b => (Number(b.qty) || 0) > 0).length > 1
             ? (row.bottleSplits || []).filter(b => (Number(b.qty) || 0) > 0).map(b => `${b.bottleName} – ${b.bottlePerBox || effectiveBoxQty || ''}`)
             : [effectiveBoxQty ? String(effectiveBoxQty) : (row.boxQty ? String(row.boxQty) : '')],
@@ -3300,7 +3423,7 @@ exports.getPlansPaginated = async (req, res) => {
       }
     });
   } catch (error) {
-    console.error("Error in lacquerPlan getComputedStats:", error);
+    console.error("Error in lacquerPlan getPlansPaginated:", error);
     res.status(500).json({ success: false, message: error.message || "Stock calculation failed" });
   }
 };
@@ -3458,18 +3581,65 @@ exports.importPreviousDay = async (req, res) => {
     const year = srcDateObj.getUTCFullYear();
     const sourceDateFormatted = `${day}-${month}-${year}`;
 
-    // Enrich old plans with Delivery Challan sold and pending numbers
-    await attachChallanSoldAndPending(oldPlans, "LacquerPlan");
+    // Enrich old plans and linked Printing plans using the same Sold calculation.
+    // Sold dispatch entries are counted only when their own dispatch/challan date
+    // is on or before the target date being imported into.
+    await attachChallanSoldAndPending(oldPlans, "LacquerPlan", null, new Date(targetDate));
 
-    // Separate open candidates (unfinished) and completed candidates
-    // A row is completed when total sold >= orderQty (rejected bottles don't count)
-    const isRowFullySold = (p) => {
-      const ord = Number(p.orderQty) || 0;
-      const sld = Number(p.soldQty) || 0;
-      return ord > 0 && sld >= ord;
-    };
-    const openCandidates = oldPlans.filter(p => !isRowFullySold(p));
-    const completedCandidates = oldPlans.filter(p => isRowFullySold(p));
+    const sourcePrintingPlans = await PrintingPlan.find({
+      isDeleted: false,
+      isExcelViewOnly: { $ne: true },
+      planDate: { $gte: startOfPrevDay, $lte: endOfPrevDay }
+    }).lean();
+    await attachChallanSoldAndPending(sourcePrintingPlans, "PrintingPlan", null, new Date(targetDate));
+
+    const normalizeIdentityValue = (value) => String(value?._id || value || "")
+      .trim()
+      .toUpperCase();
+    const normalizeBottleIdentity = (value) => String(value || "")
+      .trim()
+      .toUpperCase()
+      .replace(/[\s\-]+/g, "");
+
+    const linkedPrintingPlansByLacquer = new Map();
+    for (const lacquer of oldPlans) {
+      const lacquerId = lacquer._id?.toString();
+      const linked = sourcePrintingPlans.filter(printing => {
+        if (printing.lacquerPlanId && lacquerId &&
+            printing.lacquerPlanId.toString() === lacquerId) {
+          return true;
+        }
+
+        const sameCompany = !lacquer.companyId || !printing.companyId ||
+          normalizeIdentityValue(lacquer.companyId) === normalizeIdentityValue(printing.companyId);
+        const sameShade = normalizeIdentityValue(lacquer.coatingShade) ===
+          normalizeIdentityValue(printing.coatingShade);
+        const sameBrand = !lacquer.brandId || !printing.brandId ||
+          normalizeIdentityValue(lacquer.brandId) === normalizeIdentityValue(printing.brandId);
+        const lacquerVariant = lacquer.variantId || lacquer.variantName;
+        const printingVariant = printing.variantId || printing.printingVariant;
+        const sameVariant = !lacquerVariant || !printingVariant ||
+          normalizeIdentityValue(lacquerVariant) === normalizeIdentityValue(printingVariant);
+        const sameBottle = normalizeBottleIdentity(lacquer.plainBottleName || lacquer.bottleName) ===
+          normalizeBottleIdentity(printing.plainBottleName || printing.bottleName);
+
+        return sameCompany && sameShade && sameBrand && sameVariant && sameBottle;
+      });
+      linkedPrintingPlansByLacquer.set(lacquerId, linked);
+    }
+
+    const openCandidates = oldPlans.filter(p =>
+      isPreviousImportLacquerCarryable(
+        p,
+        linkedPrintingPlansByLacquer.get(p._id?.toString()) || []
+      )
+    );
+    const completedCandidates = oldPlans.filter(p =>
+      !isPreviousImportLacquerCarryable(
+        p,
+        linkedPrintingPlansByLacquer.get(p._id?.toString()) || []
+      )
+    );
 
     let completedSentCount = 0;
     let notCarriedCount = 0;
@@ -3477,7 +3647,10 @@ exports.importPreviousDay = async (req, res) => {
     for (const p of oldPlans) {
       const originalOrder = Number(p.orderQty) || 0;
       const soldFromChallans = Number(p.soldQty || 0);
-      const carryForwardOrder = Math.max(0, originalOrder - soldFromChallans);
+      const linkedPrintingPlans =
+        linkedPrintingPlansByLacquer.get(p._id?.toString()) || [];
+      const shouldCarry = isPreviousImportLacquerCarryable(p, linkedPrintingPlans);
+      const carryForwardOrder = shouldCarry ? originalOrder : 0;
 
       if (carryForwardOrder <= 0) {
         if (soldFromChallans > 0 || p.readyToDispatch) {
@@ -3723,9 +3896,7 @@ exports.importPreviousDay = async (req, res) => {
       if (plansToInsert.length > 0) {
         await assignGroupsAndSequences(plansToInsert);
         newPlans = await LacquerPlan.insertMany(plansToInsert);
-        for (const plan of newPlans) {
-          await syncLacquerPlanStockDeduction(plan, Math.max(0, getCoatedQty(plan) - Number(plan.carriedFromCoatedQty || 0)), req.user?._id);
-        }
+        await syncImportedLacquerPlanStockDeductions(newPlans, req.user?._id);
       }
     } else if (importMode === 'without_changes' && hasExistingImport) {
       // Keep existing target records untouched; only add rows that haven't been imported yet
@@ -3736,9 +3907,7 @@ exports.importPreviousDay = async (req, res) => {
       if (plansToInsert.length > 0) {
         await assignGroupsAndSequences(plansToInsert);
         newPlans = await LacquerPlan.insertMany(plansToInsert);
-        for (const plan of newPlans) {
-          await syncLacquerPlanStockDeduction(plan, Math.max(0, getCoatedQty(plan) - Number(plan.carriedFromCoatedQty || 0)), req.user?._id);
-        }
+        await syncImportedLacquerPlanStockDeductions(newPlans, req.user?._id);
       }
     } else {
       // First import: insert rows that are not already imported by source plan ID
@@ -3751,19 +3920,15 @@ exports.importPreviousDay = async (req, res) => {
       if (plansToInsert.length > 0) {
         await assignGroupsAndSequences(plansToInsert);
         newPlans = await LacquerPlan.insertMany(plansToInsert);
-        for (const plan of newPlans) {
-          await syncLacquerPlanStockDeduction(plan, Math.max(0, getCoatedQty(plan) - Number(plan.carriedFromCoatedQty || 0)), req.user?._id);
-        }
+        await syncImportedLacquerPlanStockDeductions(newPlans, req.user?._id);
       }
     }
 
     // Calculate stock warnings for candidate plans (for preview response)
-    const stockWarnings = [];
-    for (const candidate of newPlansData) {
-      if (!candidate.bottleName || !candidate.companyId || !candidate.orderQty) {
-        continue;
-      }
-
+    const warningCandidates = newPlansData.filter(candidate =>
+      candidate.bottleName && candidate.companyId && candidate.orderQty
+    );
+    const warningResults = await Promise.all(warningCandidates.map(async candidate => {
       try {
         const warning = await validateRowStockWarning(
           candidate.bottleName,
@@ -3772,21 +3937,20 @@ exports.importPreviousDay = async (req, res) => {
           null,
           candidate.planDate || targetDate
         );
-
-        if (warning.hasWarning) {
-          stockWarnings.push({
-            sourcePlanId: candidate.importedFromId,
-            bottleName: candidate.bottleName,
-            orderQty: warning.orderQty,
-            availableStock: warning.availableStock,
-            overBy: warning.overBy,
-            details: warning.details
-          });
-        }
+        return warning?.hasWarning ? {
+          sourcePlanId: candidate.importedFromId,
+          bottleName: candidate.bottleName,
+          orderQty: warning.orderQty,
+          availableStock: warning.availableStock,
+          overBy: warning.overBy,
+          details: warning.details
+        } : null;
       } catch (err) {
         console.error('Stock warning calculation error for import:', err);
+        return null;
       }
-    }
+    }));
+    const stockWarnings = warningResults.filter(Boolean);
 
     const carriedCount = newPlans.length;
     const summaryMsg = `${carriedCount} rows carried, ${completedSentCount} completed rows sent to Ready To Dispatch, ${notCarriedCount} not carried`;
@@ -4639,6 +4803,7 @@ exports.updatePlan = async (req, res) => {
     if (!plan || plan.isDeleted) {
       return res.status(404).json({ success: false, message: "Plan not found" });
     }
+    await propagateLacquerChainUpdates(plan);
 
     if (renumberOldGroup) {
       const oldGroupRemaining = await LacquerPlan.find({
@@ -6593,6 +6758,7 @@ exports.addOrderQty = async (req, res) => {
     plan.lastEditedAt = new Date();
 
     const printingSyncResult = await savePlanWithPrintingSync(plan, req.user?._id);
+    await propagateLacquerChainUpdates(plan);
 
     // Refresh and return
     const updated = await LacquerPlan.findById(id);
@@ -6634,6 +6800,7 @@ exports.previewCoatedQty = async (req, res) => {
     if (!plan || plan.isDeleted) {
       return res.status(404).json({ success: false, message: 'Plan not found' });
     }
+    await resolveEffectivePlanSplits(plan);
 
     const companyId = (plan.companyId?._id || plan.companyId)?.toString();
     const plainBottleName = plan.plainBottle || plan.bottleName;
@@ -6791,7 +6958,7 @@ exports.previewCoatedQty = async (req, res) => {
         lineError = 'Rejection Qty cannot be added when subtracting quantity.';
       } else if (coatQty < 0 && Math.abs(coatQty) > currentCoated) {
         lineError = 'Coating quantity cannot reduce the total below zero.';
-      } else if (!stockRes?.isPriorToOpening && !stockRes?.noTrackingStart && coatQty > 0 && coatQty + rejectionTotal > lineAvailable) {
+      } else if (!stockRes?.isPriorToOpening && !stockRes?.noTrackingStart && (coatQty > 0 || rejectionTotal > 0) && coatQty + rejectionTotal > lineAvailable) {
         lineError = `Cannot exceed available plain stock. Maximum additional quantity: ${Math.max(0, lineAvailable)}.`;
       }
 
@@ -6949,8 +7116,8 @@ exports.addCoatedQty = async (req, res) => {
       rejectedQuantity = Number(rejectionQty);
       rejectedBoxCount = Number(rejectionBoxes);
       rawRejectedLooseBottleCount = rejectionLooseQty === undefined ? null : Number(rejectionLooseQty);
-      if (qty === undefined || qty === null || !Number.isInteger(quantity) || quantity === 0) {
-        return res.status(400).json({ success: false, message: 'Qty must be a non-zero integer' });
+      if (qty === undefined || qty === null || !Number.isInteger(quantity) || (quantity === 0 && rejectedQuantity <= 0)) {
+        return res.status(400).json({ success: false, message: 'Enter a non-zero coating quantity or rejection quantity' });
       }
       if (!Number.isInteger(rejectedQuantity) || rejectedQuantity < 0 ||
         !Number.isInteger(rejectedBoxCount) || rejectedBoxCount < 0 ||
@@ -7129,6 +7296,9 @@ exports.addCoatedQty = async (req, res) => {
         if (freshPlan.coatedQtyInitial === null || freshPlan.coatedQtyInitial === undefined) {
           freshPlan.coatedQtyInitial = currentCoatedQty - getActiveCoatingEntryQty(freshPlan.qtyEntries);
         }
+        if (freshPlan.stockAllocationInitial === null || freshPlan.stockAllocationInitial === undefined || freshPlan.stockAllocationInitial.length === 0) {
+          freshPlan.stockAllocationInitial = getInitialStockAllocation(freshPlan, currentCoatedQty);
+        }
 
         let runningCoatedAcc = currentCoatedQty;
         for (const l of preparedLines) {
@@ -7182,6 +7352,7 @@ exports.addCoatedQty = async (req, res) => {
         freshPlan.lastEditedAt = new Date();
 
         const printingSyncResult = await savePlanWithPrintingSync(freshPlan, req.user?._id);
+        await propagateLacquerChainUpdates(freshPlan);
 
         await replayStockAllocations(
           plainBottleName,
@@ -7195,7 +7366,7 @@ exports.addCoatedQty = async (req, res) => {
         releasePoolLock(lockKey);
 
         const updated = await LacquerPlan.findById(id);
-          return res.status(200).json({
+        return res.status(200).json({
           success: true,
           data: (await attachLacquerBottleBreakdowns([updated]))[0],
           message: `Coating quantity updated to ${newCoatedQty}`,
@@ -7229,7 +7400,7 @@ exports.addCoatedQty = async (req, res) => {
           message: `Bottle Per Box is missing for "${targetBottleDoc.plainBottleName || targetBottleDoc.bottleName}". Please set Bottle Per Box in master before adding entries.`
         });
       }
-    
+
       const currentCoatedQty = getCoatedQty(freshPlan);
       const newCoatedQty = currentCoatedQty + quantity;
       if (newCoatedQty < 0) {
@@ -7439,6 +7610,7 @@ exports.addCoatedQty = async (req, res) => {
       freshPlan.lastEditedAt = new Date();
 
       const printingSyncResult = await savePlanWithPrintingSync(freshPlan, req.user?._id);
+      await propagateLacquerChainUpdates(freshPlan);
 
       // Replay allocations and stock deduction
       await replayStockAllocations(
@@ -7596,6 +7768,7 @@ exports.deleteQtyEntry = async (req, res) => {
     await resolveEffectivePlanSplits(plan);
 
     await savePlanWithPrintingSync(plan, req.user?._id);
+    await propagateLacquerChainUpdates(plan, entry._id);
 
     await replayStockAllocations(
       plan.bottleName,
@@ -7669,7 +7842,172 @@ exports.getOpeningStock = async (req, res) => {
   }
 };
 
+// Propagate edits/deletes on an original or parent LacquerPlan to all downstream carried copies
+// (both importedFromId chains and legacy copies sharing qtyEntries._id)
+async function propagateLacquerChainUpdates(sourcePlan, deletedEntryId = null) {
+  if (!sourcePlan?._id) return;
+  const queue = [sourcePlan];
+  const visited = new Set([sourcePlan._id.toString()]);
+
+  const recomputeLacquerRowTotals = async (lp) => {
+    let newOrderQty = Number(lp.orderQtyInitial) || 0;
+    let newCoatedQty = Number(lp.coatedQtyInitial) || 0;
+    for (const e of (lp.qtyEntries || [])) {
+      if (e.isDeleted) continue;
+      if (e.type === 'coatingCompletedQty' && e.subType === 'carried') continue;
+      if (e.type === 'orderQty' && e.subType === 'order' && String(e.note || '').startsWith('Carried from ')) continue;
+      const q = Number(e.qty || 0);
+      if (e.subType === 'order' || e.type === 'orderQty') newOrderQty += q;
+      else if (e.subType === 'coated' || e.type === 'coatedQty') newCoatedQty += q;
+      else if (e.type === 'edit-adjustment') {
+        if (e.subType === 'order') newOrderQty += q;
+        else if (e.subType === 'coated') newCoatedQty += q;
+      } else if (e.type === 'added') {
+        if (e.subType === 'coated') newCoatedQty += q;
+        else newOrderQty += q;
+      }
+    }
+    lp.orderQty = Math.max(0, newOrderQty);
+    lp.coatingCompletedQty = Math.max(0, newCoatedQty);
+    lp.coatedQty = Math.max(0, newCoatedQty);
+    lp.balanceToMake = calculateBalanceToMake(lp.orderQty, lp.coatingCompletedQty);
+    lp.status = lp.orderQty > 0 && lp.coatingCompletedQty >= lp.orderQty;
+    await resolveEffectivePlanSplits(lp);
+  };
+
+  if (deletedEntryId && mongoose.Types.ObjectId.isValid(deletedEntryId)) {
+    const legacyCopies = await LacquerPlan.find({
+      _id: { $ne: sourcePlan._id },
+      isDeleted: { $ne: true },
+      'qtyEntries._id': new mongoose.Types.ObjectId(deletedEntryId)
+    });
+    for (const lp of legacyCopies) {
+      let modified = false;
+      for (const e of (lp.qtyEntries || [])) {
+        if (e._id?.toString() === deletedEntryId.toString() && !e.isDeleted) {
+          e.isDeleted = true;
+          e.deletedAt = new Date();
+          e.deletedBy = 'cascade-delete';
+          modified = true;
+        }
+      }
+      if (modified) {
+        await recomputeLacquerRowTotals(lp);
+        await lp.save();
+        if (!visited.has(lp._id.toString())) {
+          visited.add(lp._id.toString());
+          queue.push(lp);
+        }
+      }
+    }
+  }
+
+  while (queue.length > 0) {
+    const parent = queue.shift();
+    const children = await LacquerPlan.find({
+      importedFromId: parent._id,
+      isDeleted: { $ne: true }
+    });
+    if (!children.length) continue;
+
+    const parentCoated = getCoatedQty(parent);
+    const parentOrder = Number(parent.orderQty) || 0;
+    const parentRej = getCoatingRejectedQty(parent.qtyEntries, parent.boxQty);
+    const parentSplit = Array.isArray(parent.stockAllocation)
+      ? parent.stockAllocation.map(a => ({
+        companyId: a.companyId?._id || a.companyId,
+        bottleId: a.bottleId?._id || a.bottleId,
+        bottleName: a.bottleName,
+        bottlePerBox: a.bottlePerBox,
+        qty: Number(a.qty) || 0
+      })).filter(a => a.qty > 0)
+      : [];
+
+    for (const child of children) {
+      const cId = child._id.toString();
+      if (visited.has(cId)) continue;
+      visited.add(cId);
+
+      child.carriedFromCoatedQty = parentCoated;
+      child.coatedQtyInitial = parentCoated;
+      child.carriedStockAllocation = parentSplit;
+      child.stockAllocationInitial = parentSplit;
+
+      const ownOrderEntries = (child.qtyEntries || []).filter(
+        e => !e.isDeleted && (e.subType === 'order' || e.type === 'orderQty') && !String(e.note || '').startsWith('Carried from ')
+      );
+      if (ownOrderEntries.length === 0) {
+        child.orderQtyInitial = parentOrder;
+      }
+
+      child.qtyEntries = Array.isArray(child.qtyEntries) ? child.qtyEntries : [];
+      const carriedCoatedIdx = child.qtyEntries.findIndex(e => !e.isDeleted && e.type === 'coatingCompletedQty' && e.subType === 'carried');
+      if (parentCoated > 0 || parentRej > 0) {
+        if (carriedCoatedIdx >= 0) {
+          child.qtyEntries[carriedCoatedIdx].qty = parentCoated;
+          child.qtyEntries[carriedCoatedIdx].rejectionQty = parentRej;
+          child.qtyEntries[carriedCoatedIdx].rejectionLooseQty = parentRej;
+          child.qtyEntries[carriedCoatedIdx].runningTotal = parentCoated;
+          child.qtyEntries[carriedCoatedIdx].stockAllocation = parentSplit;
+        } else {
+          child.qtyEntries.unshift({
+            type: 'coatingCompletedQty',
+            subType: 'carried',
+            qty: parentCoated,
+            rejectionQty: parentRej,
+            rejectionBoxes: 0,
+            rejectionLooseQty: parentRej,
+            runningTotal: parentCoated,
+            stockAllocation: parentSplit,
+            note: 'Carried from source',
+            at: new Date(),
+            by: 'System'
+          });
+        }
+      } else if (carriedCoatedIdx >= 0) {
+        child.qtyEntries[carriedCoatedIdx].isDeleted = true;
+        child.qtyEntries[carriedCoatedIdx].deletedAt = new Date();
+        child.qtyEntries[carriedCoatedIdx].deletedBy = 'cascade-delete';
+      }
+
+      const carriedOrderIdx = child.qtyEntries.findIndex(e => !e.isDeleted && e.type === 'orderQty' && e.subType === 'order' && String(e.note || '').startsWith('Carried from '));
+      if (carriedOrderIdx >= 0) {
+        child.qtyEntries[carriedOrderIdx].qty = parentOrder;
+        child.qtyEntries[carriedOrderIdx].runningTotal = parentOrder;
+      }
+
+      await recomputeLacquerRowTotals(child);
+      await child.save();
+      queue.push(child);
+    }
+  }
+}
+
 exports.syncPrintingPlanForLacquerPlan = syncPrintingPlanForLacquerPlan;
 exports.createPrintingPlanIfApplicable = syncPrintingPlanForLacquerPlan;
 
 exports.calculatePoolStockWarnings = calculatePoolStockWarnings;
+
+exports.getPlanChanges = async (req, res) => {
+  try {
+    const rawSince = req.query.since;
+    const sinceMs = Number(rawSince);
+    const sinceDate = rawSince ? new Date(!isNaN(sinceMs) && sinceMs > 0 ? sinceMs : rawSince) : null;
+    if (!sinceDate || isNaN(sinceDate.getTime())) {
+      return res.json({ success: true, changed: true, serverTime: Date.now() });
+    }
+    const [lac, prt, inc, disp] = await Promise.all([
+      LacquerPlan.findOne({ updatedAt: { $gt: sinceDate } }, { _id: 1 }).lean(),
+      PrintingPlan.findOne({ updatedAt: { $gt: sinceDate } }, { _id: 1 }).lean(),
+      Incoming.findOne({ updatedAt: { $gt: sinceDate } }, { _id: 1 }).lean(),
+      Dispatch.findOne({ updatedAt: { $gt: sinceDate } }, { _id: 1 }).lean()
+    ]);
+    return res.json({
+      success: true,
+      changed: Boolean(lac || prt || inc || disp),
+      serverTime: Date.now()
+    });
+  } catch (err) {
+    return res.status(500).json({ success: false, changed: true, message: err.message });
+  }
+};

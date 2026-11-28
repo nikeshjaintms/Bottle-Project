@@ -49,7 +49,7 @@ const getCoatingRejectedQty = (entries, boxQty = 0) =>
     .filter(entry =>
       !entry.isDeleted &&
       isRejectionHistoryEntry(entry) &&
-      (entry.type === "coatingCompletedQty" && entry.subType === "carried" || (Number(entry.qty) || 0) > 0)
+      ((entry.type === "coatingCompletedQty" && entry.subType === "carried") || (Number(entry.qty) || 0) > 0 || getEntryRejectionQty(entry, boxQty) !== 0)
     )
     .reduce((sum, entry) => sum + getEntryRejectionQty(entry, boxQty), 0);
 
@@ -59,7 +59,7 @@ const getStockDeductibleRejectedQty = (entries, boxQty = 0) =>
       !entry.isDeleted &&
       entry.subType !== "carried" &&
       isCoatingHistoryEntry(entry) &&
-      (Number(entry.qty) || 0) > 0
+      ((Number(entry.qty) || 0) > 0 || getEntryRejectionQty(entry, boxQty) !== 0)
     )
     .reduce((sum, entry) => sum + getEntryRejectionQty(entry, boxQty), 0);
 

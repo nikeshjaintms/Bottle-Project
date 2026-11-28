@@ -850,6 +850,9 @@ exports.importPreview = async (req, res) => {
             let shrenoChecksum = null;
             let shrenoPoOnlyCount = 0;
             let hasSheetVehicleCol = false;
+            const isPgpTarget = /pgp|pgpl/i.test(resolvedCompany?.name || '');
+            let hasSheetPoCol = false;
+            let defaultPoOnlyCount = 0;
 
             if (sheetFormat === 'SHRENO') {
                 // Dedicated SHRENO parser: resolves !merges across A..J, reads every delivery row
@@ -909,9 +912,9 @@ exports.importPreview = async (req, res) => {
             if (sheetRef && rawHeaderRowIdx !== -1) {
                 const headerPatterns = {
                     srNo: /^sr\.?\s*no\.?$|^sr\.?$|^sl\.?\s*no\.?$/i,
-                    poDate: /^po\s*date$/i,
-                    poNo: /^po\s*no\.?$/i,
-                    poOrderQty: /^po\s*(?:order\s*)?qty$/i,
+                    poDate: /^p\.?\s*o\.?\s*date$/i,
+                    poNo: /^p\.?\s*o\.?\s*no\.?$/i,
+                    poOrderQty: /^p\.?\s*o\.?\s*(?:order\s*)?qty$/i,
                     date: /^(?:challan\s*)?date$/i,
                     challanNo: /^(?:challan|delivery)\s*(?:no\.?|number|#)?$/i,
                     vehicleNo: VEHICLE_HEADER_REGEX,
@@ -947,13 +950,18 @@ exports.importPreview = async (req, res) => {
                 ? extractLabelledVehicleNo(sheet, rawHeaderRowIdx - 1, defaultIncomingMaxCol, getCellWithMerge)
                 : '';
             hasSheetVehicleCol = defaultColMap.vehicleNo !== undefined || Boolean(defaultLabelledVehicleNo);
+            hasSheetPoCol = defaultColMap.poDate !== undefined || defaultColMap.poNo !== undefined || defaultColMap.poOrderQty !== undefined;
+            defaultPoOnlyCount = 0;
 
-            if (hasSheetVehicleCol && sheetRef) {
-                // Sheet has a Vehicle No column or labelled cell: resolve columns dynamically & inherit per-challan vehicle numbers
+            if ((hasSheetVehicleCol || (isPgpTarget && hasSheetPoCol)) && sheetRef) {
+                // Sheet has a Vehicle No column, labelled cell, or PGP PO columns: resolve columns dynamically & inherit per-challan/PO values
                 sheetBottleMatch = matchBottleNameFromMaster(sheetName, allBottles);
                 sheetBottleId = sheetBottleMatch.bottleName;
 
                 const colSr = defaultColMap.srNo ?? 0;
+                const colPoDate = defaultColMap.poDate ?? -1;
+                const colPoNo = defaultColMap.poNo ?? -1;
+                const colPoOrderQty = defaultColMap.poOrderQty ?? -1;
                 const colDate = defaultColMap.date ?? -1;
                 const colChallan = defaultColMap.challanNo ?? -1;
                 const colVeh = defaultColMap.vehicleNo ?? -1;
@@ -989,9 +997,13 @@ exports.importPreview = async (req, res) => {
                 let lastDate = null;
                 let lastVehicleNo = defaultLabelledVehicleNo || '';
                 let lastBottleText = '';
+                let lastPo = { poDate: null, poNo: null, poOrderQty: null };
 
                 for (let r = rawHeaderRowIdx + 1; r <= endDataRow; r++) {
                     const srRaw = getCellWithMerge(sheet, r, colSr).value;
+                    const poDateRaw = colPoDate !== -1 ? getCellWithMerge(sheet, r, colPoDate).value : null;
+                    const poNoRaw = colPoNo !== -1 ? getCellWithMerge(sheet, r, colPoNo).value : null;
+                    const poOrderQtyRaw = colPoOrderQty !== -1 ? getCellWithMerge(sheet, r, colPoOrderQty).value : null;
                     const dateRaw = colDate !== -1 ? getCellWithMerge(sheet, r, colDate).value : null;
                     const challanRaw = colChallan !== -1 ? getCellWithMerge(sheet, r, colChallan).value : null;
                     const vehRaw = colVeh !== -1 ? getCellWithMerge(sheet, r, colVeh).value : null;
@@ -1001,7 +1013,7 @@ exports.importPreview = async (req, res) => {
                     const totalRaw = colTotal !== -1 ? getCellWithMerge(sheet, r, colTotal).value : null;
 
                     const hasValCell = (v) => v !== undefined && v !== null && String(v).trim() !== '';
-                    const incomingVals = [srRaw, dateRaw, challanRaw, vehRaw, bottleRaw, boxRaw, qtyRaw, totalRaw];
+                    const incomingVals = [srRaw, poDateRaw, poNoRaw, poOrderQtyRaw, dateRaw, challanRaw, vehRaw, bottleRaw, boxRaw, qtyRaw, totalRaw];
                     if (!incomingVals.some(hasValCell)) continue;
 
                     const bottleText = hasValCell(bottleRaw) ? String(bottleRaw).trim() : '';
@@ -1011,10 +1023,39 @@ exports.importPreview = async (req, res) => {
                     if (srStr.toUpperCase().startsWith('SR') && bottleText.toUpperCase().includes('BOTTLE')) continue;
 
                     const isOldStock = bottleText.toUpperCase() === 'OLD STOCK';
+                    let effPoDate = null;
+                    let effPoNo = null;
+                    let effPoOrderQty = null;
+                    let rowPoDateParsed = null;
+                    let rowPoQtyNum = null;
+                    if (isPgpTarget && hasSheetPoCol && !isOldStock) {
+                        const rowHasPoNo = hasValCell(poNoRaw);
+                        const rowHasPoDate = hasValCell(poDateRaw);
+                        const rowHasPoQty = hasValCell(poOrderQtyRaw);
+                        rowPoDateParsed = rowHasPoDate ? parseDate(poDateRaw) : null;
+                        rowPoQtyNum = rowHasPoQty ? parseFloat(String(poOrderQtyRaw).replace(/,/g, '').trim()) : null;
+                        const rowPoNoStr = rowHasPoNo ? String(poNoRaw).trim() : null;
+                        if (rowHasPoNo || rowHasPoDate || rowHasPoQty) {
+                            effPoDate = rowPoDateParsed;
+                            effPoNo = rowPoNoStr;
+                            effPoOrderQty = (rowPoQtyNum !== null && !isNaN(rowPoQtyNum) && rowPoQtyNum >= 0) ? rowPoQtyNum : null;
+                            lastPo = { poDate: effPoDate, poNo: effPoNo, poOrderQty: effPoOrderQty };
+                        } else {
+                            effPoDate = lastPo.poDate;
+                            effPoNo = lastPo.poNo;
+                            effPoOrderQty = lastPo.poOrderQty;
+                        }
+                    }
+
                     const hasDeliveryVal =
                         hasValCell(dateRaw) || hasValCell(challanRaw) || hasValCell(vehRaw) ||
                         hasValCell(boxRaw) || hasValCell(qtyRaw) || hasValCell(totalRaw) || isOldStock;
-                    if (!hasDeliveryVal) continue;
+                    if (!hasDeliveryVal) {
+                        if (isPgpTarget && hasSheetPoCol && !isOldStock && (hasValCell(poDateRaw) || hasValCell(poNoRaw) || hasValCell(poOrderQtyRaw))) {
+                            defaultPoOnlyCount++;
+                        }
+                        continue;
+                    }
 
                     const isContinuation = !hasValCell(srRaw) && !isOldStock;
                     if (srStr && isNaN(parseInt(srStr, 10)) && !isOldStock) continue;
@@ -1031,14 +1072,23 @@ exports.importPreview = async (req, res) => {
                         sourceFormat: 'TPP',
                         recordType: 'INCOMING',
                         isOpeningBalance: isOldStock,
-                        poDate: null,
-                        poNo: null,
-                        poOrderQty: null,
+                        poDate: isOldStock ? null : effPoDate,
+                        poNo: isOldStock ? null : effPoNo,
+                        poOrderQty: isOldStock ? null : effPoOrderQty,
                         bottleResolutionMethod: sheetBottleId !== 'MISSING' ? 'SHEET_LEVEL' : 'ROW_SELF',
                         companyId: resolvedCompany._id ? resolvedCompany._id.toString() : null,
                         companyName: resolvedCompany.name,
                         sheetName
                     };
+
+                    if (isPgpTarget && hasSheetPoCol && !isOldStock) {
+                        if (hasValCell(poDateRaw) && (!rowPoDateParsed || isNaN(rowPoDateParsed.getTime()))) {
+                            record.errors.push("INVALID PO DATE");
+                        }
+                        if (hasValCell(poOrderQtyRaw) && (isNaN(rowPoQtyNum) || rowPoQtyNum < 0)) {
+                            record.errors.push("INVALID PO QUANTITY");
+                        }
+                    }
 
                     if (isOldStock) {
                         record.incomingDate = null;
@@ -1362,17 +1412,29 @@ exports.importPreview = async (req, res) => {
 
                 // Collect bottle ObjectIds for querying existing INCOMING records (not lacquer/printing plans)
                 const bottleDocIds = [];
-                if (matchedBottleMaster?._id) bottleDocIds.push(matchedBottleMaster._id);
-                for (const r of incomingRecords) {
-                    if (r.bottleId && mongoose.Types.ObjectId.isValid(r.bottleId) && !bottleDocIds.some(id => String(id) === String(r.bottleId))) {
-                        bottleDocIds.push(new mongoose.Types.ObjectId(r.bottleId));
+                const pushBottleId = (idVal) => {
+                    if (idVal && mongoose.Types.ObjectId.isValid(idVal) && !bottleDocIds.some(id => String(id) === String(idVal))) {
+                        bottleDocIds.push(new mongoose.Types.ObjectId(idVal));
                     }
+                };
+                if (matchedBottleMaster?._id) pushBottleId(matchedBottleMaster._id);
+                for (const r of incomingRecords) {
+                    pushBottleId(r.bottleId);
+                    const canonicalBpb = resolveCanonicalBottlePerBoxDoc(
+                        r.bottleId,
+                        r.bottleNameRaw,
+                        rawBottles
+                    );
+                    if (canonicalBpb?._id) pushBottleId(canonicalBpb._id);
                 }
                 for (const b of allBottles) {
                     if (candidateBottleNames.has(b.bottleName) || candidateBottleNames.has(b.plainBottleName)) {
-                        if (b._id && !bottleDocIds.some(id => String(id) === String(b._id))) {
-                            bottleDocIds.push(b._id);
-                        }
+                        pushBottleId(b._id);
+                    }
+                }
+                for (const b of rawBottles) {
+                    if (candidateBottleNames.has(b.bottleName) || candidateBottleNames.has(b.plainBottleName)) {
+                        pushBottleId(b._id);
                     }
                 }
 
@@ -1422,7 +1484,7 @@ exports.importPreview = async (req, res) => {
                     const canonicalBpbForDup = resolveCanonicalBottlePerBoxDoc(
                         rawRecBottleId,
                         record.bottleNameRaw,
-                        typeof rawMasterBottlePerBoxes !== 'undefined' ? rawMasterBottlePerBoxes : []
+                        rawBottles
                     );
                     const recBottleId = canonicalBpbForDup?._id ? String(canonicalBpbForDup._id) : rawRecBottleId;
 
@@ -1549,7 +1611,8 @@ exports.importPreview = async (req, res) => {
                     existingPlansCount: existingRecordsCount,
                     detectedFormat: sheetFormat,  // ADD: Format detected from row 1 marker
                     hasVehicleNoColumn: Boolean(hasSheetVehicleCol || incomingRecords.some(r => Boolean(r.vehicleNo && String(r.vehicleNo).trim()))),
-                    poOnlyRowsCount: shrenoPoOnlyCount || 0,
+                    hasPoColumns: Boolean(isPgpTarget && hasSheetPoCol),
+                    poOnlyRowsCount: shrenoPoOnlyCount || defaultPoOnlyCount || 0,
                     checksum: shrenoChecksum || null,
                     invalidReasons: {},
                     bottleMatchDetails: null,
@@ -1969,13 +2032,10 @@ exports.commitImport = async (req, res) => {
                     ]
                 });
 
-                // Only add PO fields for SHRENO format (where they come from the parser)
-                // For DEFAULT format, PO fields are never populated, so they won't be added
-                if (record.sourceFormat === 'SHRENO') {
-                    if (record.poDate) incomingRecord.poDate = record.poDate;
-                    if (record.poNo) incomingRecord.poNo = record.poNo;
-                    if (record.poOrderQty !== null && record.poOrderQty !== undefined) incomingRecord.poOrderQty = record.poOrderQty;
-                }
+                // Add PO fields when populated by SHRENO or PGP parsers
+                if (record.poDate) incomingRecord.poDate = record.poDate;
+                if (record.poNo) incomingRecord.poNo = record.poNo;
+                if (record.poOrderQty !== null && record.poOrderQty !== undefined) incomingRecord.poOrderQty = record.poOrderQty;
 
                 incomingDocs.push(incomingRecord);
                 docSourceRecordMap.push(record); // ADD: Map the record to this doc

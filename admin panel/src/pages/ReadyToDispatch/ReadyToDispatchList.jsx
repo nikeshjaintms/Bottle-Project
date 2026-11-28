@@ -1,5 +1,6 @@
 import React, { useEffect, useState, useMemo } from 'react';
 import { Link, useSearchParams, useParams, useNavigate } from 'react-router-dom';
+import { getSavedListState, clearListState, useListScrollPersistence } from '../../hooks/useListStateCache';
 import API from '../../services/api';
 import Swal from 'sweetalert2';
 import * as XLSX from 'xlsx';
@@ -12,30 +13,47 @@ export default function ReadyToDispatchList() {
   const navigate = useNavigate();
   const ability = useAbility(AbilityContext);
 
-  const [data, setData] = useState([]);
-  const [loading, setLoading] = useState(true);
+  const cacheKey = `ready-to-dispatch:${companyId || 'all'}`;
+  const savedState = getSavedListState(cacheKey);
+
+  const [data, setData] = useState(() => savedState?.data || []);
+  const [loading, setLoading] = useState(() => !(savedState?.data?.length > 0));
   const [companies, setCompanies] = useState([]);
   const [loadingCompanies, setLoadingCompanies] = useState(true);
   const [availableBottles, setAvailableBottles] = useState([]);
 
-  const [stats, setStats] = useState({
+  const [stats, setStats] = useState(() => savedState?.stats || {
     grandTotalBoxes: 0,
     grandTotalProducedQty: 0,
     grandTotalWeight: 0,
   });
 
-  const [total, setTotal] = useState(0);
-  const [totalPages, setTotalPages] = useState(1);
+  const [total, setTotal] = useState(() => savedState?.total || 0);
+  const [totalPages, setTotalPages] = useState(() => savedState?.totalPages || 1);
 
   const [searchParams, setSearchParams] = useSearchParams();
-  const urlPage = parseInt(searchParams.get('page') || '1', 10);
-  const currentPage = urlPage || 1;
+  const urlPageRaw = searchParams.get('page');
+  const currentPage = parseInt(urlPageRaw || savedState?.currentPage || '1', 10) || 1;
 
-  const [searchTerm, setSearchTerm] = useState('');
-  const [bottleFilter, setBottleFilter] = useState('');
-  const [dateFrom, setDateFrom] = useState('');
-  const [dateTo, setDateTo] = useState('');
-  const [itemsPerPage, setItemsPerPage] = useState(10);
+  const [searchTerm, setSearchTerm] = useState(() => savedState?.searchTerm || '');
+  const [bottleFilter, setBottleFilter] = useState(() => savedState?.bottleFilter || '');
+  const [dateFrom, setDateFrom] = useState(() => savedState?.dateFrom || '');
+  const [dateTo, setDateTo] = useState(() => savedState?.dateTo || '');
+  const [itemsPerPage, setItemsPerPage] = useState(() => savedState?.itemsPerPage || 10);
+
+  useEffect(() => {
+    if (!urlPageRaw && savedState?.currentPage > 1) {
+      setSearchParams({ page: String(savedState.currentPage) }, { replace: true });
+    }
+  }, []);
+
+  const { resetScroll } = useListScrollPersistence({
+    cacheKey,
+    tableSelector: '.table-responsive',
+    savedState,
+    getSnapshot: () => ({ data, stats, total, totalPages, searchTerm, bottleFilter, dateFrom, dateTo, itemsPerPage, currentPage }),
+    deps: [data?.length]
+  });
 
   // Load companies
   useEffect(() => {
@@ -155,6 +173,8 @@ export default function ReadyToDispatchList() {
 
   // Reset Filters
   const handleReset = () => {
+    clearListState(cacheKey);
+    resetScroll();
     setSearchTerm('');
     setBottleFilter('');
     setDateFrom('');
@@ -554,7 +574,7 @@ export default function ReadyToDispatchList() {
               </tr>
             </thead>
             <tbody>
-              {loading ? (
+              {loading && (!data || data.length === 0) ? (
                 <tr>
                   <td colSpan={8} className="text-center py-5">
                     <div className="spinner-border spinner-border-sm text-primary me-2" role="status" />

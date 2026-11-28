@@ -232,6 +232,16 @@ export default function EditIncoming() {
     return false;
   }, [formData.billToId, companies]);
 
+  const isPgpCompany = useMemo(() => {
+    if (!formData.billToId || !companies) return false;
+    if (formData.billToId === '6a17daebe933dc474615eb95') return true;
+    const selectedCompany = companies.find(c => c._id === formData.billToId);
+    const name = String(selectedCompany?.name || '').trim().toUpperCase();
+    return name.includes('PGP') || name.includes('PGPL');
+  }, [formData.billToId, companies]);
+
+  const showPoFields = isPoRequired || isPgpCompany;
+
   const handleInputChange = (e) => {
     const { name, value } = e.target;
     if (name === 'billToId') {
@@ -502,11 +512,11 @@ export default function EditIncoming() {
     payload.append('vehicleNo', String(formData.vehicleNo || '').trim().toUpperCase());
     payload.append('billToId', formData.billToId);
     
-    // Conditionally append PO fields if required and present
-    if (isPoRequired) {
-      if (formData.poDate) payload.append('poDate', formData.poDate);
-      if (formData.poNo) payload.append('poNo', formData.poNo);
-      if (formData.poOrderQty) payload.append('poOrderQty', formData.poOrderQty);
+    // Conditionally append PO fields when shown (allow clearing in Edit)
+    if (showPoFields) {
+      payload.append('poDate', formData.poDate || '');
+      payload.append('poNo', formData.poNo || '');
+      payload.append('poOrderQty', formData.poOrderQty || '');
     }
 
     payload.append('items', JSON.stringify(validItems));
@@ -924,17 +934,17 @@ export default function EditIncoming() {
         <form onSubmit={handleSubmit} className="incoming-entry-form">
           {/* Header Details */}
 
-          {isPoRequired && (
+          {showPoFields && (
             <div className="row g-4 mb-4 pb-4 border-bottom border-warning border-opacity-50" style={{ backgroundColor: '#fffdf5', padding: '15px', borderRadius: '10px' }}>
               <div className="col-12 mb-2">
-                <h6 className="fw-bold text-warning mb-0"><i className="bi bi-file-earmark-text me-2"></i>Purchase Order Details (Required for Shreno)</h6>
+                <h6 className="fw-bold text-warning mb-0"><i className="bi bi-file-earmark-text me-2"></i>{isPoRequired ? 'Purchase Order Details (Required for Shreno)' : 'Purchase Order Details'}</h6>
               </div>
               <div className="col-md-4">
-                <label className="form-label fw-bold small text-muted">PO Date <span className="text-danger">*</span></label>
+                <label className="form-label fw-bold small text-muted">PO Date {isPoRequired && <span className="text-danger">*</span>}</label>
                 <input type="date" className="form-control shadow-none" name="poDate" value={formData.poDate} onChange={handleInputChange} style={{ borderRadius: 10 }} />
               </div>
               <div className="col-md-4">
-                <label className="form-label fw-bold small text-muted">PO No <span className="text-danger">*</span></label>
+                <label className="form-label fw-bold small text-muted">PO No {isPoRequired && <span className="text-danger">*</span>}</label>
                 <input type="text" className="form-control shadow-none" name="poNo" value={formData.poNo} onChange={handleInputChange} placeholder="Enter PO Number" style={{ borderRadius: 10 }} />
               </div>
               <div className="col-md-4">

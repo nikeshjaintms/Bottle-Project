@@ -20,6 +20,7 @@ exports.parseChallan = async (req, res) => {
       billToName: null,
       poNo: null,
       poDate: null,
+      poOrderQty: null,
       items: [],
       unmatchedItems: []
     };
@@ -60,6 +61,7 @@ exports.parseChallan = async (req, res) => {
       if (parsedData.billToName && !finalData.billToName) finalData.billToName = parsedData.billToName;
       if (parsedData.poNo && !finalData.poNo) finalData.poNo = parsedData.poNo;
       if (parsedData.poDate && !finalData.poDate) finalData.poDate = parsedData.poDate;
+      if (parsedData.poOrderQty != null && finalData.poOrderQty == null) finalData.poOrderQty = parsedData.poOrderQty;
       
       if (parsedData.items && parsedData.items.length > 0) {
         finalData.items = [...finalData.items, ...parsedData.items];

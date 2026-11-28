@@ -14,6 +14,7 @@ import api from '../../services/api';
 import DispatchImportModal from './DispatchImportModal';
 import { formatDateDDMMYY } from '../../utils/dateFormatter';
 import FinancialYearDropdown from '../../components/FinancialYearDropdown';
+import { getSavedListState, clearListState, useListScrollPersistence } from '../../hooks/useListStateCache';
 
 
 function formatFYDisplay(fy) {
@@ -33,25 +34,48 @@ export default function DispatchList() {
   const { items: bottlePerBoxes } = useSelector(state => state.bottlePerBox);
   const { bottleSpecs } = useSelector(state => state.bottleSpecs);
 
-  const [searchTerm, setSearchTerm] = useState('');
-  const [dateFrom, setDateFrom] = useState('');
-  const [dateTo, setDateTo] = useState('');
-  const [bottleFilter, setBottleFilter] = useState('');
+  const { companyId } = useParams();
+  const navigate = useNavigate();
+  const cacheKey = `dispatch:${companyId || 'all'}`;
+  const savedState = getSavedListState(cacheKey);
+
+  const [searchTerm, setSearchTerm] = useState(() => savedState?.searchTerm || '');
+  const [dateFrom, setDateFrom] = useState(() => savedState?.dateFrom || '');
+  const [dateTo, setDateTo] = useState(() => savedState?.dateTo || '');
+  const [bottleFilter, setBottleFilter] = useState(() => savedState?.bottleFilter || '');
+  const [bottleOptionsLoaded, setBottleOptionsLoaded] = useState(false);
     const { selectedFY: financialYear, setFinancialYear } = useFinancialYear();
   const itemsPerPage = 10;
   const [showImportModal, setShowImportModal] = useState(false);
 
-  const { companyId } = useParams();
-  const navigate = useNavigate();
-
   const [searchParams, setSearchParams] = useSearchParams();
-  const currentPage = Number(searchParams.get("page")) || 1;
+  const urlPage = searchParams.get("page") || '';
+  const currentPage = Number(urlPage) || savedState?.currentPage || 1;
+
+  useEffect(() => {
+    if (!urlPage && savedState?.currentPage > 1) {
+      setSearchParams({ page: savedState.currentPage }, { replace: true });
+    }
+  }, []);
+
+  const { resetScroll } = useListScrollPersistence({
+    cacheKey,
+    tableSelector: '.table-responsive',
+    savedState,
+    getSnapshot: () => ({ searchTerm, dateFrom, dateTo, bottleFilter, currentPage }),
+    deps: [dispatches?.length]
+  });
 
   // Debounce search
   const searchTimeoutRef = useRef(null);
-  const [debouncedSearch, setDebouncedSearch] = useState('');
+  const isFirstSearchMount = useRef(true);
+  const [debouncedSearch, setDebouncedSearch] = useState(() => savedState?.searchTerm || '');
 
   useEffect(() => {
+    if (isFirstSearchMount.current) {
+      isFirstSearchMount.current = false;
+      return;
+    }
     clearTimeout(searchTimeoutRef.current);
     searchTimeoutRef.current = setTimeout(() => {
       setDebouncedSearch(searchTerm);
@@ -78,6 +102,7 @@ export default function DispatchList() {
 
   const loadBottleOptions = useCallback(() => {
     if (!companyId) return;
+    setBottleOptionsLoaded(false);
     api.get('/dispatch/bottle-options', { params: { companyId } })
       .then(res => {
         const options = res.data.data || [];
@@ -87,7 +112,7 @@ export default function DispatchList() {
           .map(b => ({ value: b.name, label: b.name }))
           .sort((a, b) => a.label.localeCompare(b.label, undefined, { numeric: true, sensitivity: 'base' }));
 
-        if (unmappedCount > 0) {
+        if (allOptions.length === 0 && unmappedCount > 0) {
           allOptions.push({ value: 'Unmapped', label: `Unmapped (${unmappedCount})` });
         }
 
@@ -99,7 +124,8 @@ export default function DispatchList() {
           return allOptions.length > 0 ? allOptions[0].value : '';
         });
       })
-      .catch(err => console.error('Error fetching bottle options:', err));
+      .catch(err => console.error('Error fetching bottle options:', err))
+      .finally(() => setBottleOptionsLoaded(true));
   }, [companyId]);
 
   useEffect(() => {
@@ -108,6 +134,7 @@ export default function DispatchList() {
 
   // Fetch data with proper pagination
   useEffect(() => {
+    if (companyId && !bottleOptionsLoaded) return;
     dispatch(fetchDispatch({
       page: currentPage,
       limit: itemsPerPage,
@@ -119,7 +146,7 @@ export default function DispatchList() {
       financialYear,
       pagination: "true"
     }));
-  }, [dispatch, currentPage, itemsPerPage, debouncedSearch, dateFrom, dateTo, companyId, bottleFilter, financialYear]);
+  }, [dispatch, currentPage, itemsPerPage, debouncedSearch, dateFrom, dateTo, companyId, bottleFilter, bottleOptionsLoaded, financialYear]);
 
   const handlePageChange = (newPage) => {
     setSearchParams(prev => {
@@ -130,6 +157,8 @@ export default function DispatchList() {
   };
 
   const handleReset = () => {
+    clearListState(cacheKey);
+    resetScroll();
     setSearchTerm('');
     setDateFrom('');
     setDateTo('');
@@ -475,7 +504,7 @@ export default function DispatchList() {
         </div>
         
         <div className="dash-card-body p-0">
-          {loading ? (
+          {loading && (!dispatches || dispatches.length === 0) ? (
             <div className="p-5 text-center text-muted">
               <div className="spinner-border text-primary mb-3" />
               <div>Loading Dispatch Register...</div>
@@ -507,7 +536,7 @@ export default function DispatchList() {
                       <th className="py-3 text-uppercase small fw-bold text-muted pe-4 text-end" style={{ width: 100 }}>Action</th>
                     </tr>
                   </thead>
-                  <tbody>
+                  <tbody className="fw-bold">
                     {(() => {
                       const startingIndex = (currentPage - 1) * itemsPerPage;
                       const rows = [];

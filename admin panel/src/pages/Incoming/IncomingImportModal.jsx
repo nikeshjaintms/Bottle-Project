@@ -339,8 +339,8 @@ export default function IncomingImportModal({ show, onClose, onImportComplete, c
                 <th>Challan No</th>
                 {showVehicleCol && <th>Vehicle No</th>}
                 <th>Date</th>
-                {/* PO columns only for SHRENO format */}
-                {activeData.detectedFormat === 'SHRENO' && (
+                {/* PO columns for SHRENO format or PGP PO sheets */}
+                {(activeData.detectedFormat === 'SHRENO' || activeData.hasPoColumns || activeData.incomingRecords?.some(r => r.poDate || r.poNo || r.poOrderQty)) && (
                   <>
                     <th>PO Date</th>
                     <th>PO No</th>
@@ -369,8 +369,8 @@ export default function IncomingImportModal({ show, onClose, onImportComplete, c
                   <td className="fw-bold">{r.challanNo || '-'}</td>
                   {showVehicleCol && <td className="fw-bold">{r.vehicleNo || '-'}</td>}
                   <td>{r.incomingDate ? new Date(r.incomingDate).toLocaleDateString() : '-'}</td>
-                  {/* PO columns only for SHRENO format */}
-                  {activeData.detectedFormat === 'SHRENO' && (
+                  {/* PO columns for SHRENO format or PGP PO sheets */}
+                  {(activeData.detectedFormat === 'SHRENO' || activeData.hasPoColumns || activeData.incomingRecords?.some(r => r.poDate || r.poNo || r.poOrderQty)) && (
                     <>
                       <td>{r.poDate ? new Date(r.poDate).toLocaleDateString() : '-'}</td>
                       <td className="fw-bold">{r.poNo || '-'}</td>

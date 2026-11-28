@@ -60,6 +60,7 @@ export default function CompanySummary({ stockPosition = {} }) {
   // Company state
   const [company, setCompany] = useState(null);
   const [isShreno, setIsShreno] = useState(false);
+  const [isPgpCompany, setIsPgpCompany] = useState(false);
 
   // Bottles state
   const [bottles, setBottles] = useState([]);
@@ -297,6 +298,8 @@ export default function CompanySummary({ stockPosition = {} }) {
         setBottles(sortedBList);
         setCompany(data?.company);
         setIsShreno(Boolean(data?.company?.isShreno));
+        const compName = String(data?.company?.name || '').trim().toUpperCase();
+        setIsPgpCompany(compName.includes('PGP') || compName.includes('PGPL'));
 
         if (!hasInitializedBottle) {
           const defaultId = data?.mostRecentBottleId || (sortedBList.length > 0 ? sortedBList[0]._id : 'all');
@@ -335,6 +338,8 @@ export default function CompanySummary({ stockPosition = {} }) {
           if (res.data?.data?.company) {
             setCompany(res.data.data.company);
             setIsShreno(Boolean(res.data.data.company.isShreno));
+            const compName = String(res.data.data.company.name || '').trim().toUpperCase();
+            setIsPgpCompany(compName.includes('PGP') || compName.includes('PGPL'));
           }
         }
       } catch (err) {
@@ -390,7 +395,7 @@ export default function CompanySummary({ stockPosition = {} }) {
     }
   }, [companyId, selectedBottleId, fromDate, toDate, searchFilter, financialYear]);
 
-  const fetchPaginatedItems = useCallback(async (section, cursorVal, requestId) => {
+  const fetchPaginatedItems = useCallback(async (section, cursorVal, requestId, includeTotals = false) => {
     try {
       let url = '';
       if (section === 'incoming') {
@@ -410,6 +415,9 @@ export default function CompanySummary({ stockPosition = {} }) {
         search: searchFilter,
         financialYear
       };
+      if (includeTotals) {
+        params.includeTotals = '1';
+      }
       if (cursorVal) {
         params.cursor = cursorVal;
       } else {
@@ -448,7 +456,8 @@ export default function CompanySummary({ stockPosition = {} }) {
         items: res.data?.data?.items || [],
         total: Number(res.data?.data?.total) || 0,
         nextCursor: res.data?.data?.nextCursor || null,
-        hasMore: Boolean(res.data?.data?.hasMore)
+        hasMore: Boolean(res.data?.data?.hasMore),
+        totals: res.data?.data?.totals || null
       };
     } catch (err) {
       if (err.code === 'ECONNABORTED' || err.name === 'AbortError' || err.message?.includes('canceled')) {
@@ -536,14 +545,11 @@ export default function CompanySummary({ stockPosition = {} }) {
     }
 
     try {
-      const [totals, pageData] = await Promise.all([
-        fetchTotals(section),
-        fetchPaginatedItems(section, null, requestId)
-      ]);
+      const pageData = await fetchPaginatedItems(section, null, requestId, true);
 
       if (requestId === s.reqRef.current && pageData) {
-        if (totals !== undefined && totals !== null) {
-          s.setTotalsState(totals);
+        if (pageData.totals !== undefined && pageData.totals !== null) {
+          s.setTotalsState(pageData.totals);
         }
         s.setItemsState(pageData.items);
         s.setTotalState(pageData.total);
@@ -744,14 +750,21 @@ export default function CompanySummary({ stockPosition = {} }) {
         const res = await api.get('/summary/live-stock', {
           params: {
             companyId,
-            bottleId: selectedBottleId
+            bottleId: selectedBottleId,
+            toDate: toDate || undefined
           }
         });
         if (isMounted) {
           if (res.data?.success && res.data?.data) {
             const totalAvailable = Number(res.data.data.totalAvailable) || 0;
             const availableBoxes = Number(res.data.data.availableBoxes) || 0;
-            setLiveStockTotals({ totalAvailable, availableBoxes });
+            setLiveStockTotals({
+              isConnection: Boolean(res.data.data.isConnection),
+              connectionName: res.data.data.connectionName || '',
+              bottles: Array.isArray(res.data.data.bottles) ? res.data.data.bottles : [],
+              totalAvailable,
+              availableBoxes
+            });
           } else {
             setLiveStockTotals(null);
           }
@@ -768,7 +781,7 @@ export default function CompanySummary({ stockPosition = {} }) {
 
     fetchLiveStock();
     return () => { isMounted = false; };
-  }, [companyId, selectedBottleId]);
+  }, [companyId, selectedBottleId, toDate]);
 
   const handleBottleChange = (newBottleId) => {
     setSelectedBottleId(newBottleId);
@@ -1295,6 +1308,22 @@ export default function CompanySummary({ stockPosition = {} }) {
                 <div className="kpi-subtext">
                   {formatNum(liveStockTotals?.availableBoxes || 0)} boxes available
                 </div>
+                {liveStockTotals?.isConnection && liveStockTotals.bottles?.length > 0 && (
+                  <div className="live-stock-breakdown mt-2">
+                    <div className="live-stock-breakdown-values fw-bold text-dark">
+                      {liveStockTotals.bottles
+                        .map((bottle) => formatNum(bottle.totalAvailable))
+                        .join(' + ')}
+                    </div>
+                    <div className="live-stock-breakdown-names mt-1">
+                      {liveStockTotals.bottles.map((bottle) => (
+                        <div key={bottle.bottleId} className="text-muted small">
+                          {bottle.bottleName}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
               </div>
             )}
 
@@ -1330,7 +1359,7 @@ export default function CompanySummary({ stockPosition = {} }) {
                     <tr>
                       <th style={{ width: 45 }} className="fw-bold">{labels.incSr}</th>
                       <th className="fw-bold">Bottle</th>
-                      {isShreno && (
+                      {(isShreno || isPgpCompany) && (
                         <>
                           <th className="fw-bold">{labels.incPoDate}</th>
                           <th className="fw-bold">{labels.incPoNo}</th>
@@ -1347,8 +1376,29 @@ export default function CompanySummary({ stockPosition = {} }) {
                   <tbody>
                     {(() => {
                       let srCounter = 0;
-                      return incomingItems.map((row) => {
+                      const showSummaryPoCols = isShreno || isPgpCompany;
+                      const getPoKey = (r) => {
+                        if (!r || r.isOldStock) return null;
+                        const poNo = String(r.poNo || '').trim();
+                        const poDate = r.poDate ? formatDate(r.poDate) : '';
+                        const poQty = Number(r.poOrderQty) || 0;
+                        if (!poNo && !poDate && !poQty) return null;
+                        return `${poDate}|${poNo}|${poQty}`;
+                      };
+
+                      return incomingItems.map((row, idx) => {
                         const srDisplay = row.isOldStock ? "—" : ++srCounter;
+                        const curKey = showSummaryPoCols ? getPoKey(row) : null;
+                        const prevKey = (showSummaryPoCols && idx > 0) ? getPoKey(incomingItems[idx - 1]) : null;
+                        const isFirstInPoGroup = !curKey || curKey !== prevKey;
+                        let poRowSpan = 1;
+                        if (showSummaryPoCols && curKey && isFirstInPoGroup) {
+                          for (let j = idx + 1; j < incomingItems.length; j++) {
+                            if (getPoKey(incomingItems[j]) === curKey) poRowSpan++;
+                            else break;
+                          }
+                        }
+
                         return (
                       <tr key={row._id} style={row.isOldStock ? { backgroundColor: '#f8fafc' } : undefined}>
                         <td className="text-muted fw-semibold">
@@ -1362,11 +1412,11 @@ export default function CompanySummary({ stockPosition = {} }) {
                             </span>
                           )}
                         </td>
-                        {isShreno && (
+                        {showSummaryPoCols && isFirstInPoGroup && (
                           <>
-                            <td>{formatDate(row.poDate)}</td>
-                            <td className="text-muted">{row.poNo}</td>
-                            <td className="num-col">{row.poOrderQty ? formatNum(row.poOrderQty) : '-'}</td>
+                            <td rowSpan={poRowSpan}>{formatDate(row.poDate)}</td>
+                            <td rowSpan={poRowSpan} className="text-muted">{row.poNo || '-'}</td>
+                            <td rowSpan={poRowSpan} className="num-col">{row.poOrderQty ? formatNum(row.poOrderQty) : '-'}</td>
                           </>
                         )}
                         <td>{(row.isOldStock || /^\s*old\s*stock\s*$/i.test(String(row.challanNo || row.deliveryNumber || ''))) ? '' : formatDate(row.date)}</td>
@@ -1382,7 +1432,7 @@ export default function CompanySummary({ stockPosition = {} }) {
                     })()}
                     {incomingLoading && (
                       <tr>
-                        <td colSpan={isShreno ? 10 : 7} className="py-3 text-center">
+                        <td colSpan={(isShreno || isPgpCompany) ? 10 : 7} className="py-3 text-center">
                           <div className="spinner-border spinner-border-sm text-success" />
                         </td>
                       </tr>
@@ -1410,7 +1460,7 @@ export default function CompanySummary({ stockPosition = {} }) {
                   {incomingItems.length > 0 && (
                     <tfoot>
                       <tr>
-                        <td colSpan={isShreno ? 7 : 4}>TOTAL</td>
+                        <td colSpan={(isShreno || isPgpCompany) ? 7 : 4}>TOTAL</td>
                         <td className="num-col bold-num">
                           {formatNum(incomingTotals?.totalBoxes || 0)}
                         </td>

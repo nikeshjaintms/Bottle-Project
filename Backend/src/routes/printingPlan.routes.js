@@ -28,6 +28,9 @@ router.get("/paginated", printingPlanController.getPlansPaginated);
 // GET /printing-plan/totals (aggregate totals for all matching records)
 router.get("/totals", printingPlanController.getPlansTotals);
 
+// GET /printing-plan/changes?since=... (lightweight change check)
+router.get("/changes", printingPlanController.getPlanChanges);
+
 // GET /printing-plan/stats/computed (fetch live stats for form changes)
 router.post("/stats/bottle-breakdown", printingPlanController.previewBottleBreakdowns);
 router.get("/stats/computed", printingPlanController.getComputedStats);

@@ -125,10 +125,10 @@ export default function ViewShayonaChallan() {
   // Format date and time
   const formattedDate = c.challanDate
     ? new Date(c.challanDate).toLocaleDateString('en-GB', {
-        day: '2-digit',
-        month: '2-digit',
-        year: 'numeric',
-      }).replace(/\//g, '.')
+      day: '2-digit',
+      month: '2-digit',
+      year: 'numeric',
+    }).replace(/\//g, '.')
     : '';
 
   const dateTimeStr = [formattedDate, c.challanTime].filter(Boolean).join(' & ');
@@ -163,12 +163,12 @@ export default function ViewShayonaChallan() {
 
   const poDateStr = c.poDate
     ? new Date(c.poDate)
-        .toLocaleDateString('en-GB', {
-          day: '2-digit',
-          month: '2-digit',
-          year: 'numeric',
-        })
-        .replace(/\//g, '.')
+      .toLocaleDateString('en-GB', {
+        day: '2-digit',
+        month: '2-digit',
+        year: 'numeric',
+      })
+      .replace(/\//g, '.')
     : '';
 
   return (
@@ -493,13 +493,40 @@ export default function ViewShayonaChallan() {
                       )}
                     </td>
                     <td className="text-center p-2 border border-dark fw-bold align-middle">
-                      {item.box || item.boxCount || '-'}
+                      {Array.isArray(item.bottleLines) && item.bottleLines.length > 1 ? (
+                        <div className="d-flex flex-column gap-1">
+                          {item.bottleLines.map((bl, bIdx) => (
+                            <div key={bIdx}>
+                              {Number(bl.loose) > 0 ? `${Number(bl.boxes) || 0} + (1*${Number(bl.loose)})` : (Number(bl.boxes) || 0)}
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        item.box || item.boxCount || '-'
+                      )}
                     </td>
                     <td className="text-center p-2 border border-dark fw-bold align-middle">
-                      {item.unit || '-'}
+                      {Array.isArray(item.bottleLines) && item.bottleLines.length > 1 ? (
+                        <div className="d-flex flex-column gap-1">
+                          {item.bottleLines.map((bl, bIdx) => (
+                            <div key={bIdx}>{bl.bottlePerBox || '-'}</div>
+                          ))}
+                        </div>
+                      ) : (
+                        item.unit || '-'
+                      )}
                     </td>
                     <td className="text-center p-2 border border-dark fw-bold align-middle">
-                      {item.total ? Number(item.total).toLocaleString('en-IN') : '-'}
+                      {Array.isArray(item.bottleLines) && item.bottleLines.length > 1 ? (
+                        <div className="d-flex flex-column gap-1">
+                          {item.bottleLines.map((bl, bIdx) => {
+                            const blTotal = bl.total !== undefined ? Number(bl.total) : ((Number(bl.boxes) || 0) * (Number(bl.bottlePerBox) || 0) + (Number(bl.loose) || 0));
+                            return <div key={bIdx}>{blTotal ? blTotal.toLocaleString('en-IN') : '-'}</div>;
+                          })}
+                        </div>
+                      ) : (
+                        item.total ? Number(item.total).toLocaleString('en-IN') : '-'
+                      )}
                     </td>
                   </tr>
                 ))
@@ -540,13 +567,40 @@ export default function ViewShayonaChallan() {
                           </div>
                         </td>
                         <td className="text-center p-2 border border-dark fw-bold align-middle">
-                          {item.box || item.boxCount || '-'}
+                          {Array.isArray(item.bottleLines) && item.bottleLines.length > 1 ? (
+                            <div className="d-flex flex-column gap-1">
+                              {item.bottleLines.map((bl, bIdx) => (
+                                <div key={bIdx}>
+                                  {Number(bl.loose) > 0 ? `${Number(bl.boxes) || 0} + (1*${Number(bl.loose)})` : (Number(bl.boxes) || 0)}
+                                </div>
+                              ))}
+                            </div>
+                          ) : (
+                            item.box || item.boxCount || '-'
+                          )}
                         </td>
                         <td className="text-center p-2 border border-dark align-middle">
-                          {item.unit || '-'}
+                          {Array.isArray(item.bottleLines) && item.bottleLines.length > 1 ? (
+                            <div className="d-flex flex-column gap-1">
+                              {item.bottleLines.map((bl, bIdx) => (
+                                <div key={bIdx}>{bl.bottlePerBox || '-'}</div>
+                              ))}
+                            </div>
+                          ) : (
+                            item.unit || '-'
+                          )}
                         </td>
                         <td className="text-center p-2 border border-dark fw-bold align-middle">
-                          {item.total ? Number(item.total).toLocaleString('en-IN') : '-'}
+                          {Array.isArray(item.bottleLines) && item.bottleLines.length > 1 ? (
+                            <div className="d-flex flex-column gap-1">
+                              {item.bottleLines.map((bl, bIdx) => {
+                                const blTotal = bl.total !== undefined ? Number(bl.total) : ((Number(bl.boxes) || 0) * (Number(bl.bottlePerBox) || 0) + (Number(bl.loose) || 0));
+                                return <div key={bIdx}>{blTotal ? blTotal.toLocaleString('en-IN') : '-'}</div>;
+                              })}
+                            </div>
+                          ) : (
+                            item.total ? Number(item.total).toLocaleString('en-IN') : '-'
+                          )}
                         </td>
                       </tr>
                     ))}
