@@ -550,24 +550,28 @@ const extractStockPositionBlock = (sheet, sheetFormat = 'DEFAULT') => {
 
             let key = null;
             if (rawText === 'TOTAL DISPATCH') key = 'totalDispatch';
-            else if (rawText === 'COATED') key = 'coated';
+            else if (rawText === 'COATED' || rawText === 'COATING OK') key = 'coated';
             else if (rawText === 'READY TO DISPATCH') key = 'readyToDispatch';
             else if (rawText === 'PENDING ORDER' || rawText === 'PENDING ORDERS') key = 'pendingOrders';
-            else if (rawText === 'SHAYONA USE') key = 'shayonaUse';
+            else if (rawText === 'SHAYONA USE' || rawText === 'AROMA USE') key = 'shayonaUse';
             else if (rawText === 'PLAIN BOTTLE AVL' || rawText === 'PLAIN BOTTLE AVAILABLE' || rawText === 'PLAIN JAR AVL' || rawText === 'PLAIN JAR AVAILABLE') key = 'plainBottleAvailable';
-            else if (rawText === 'PLAIN REJECTION/BROKEN' || rawText.includes('PLAIN REJECTION')) key = 'plainRejectionBroken';
-            else if (rawText === 'PROCESS REJECTION/BROKEN' || rawText.includes('PROCESS REJECTION') || rawText.includes('PROCESS REJ/')) key = 'processRejectionBroken';
+            else if (rawText === 'PLAIN REJECTION/BROKEN' || rawText.includes('PLAIN REJECTION') || rawText === 'BOTTLE PROBLEM') key = 'plainRejectionBroken';
+            else if (rawText === 'PROCESS REJECTION/BROKEN' || rawText.includes('PROCESS REJECTION') || rawText.includes('PROCESS REJ/') || rawText.includes('COATING REJECTION') || rawText.includes('PRINTING REJECTION')) key = 'processRejectionBroken';
             else if (rawText === 'REJECTION/BROKEN' || rawText === 'REJECTION / BROKEN') key = 'plainRejectionBroken';
             else if (rawText === 'TOTAL INCOMING') key = 'totalIncoming';
             else if (rawText === 'SAMPLE' || rawText === 'SAMPLES' || rawText === 'SAMPLS') key = 'sample';
 
-            if (key && block[key] === null) {
+            if (key && (block[key] === null || key === 'processRejectionBroken')) {
                 // In both formats the value is immediately in the next column (c + 1)
                 const cellVal = row[c + 1];
                 const parsed = parseCellNumber(cellVal);
-                block[key] = parsed;
-                const colLetter = xlsx.utils.encode_col(c + 1);
-                block.cellsUsed[key] = colLetter + (r + 1);
+                if (block[key] === null) {
+                    block[key] = parsed;
+                    const colLetter = xlsx.utils.encode_col(c + 1);
+                    block.cellsUsed[key] = colLetter + (r + 1);
+                } else if (parsed !== null) {
+                    block[key] += parsed;
+                }
                 if (parsed !== null) {
                     foundAny = true;
                 }

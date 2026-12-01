@@ -8,7 +8,7 @@ const Brand = require("../models/Brand");
 const BottleSpec = require("../models/Bottlespecs");
 const { derivePlainBottleName } = require("../utils/derivePlainBottleName");
 const mongoose = require("mongoose");
-const { recomputePlainStock } = require("../utils/stockRecompute");
+const { recomputePlainStock, getEffectivePrintingBpb } = require("../utils/stockRecompute");
 const { calculateBalanceToMake } = require("../utils/lacquerPlanCalculations");
 
 const splitStockAllocation = (allocations, splitQty, totalQty, fallbackCompanyId) => {
@@ -182,6 +182,7 @@ const computeGroupsAndSummary = (groups = []) => {
         description: (vl.description || "").trim(),
         noOfBoxes,
         readyBoxes: Number(vl.readyBoxes ?? noOfBoxes) || 0,
+        bottlePerBox: Number(vl.bottlePerBox) || null,
         producedQty,
         weight: weight,
         totalWeight: totalWeightCalc,
@@ -1428,8 +1429,9 @@ exports.createFromPlan = async (req, res) => {
 
     // Lookup unit and weight from plan row first, then fallback to BottlePerBox master
     const bottleMaster = await getBottlePerBoxData(plainBottleName);
-    const planBoxQty = Number(planRow.boxQty) || 0;
-    const unit = planBoxQty > 0 ? planBoxQty : (bottleMaster.unit || 0);
+    const unit = source === "printing"
+      ? getEffectivePrintingBpb(planRow, bottleMaster.unit)
+      : (Number(planRow.boxQty) > 0 ? Number(planRow.boxQty) : (bottleMaster.unit || 0));
     const boxWeight = bottleMaster.weight; // null if no weight
 
     let noOfBoxes = 0;
@@ -1504,6 +1506,7 @@ exports.createFromPlan = async (req, res) => {
       if (existingLine) {
         // Add to existing line
         existingLine.producedQty = (existingLine.producedQty || 0) + producedQtyCalc;
+        existingLine.bottlePerBox = unit > 0 ? unit : null;
         existingLine.noOfBoxes = unit > 0
           ? Math.ceil(existingLine.producedQty / unit)
           : (existingLine.noOfBoxes || 0) + noOfBoxes;
@@ -1545,6 +1548,7 @@ exports.createFromPlan = async (req, res) => {
           description: variantDescription,
           noOfBoxes: noOfBoxes,
           readyBoxes: noOfBoxes,
+          bottlePerBox: unit > 0 ? unit : null,
           producedQty: producedQtyCalc,
           weight: boxWeight,
           totalWeight: totalWeightCalc,

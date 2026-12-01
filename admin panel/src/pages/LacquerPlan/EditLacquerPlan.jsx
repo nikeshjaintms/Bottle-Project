@@ -977,7 +977,7 @@ export default function EditLacquerPlan() {
     };
 
     loadPlanGroup();
-  }, [id, bottlePerBoxes]);
+  }, [id]);
 
   useEffect(() => {
     if (location.state?.savedRows) {

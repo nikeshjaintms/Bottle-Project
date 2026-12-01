@@ -85,6 +85,7 @@ const printingPlanSchema = new mongoose.Schema({
     rejectionSeparate: { type: Boolean, default: false },
     rejectionBoxes: { type: Number, default: 0 },
     rejectionLooseQty: { type: Number, default: 0 },
+    bottlePerBox: { type: Number, default: null },
     at: { type: Date, default: Date.now },
     by: String,
     note: String,
@@ -136,10 +137,6 @@ const printingPlanSchema = new mongoose.Schema({
       type: Number,
       default: null
     },
-  looseQty: {
-    type: Number,
-    default: 0
-  },
     looseQty: {
       type: Number,
       default: null
@@ -177,6 +174,14 @@ const printingPlanSchema = new mongoose.Schema({
   },
   readyBoxes: {
     type: Number
+  },
+  looseQty: {
+    type: Number,
+    default: 0
+  },
+  showLooseQty: {
+    type: Boolean,
+    default: false
   },
   status: {
     type: Boolean,

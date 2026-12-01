@@ -326,7 +326,9 @@ export default function AddMcnoreChallan() {
           targetLine.availableLoose = d.availableLoose;
           targetLine.bottleName = d.bottleName;
           targetLine.bottleLines = buildBottleLinesFromAvailability(d.bottleLines, targetLine.bottleLines) || undefined;
-          if (d.bottlePerBox && (!targetLine.unit || targetLine.unit === 1)) {
+          const currentUnit = Number(targetLine.unit) || 0;
+          const masterUnit = Number(lookupUnitForBottle(bottleName)) || 0;
+          if (d.bottlePerBox && (!currentUnit || currentUnit === 1 || currentUnit === masterUnit)) {
             targetLine.unit = d.bottlePerBox;
           }
           nextLines[lineIdx] = targetLine;

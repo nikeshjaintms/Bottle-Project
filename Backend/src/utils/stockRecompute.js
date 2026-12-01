@@ -3300,6 +3300,13 @@ async function computeSelectedPlainStock(
 const normalizeBottleBreakdownName = value => String(value || "").trim().toUpperCase();
 const getBottleBreakdownId = value => (value?._id || value)?.toString() || "";
 
+function getEffectivePrintingBpb(plan, masterBpb) {
+  const rowBpb = Number(plan?.boxQty);
+  if (Number.isFinite(rowBpb) && rowBpb > 0) return rowBpb;
+  const resolvedMasterBpb = Number(masterBpb);
+  return Number.isFinite(resolvedMasterBpb) && resolvedMasterBpb > 0 ? resolvedMasterBpb : 0;
+}
+
 async function computePlanBottleBreakdowns(rows, {
   plainOnly = false,
   quantitySelector,
@@ -3345,7 +3352,7 @@ async function computePlanBottleBreakdowns(rows, {
       (r.coatingCompletedQty === undefined && r.coatedQty === undefined && (r.producedQty !== undefined || r.printingToBeDone !== undefined || r.printingVariant !== undefined))
     );
     const res = await deriveRowLines(r, null, isRowPrinting);
-    return { row: r, ...res };
+    return { row: r, isRowPrinting, ...res };
   }));
 
   // 2. Partition rows into bottle/connection groups
@@ -3508,7 +3515,12 @@ async function computePlanBottleBreakdowns(rows, {
         const master = (b.bottleId && masterById.get(b.bottleId))
           || masterByAlias.get(normalizeBottleBreakdownName(b.bottleName))
           || null;
-        const bpb = Number(master?.bottlePerBox) > 0 ? Number(master.bottlePerBox) : (Number(b.bottlePerBox) || 0);
+        const rowUsesManualBpb = item.dp.isRowPrinting &&
+          !(group.connInfo && group.connInfo.isConnected) &&
+          groupInUseBottles.length === 1;
+        const bpb = rowUsesManualBpb
+          ? getEffectivePrintingBpb(row, master?.bottlePerBox || b.bottlePerBox)
+          : (Number(master?.bottlePerBox) > 0 ? Number(master.bottlePerBox) : (Number(b.bottlePerBox) || 0));
         const hasMaster = Number.isFinite(bpb) && bpb > 0;
         const readyBoxes = hasMaster ? Math.floor(qty / bpb) : null;
         const looseQty = hasMaster ? (qty % bpb) : null;
@@ -3535,7 +3547,11 @@ async function computePlanBottleBreakdowns(rows, {
         readyBoxes: totalReadyBoxes,
         looseQty: totalLooseQty,
         showLooseQty: !hasMissingMaster && ((totalReadyBoxes || 0) > 0 || (totalLooseQty || 0) > 0),
-        bottlePerBoxLines: groupBottlePerBoxLines,
+        bottlePerBoxLines: item.dp.isRowPrinting &&
+          !(group.connInfo && group.connInfo.isConnected) &&
+          groupInUseBottles.length === 1
+          ? bottleBreakdown.map(b => b.bottlePerBox ? String(b.bottlePerBox) : `Missing Bottle Per Box master (${b.bottleName})`)
+          : groupBottlePerBoxLines,
         readyBoxesLines
       };
     }
@@ -3724,6 +3740,7 @@ module.exports = {
   deriveRowLines,
   resolveEffectivePlanSplits,
   resolveBottlePerBoxDoc,
+  getEffectivePrintingBpb,
   computeBottleBoxDetails,
   getConnectedBottleInfo: (...args) => require('./connectedBottlesHelper').getConnectedBottleInfo(...args),
   itemMatchesConnectedBottles: (...args) => require('./connectedBottlesHelper').itemMatchesConnectedBottles(...args),

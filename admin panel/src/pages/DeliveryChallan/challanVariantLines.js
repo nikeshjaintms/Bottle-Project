@@ -306,6 +306,7 @@ export const getChallanAvailabilityError = (specGroups) => {
   if (!Array.isArray(specGroups)) return null;
   for (const g of specGroups) {
     for (const line of g.variantLines || []) {
+      if (line.cappedMessage) return line.cappedMessage;
       if (Array.isArray(line.bottleLines) && line.bottleLines.length > 1) {
         for (const bl of line.bottleLines) {
           if (bl.availableBoxes === undefined || bl.availableBoxes === null) continue;

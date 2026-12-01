@@ -530,18 +530,26 @@ const parseDispatchSheet = (worksheet, sheetName, bottles, rawBottles = null) =>
   let lastShade = '';
   let lastProductNameRaw = '';
   let endRow = null;
-  const dataStartRow = (isShrenoDispatch || usesProductNameCol) ? headerRow + 1 : markerRow + 3;
+  const dataStartRow = headerRow + 1;
   const stockStopRegex = /^(total\s+incoming|total\s+dispatch|coated|ready\s+to\s+dispatch|plain\s+(jar|bottle)\s+avl|sample|sampls|process\s+rejection|plain\s+rejection|rejection\/broken)/i;
 
   for (let r = dataStartRow; r <= maxRow; r++) {
-    // Check for end marker (TOTAL row in marker column, date column, or productName column)
-    const markerColText = getLowText(getCell(worksheet, r, markerCol));
-    const dateColText = columns.date !== undefined ? getLowText(getCell(worksheet, r, columns.date)) : '';
-    const prodColText = columns.productName !== undefined ? getLowText(getCell(worksheet, r, columns.productName)) : '';
-    if (markerColText === 'total' || dateColText === 'total' || prodColText === 'total') {
+    // Check for end marker (TOTAL / GRAND TOTAL row in any column before/up to total)
+    const totalRowRegex = /^(?:grand\s*|sub\s*|net\s*)?total(?:\s+dispatch)?$/i;
+    let isTotalRow = false;
+    for (let c = markerCol; c <= maxCol; c++) {
+      if (c === columns.total) continue;
+      const cellTxt = getLowText(getCell(worksheet, r, c));
+      if (cellTxt && totalRowRegex.test(cellTxt)) {
+        isTotalRow = true;
+        break;
+      }
+    }
+    if (isTotalRow) {
       endRow = r;
       break;
     }
+    const prodColText = columns.productName !== undefined ? getLowText(getCell(worksheet, r, columns.productName)) : '';
     if ((isShrenoDispatch || usesProductNameCol) && prodColText && stockStopRegex.test(prodColText)) {
       break;
     }

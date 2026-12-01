@@ -915,15 +915,15 @@ const syncPrintingPlanForLacquerPlan = async (plan, userId = null, { session = n
   }
   const keepLegacyStockSnapshot = String(companyName || "").toUpperCase().includes("SHRENO");
   const isPlainShade = String(shade || "").trim().toUpperCase() === "PLAIN";
-  const plainStock = isPlainShade
-    ? (plan.process === 'P'
-      ? await computeLivePlainStock(
-        plan.bottleName,
-        (plan.stockSources || []).length > 0 ? plan.stockSources : [plan.companyId],
-        plan.planDate
-      )
-      : getCoatedQty(plan))
-    : getCoatedQty(plan);
+  let plainStock = getCoatedQty(plan);
+  if (isPlainShade && plan.process === 'P') {
+    const liveStockRes = await computeLivePlainStock(
+      plan.bottleName,
+      (plan.stockSources || []).length > 0 ? plan.stockSources : [plan.companyId],
+      plan.planDate
+    );
+    plainStock = Number(liveStockRes?.available ?? liveStockRes?.plainStock ?? liveStockRes) || 0;
+  }
   const planData = typeof plan.toObject === 'function' ? plan.toObject() : plan;
   const targetIdentity = await buildLacquerPrintingIdentity({
     ...planData,
@@ -4297,24 +4297,23 @@ exports.getPlanById = async (req, res) => {
 
     const planObj = withStoredStockAllocation(plan.toObject());
     groupPlans = groupPlans.map(withStoredStockAllocation);
-    await resolveEffectivePlanSplits(planObj);
-    for (const p of groupPlans) {
-      await resolveEffectivePlanSplits(p);
-    }
 
     const compId = plan.canonicalCompanyId || (plan.companyId?._id || plan.companyId);
-    const canonicalBottle = await resolveCanonicalPlainBottle(plan.plainBottle || plan.bottleName, compId);
-
     const compSources = (planObj.stockSources && planObj.stockSources.length > 0)
       ? planObj.stockSources.map(s => (s._id || s).toString())
       : [compId ? compId.toString() : ''];
+
+    const [, canonicalBottle, allCompanies] = await Promise.all([
+      Promise.all([resolveEffectivePlanSplits(planObj), ...groupPlans.map(p => resolveEffectivePlanSplits(p))]),
+      resolveCanonicalPlainBottle(plan.plainBottle || plan.bottleName, compId),
+      Company.find({ isDeleted: { $ne: true } }).select('_id name').lean()
+    ]);
 
     // Compute live stock for the whole same-day pool so View matches List.
     const stockRes = await computeLivePlainStock(canonicalBottle, compSources, plan.planDate);
     const plainStock = stockRes.plainStock !== undefined ? stockRes.plainStock : Number(stockRes);
     const openingStock = stockRes.openingStock !== undefined ? stockRes.openingStock : plainStock;
 
-    const allCompanies = await Company.find({ isDeleted: { $ne: true } }).select('_id name').lean();
     const companyNameMap = new Map(allCompanies.map(c => [c._id.toString(), c.name]));
 
     planObj.coatingCompletedQty = getCoatedQty(planObj);
@@ -4366,14 +4365,12 @@ exports.getPlanById = async (req, res) => {
 
     planObj.groupPlans = groupPlans;
 
-    const warnedViewRows = await calculatePoolStockWarnings([planObj, ...groupPlans]);
-    Object.assign(planObj, warnedViewRows[0]);
-    groupPlans = warnedViewRows.slice(1);
-    planObj.groupPlans = groupPlans;
-
-    const breakdowns = await attachLacquerBottleBreakdowns([planObj, ...groupPlans]);
-    Object.assign(planObj, breakdowns[0]);
-    groupPlans = breakdowns.slice(1);
+    const [warnedViewRows, breakdowns] = await Promise.all([
+      calculatePoolStockWarnings([planObj, ...groupPlans]),
+      attachLacquerBottleBreakdowns([planObj, ...groupPlans])
+    ]);
+    Object.assign(planObj, warnedViewRows[0], breakdowns[0]);
+    groupPlans = warnedViewRows.slice(1).map((w, idx) => ({ ...w, ...breakdowns[idx + 1] }));
     planObj.groupPlans = groupPlans;
     const selectedPlainStock = Number(planObj.plainStock ?? planObj.poolPlainStock ?? plainStock);
     const selectedOpeningStock = Number(planObj.poolOpeningStock ?? planObj.openingStock ?? openingStock);

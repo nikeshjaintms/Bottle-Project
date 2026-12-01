@@ -16,16 +16,17 @@ import CreatableSelect from 'react-select/creatable';
 import API from '../../services/api';
 import Swal from 'sweetalert2';
 import { usePrintingPlanLanguage } from '../../hooks/usePrintingPlanLanguage';
-import { fetchPrintingPlanCalculations, fetchPrintingStockPoolTotal, fetchPrintingStockPoolWarnings } from '../../utils/printingPlanCalcs';
+import {
+  fetchPrintingPlanCalculations,
+  fetchPrintingStockPoolTotal,
+  fetchPrintingStockPoolWarnings,
+  buildPrintingStockAllocation,
+  getActivePrintingLineKeys as resolveActivePrintingLineKeys,
+  getPrintingStockLineKeys
+} from '../../utils/printingPlanCalcs';
 import { hasPositiveLooseQty, formatLooseText } from '../../utils/planQuantityUtils';
 
-const getStockLineKeys = row => (Array.isArray(row?.selectedLineKeys) && row.selectedLineKeys.length > 0
-  ? row.selectedLineKeys
-  : (row?.stockAllocation || []).map(allocation => {
-    const companyId = (allocation.companyId?._id || allocation.companyId)?.toString();
-    const bottleId = (allocation.bottleId?._id || allocation.bottleId)?.toString();
-    return companyId && bottleId ? `${companyId}_${bottleId}` : '';
-  }).filter(Boolean)).join(',');
+const getStockLineKeys = getPrintingStockLineKeys;
 
 export const sortTypesList = (types = []) => {
   const getRank = (name) => {
@@ -235,6 +236,7 @@ export default function AddPrintingPlan() {
         bottleName: item.bottleName,
         plainBottle: item.plainBottle || item.bottleName,
         coatingShade: item.coatingShade,
+        boxQty: item.boxQty,
         producedQty: item.producedQty,
         readyBoxes: item.readyBoxes,
         selectedLineKeys: getStockLineKeys(item).split(',').filter(Boolean),
@@ -1254,19 +1256,7 @@ export default function AddPrintingPlan() {
         ? Number(missingPlainBottleData.bottlePerBox)
         : null;
 
-      // 1. Create / upsert bottle-per-box with brand & printing info
-      await API.post('/bottle-per-box', {
-        bottleName: bottleNameVal,
-        plainBottleName: bottleNameVal,
-        bottleNames: [bottleNameVal],
-        bottlePerBox: bpbValue,
-        brandId: missingPlainBottleData.brandId || undefined,
-        printingTypeId: missingPlainBottleData.printingTypeId || undefined,
-        printingColorId: missingPlainBottleData.printingColorId || undefined,
-        status: true
-      });
-
-      // 2. Also ensure BottleSpec is explicitly created or upserted if brandId is available
+      // Create the bottle spec without writing the row BPB into a master.
       if (missingPlainBottleData.brandId) {
         try {
           await API.post('/bottle-spec', {
@@ -1274,7 +1264,6 @@ export default function AddPrintingPlan() {
             bottleName: bottleNameVal,
             printingTypeId: missingPlainBottleData.printingTypeId || null,
             printingColorId: missingPlainBottleData.printingColorId || null,
-            bottlePerBox: bpbValue,
             isCoating: true,
             isPrinting: true,
             status: true,
@@ -1285,11 +1274,7 @@ export default function AddPrintingPlan() {
         }
       }
 
-      // 3. Refresh both bottlePerBoxes and bottleSpecs
-      await Promise.all([
-        dispatch(fetchBottlePerBoxes({ pagination: 'false' })).unwrap(),
-        dispatch(fetchBottleSpecs({ pagination: 'false', type: 'all' })).unwrap()
-      ]);
+      await dispatch(fetchBottleSpecs({ pagination: 'false', type: 'all' })).unwrap();
 
       Swal.fire({
         icon: 'success',
@@ -1319,34 +1304,7 @@ export default function AddPrintingPlan() {
 
   
 
-    const getActivePrintingLineKeys = (item, blockCompanyId) => {
-    if (Array.isArray(item?.selectedLineKeys) && item.selectedLineKeys.length > 0) {
-      return item.selectedLineKeys;
-    }
-    const lines = item?.lines || [];
-    if (lines.length === 0) {
-      return (item?.stockSources || (blockCompanyId ? [blockCompanyId] : []))
-        .map(id => (id?._id || id)?.toString())
-        .filter(Boolean);
-    }
-    if (Array.isArray(item?.stockAllocation) && item.stockAllocation.length > 0) {
-      const matched = lines.filter(l => item.stockAllocation.some(a => {
-        const aCid = (a.companyId?._id || a.companyId)?.toString();
-        const aBid = (a.bottleId?._id || a.bottleId)?.toString();
-        if (aCid !== l.companyId) return false;
-        if (l.bottleId && aBid && aBid !== l.bottleId) return false;
-        return true;
-      })).map(l => l.key);
-      if (matched.length > 0) return matched;
-    }
-    if (Array.isArray(item?.stockSources) && item.stockSources.length > 0) {
-      const sIds = item.stockSources.map(s => (s?._id || s)?.toString());
-      const matched = lines.filter(l => sIds.includes(l.companyId) && (l.isDefault || !l.isConnected)).map(l => l.key);
-      if (matched.length > 0) return matched;
-    }
-    const defaultKeys = lines.filter(l => l.isDefault).map(l => l.key);
-    return defaultKeys.length > 0 ? defaultKeys : [lines[0].key];
-  };
+    const getActivePrintingLineKeys = resolveActivePrintingLineKeys;
 
     const handleTogglePrintingLine = async (blockIndex, itemIndex, lineKey, checked) => {
     const currentBlock = blocks[blockIndex];
@@ -1370,44 +1328,23 @@ export default function AddPrintingPlan() {
 
     const updatedBlocks = [...blocks];
     const curBottle = currentItem.bottleName;
+    const currentItemIsPlain = (currentItem.coatingShade || '').trim().toUpperCase() === 'PLAIN';
     for (let i = 0; i < updatedBlocks[blockIndex].items.length; i++) {
       const it = updatedBlocks[blockIndex].items[i];
-      if (it.bottleName === curBottle && (it.coatingShade || '').trim().toUpperCase() === 'PLAIN') {
+      const itemIsPlain = (it.coatingShade || '').trim().toUpperCase() === 'PLAIN';
+      const shouldUpdateItem = it.bottleName === curBottle && (
+        currentItemIsPlain ? itemIsPlain : i === itemIndex
+      );
+      if (shouldUpdateItem) {
         it.selectedLineKeys = updatedKeys;
         it.stockSources = distinctSources;
         it.plainBottleStock = immediateSelectedStock;
         it.coatedStockAvailable = immediateSelectedStock;
 
         const reqQty = Number(it.producedQty) || 0;
-        let newAlloc = [];
-        if (checkedLines.length >= 2) {
-          let rem = reqQty;
-          const sorted = [...checkedLines].sort((a, b) => (a.isDefault ? -1 : (b.isDefault ? 1 : 0)));
-          for (const l of sorted) {
-            const part = Math.min(rem, Math.max(0, l.available));
-            newAlloc.push({
-              companyId: l.companyId,
-              companyName: l.companyName,
-              bottleId: l.bottleId,
-              bottleName: l.bottleName,
-              bottlePerBox: l.bottlePerBox,
-              qty: part
-            });
-            rem -= part;
-          }
-          if (rem > 0 && newAlloc.length > 0) newAlloc[0].qty += rem;
-        } else if (checkedLines.length === 1) {
-          const l = checkedLines[0];
-          newAlloc = [{
-            companyId: l.companyId,
-            companyName: l.companyName,
-            bottleId: l.bottleId,
-            bottleName: l.bottleName,
-            bottlePerBox: l.bottlePerBox,
-            qty: reqQty
-          }];
-        }
+        const newAlloc = buildPrintingStockAllocation(checkedLines, reqQty);
         it.stockAllocation = newAlloc;
+        if (!itemIsPlain) it.bottleSplits = newAlloc;
       }
     }
     setBlocks(updatedBlocks);

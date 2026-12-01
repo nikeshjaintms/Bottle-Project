@@ -233,6 +233,7 @@ export default function EditShernoChallan() {
 
         const vLine = {
           id: 'line_' + Math.random().toString(36).substr(2, 9),
+          isPersisted: true,
           variantId: it.variantId?._id || it.variantId || '',
           materialCode: it.materialCode || '',
           materialCodeDirty: false,
@@ -424,7 +425,9 @@ export default function EditShernoChallan() {
           targetLine.availableLoose = d.availableLoose;
           targetLine.bottleName = d.bottleName;
           targetLine.bottleLines = buildBottleLinesFromAvailability(d.bottleLines, targetLine.bottleLines) || undefined;
-          if (d.bottlePerBox && (!targetLine.unit || targetLine.unit === 1)) {
+          const currentUnit = Number(targetLine.unit) || 0;
+          const masterUnit = Number(findUnitPerBox(bottleName)) || 0;
+          if (d.bottlePerBox && !targetLine.isPersisted && (!currentUnit || currentUnit === 1 || currentUnit === masterUnit)) {
             targetLine.unit = d.bottlePerBox;
           }
           nextLines[lIdx] = targetLine;

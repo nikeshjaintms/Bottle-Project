@@ -1,6 +1,7 @@
 const mongoose = require("mongoose");
 const BottlePerBox = require("../models/BottlePerBox");
 const DeliveryChallan = require("../models/DeliveryChallan");
+const { getEffectivePrintingBpb } = require("./stockRecompute");
 require("../models/Dispatch");
 
 const normalizeName = (val) => String(val || "").trim().toUpperCase().replace(/\s+/g, "");
@@ -348,44 +349,52 @@ async function attachChallanSoldAndPending(plans, planType = "LacquerPlan", excl
     }
   }
 
-  const getBpb = (bId, bName, fallback) => {
+  const getBpb = (bId, bName, fallback, plan = null, useRowBpb = false) => {
+    let masterBpb = 0;
     if (bId && masterById.has(bId.toString())) {
       const m = masterById.get(bId.toString());
-      if (Number(m.bottlePerBox) > 0) return Number(m.bottlePerBox);
+      if (Number(m.bottlePerBox) > 0) masterBpb = Number(m.bottlePerBox);
     }
-    const k = normalizeName(bName);
-    if (k && masterByAlias.has(k)) {
-      const m = masterByAlias.get(k);
-      if (Number(m.bottlePerBox) > 0) return Number(m.bottlePerBox);
+    if (!(masterBpb > 0)) {
+      const k = normalizeName(bName);
+      if (k && masterByAlias.has(k)) {
+        const m = masterByAlias.get(k);
+        if (Number(m.bottlePerBox) > 0) masterBpb = Number(m.bottlePerBox);
+      }
     }
-    return Number(fallback) || 0;
+    return useRowBpb
+      ? getEffectivePrintingBpb(plan, masterBpb || fallback)
+      : (masterBpb || Number(fallback) || 0);
   };
 
-  // If any eligible plan doesn't have bottleBreakdown, compute it
+  // Rebuild Printing breakdowns from piece quantities so stored box snapshots cannot go stale.
   const eligibleNeedsBreakdown = list.filter(p => {
     const isLacq = planType === 'LacquerPlan';
     const proc = String(p.process || '').trim().toUpperCase();
-    return (isLacq ? proc === 'C' : true) && (!p.bottleBreakdown || p.bottleBreakdown.length === 0);
+    return (isLacq ? proc === 'C' : true) &&
+      (planType === 'PrintingPlan' || !p.bottleBreakdown || p.bottleBreakdown.length === 0);
   });
+  const singlePrintingBottlePlanIds = new Set();
   if (eligibleNeedsBreakdown.length > 0) {
-    try {
-      const { computePlanBottleBreakdowns } = require('./stockRecompute');
-      const breakdowns = await computePlanBottleBreakdowns(eligibleNeedsBreakdown, {
-        quantitySelector: (row) => {
-          if (planType === 'LacquerPlan') {
-            return Number(row.coatedQty !== undefined && row.coatedQty !== null ? row.coatedQty : row.coatingCompletedQty) || 0;
-          }
-          return Number(row.producedQty !== undefined && row.producedQty !== null ? row.producedQty : row.printedQty) || 0;
+    const { computePlanBottleBreakdowns } = require('./stockRecompute');
+    const breakdowns = await computePlanBottleBreakdowns(eligibleNeedsBreakdown, {
+      quantitySelector: (row) => {
+        if (planType === 'LacquerPlan') {
+          return Number(row.coatedQty !== undefined && row.coatedQty !== null ? row.coatedQty : row.coatingCompletedQty) || 0;
         }
-      });
-      eligibleNeedsBreakdown.forEach((p, idx) => {
-        if (breakdowns[idx]?.bottleBreakdown) {
-          p.bottleBreakdown = breakdowns[idx].bottleBreakdown;
+        return Number(row.producedQty !== undefined && row.producedQty !== null ? row.producedQty : row.printedQty) || 0;
+      }
+    });
+    eligibleNeedsBreakdown.forEach((p, idx) => {
+      const isSinglePrintingBottle = planType !== "PrintingPlan" ||
+        (breakdowns[idx]?.bottleBreakdown?.length === 1);
+      if (isSinglePrintingBottle && breakdowns[idx]?.bottleBreakdown) {
+        p.bottleBreakdown = breakdowns[idx].bottleBreakdown;
+        if (planType === "PrintingPlan" && p._id) {
+          singlePrintingBottlePlanIds.add(p._id.toString());
         }
-      });
-    } catch (e) {
-      // fallback
-    }
+      }
+    });
   }
 
   for (const p of list) {
@@ -403,14 +412,20 @@ async function attachChallanSoldAndPending(plans, planType = "LacquerPlan", excl
 
     // Determine bottles & ready pieces
     let bottles = [];
+    const useRowBpb = planType === "PrintingPlan" &&
+      singlePrintingBottlePlanIds.has(p._id?.toString());
 
     // Case 1: bottleBreakdown already attached with positive pieces
     if (Array.isArray(p.bottleBreakdown) && p.bottleBreakdown.length > 0 && p.bottleBreakdown.some((b) => (Number(b.qty) || 0) > 0)) {
       bottles = p.bottleBreakdown.map((b) => {
-        const bpb = getBpb(b.bottleId, b.bottleName, b.bottlePerBox || p.boxQty);
+        const bpb = getBpb(b.bottleId, b.bottleName, b.bottlePerBox || p.boxQty, p, useRowBpb);
         const pieces = Number(b.qty) || 0;
-        const bBoxes = b.readyBoxes !== undefined && b.readyBoxes !== null ? Number(b.readyBoxes) : (bpb > 0 ? Math.floor(pieces / bpb) : 0);
-        const bLoose = b.looseQty !== undefined && b.looseQty !== null ? Number(b.looseQty) : (bpb > 0 ? pieces % bpb : pieces);
+        const bBoxes = useRowBpb || b.readyBoxes === undefined || b.readyBoxes === null
+          ? (bpb > 0 ? Math.floor(pieces / bpb) : 0)
+          : Number(b.readyBoxes);
+        const bLoose = useRowBpb || b.looseQty === undefined || b.looseQty === null
+          ? (bpb > 0 ? pieces % bpb : pieces)
+          : Number(b.looseQty);
         return {
           bottleId: b.bottleId || null,
           bottleName: b.bottleName || p.bottleName || "",
@@ -426,10 +441,14 @@ async function attachChallanSoldAndPending(plans, planType = "LacquerPlan", excl
       bottles = p.bottleSplits
         .filter((s) => Number(s.qty) > 0)
         .map((s) => {
-          const bpb = getBpb(s.bottleId, s.bottleName, s.bottlePerBox || p.boxQty);
+          const bpb = getBpb(s.bottleId, s.bottleName, s.bottlePerBox || p.boxQty, p, useRowBpb);
           const pieces = Number(s.qty) || 0;
-          const bBoxes = s.readyBoxes !== undefined && s.readyBoxes !== null ? Number(s.readyBoxes) : (bpb > 0 ? Math.floor(pieces / bpb) : 0);
-          const bLoose = s.looseQty !== undefined && s.looseQty !== null ? Number(s.looseQty) : (bpb > 0 ? pieces % bpb : pieces);
+          const bBoxes = useRowBpb || s.readyBoxes === undefined || s.readyBoxes === null
+            ? (bpb > 0 ? Math.floor(pieces / bpb) : 0)
+            : Number(s.readyBoxes);
+          const bLoose = useRowBpb || s.looseQty === undefined || s.looseQty === null
+            ? (bpb > 0 ? pieces % bpb : pieces)
+            : Number(s.looseQty);
           return {
             bottleId: s.bottleId?._id || s.bottleId || null,
             bottleName: s.bottleName || p.bottleName || "",
@@ -447,9 +466,13 @@ async function attachChallanSoldAndPending(plans, planType = "LacquerPlan", excl
         : Number(p.producedQty !== undefined && p.producedQty !== null ? p.producedQty : p.printedQty) || 0;
       const bName = p.plainBottleName || p.plainBottle || p.bottleName || "";
       const bId = p.plainBottleId || p.bottleId || null;
-      const bpb = getBpb(bId, bName, p.boxQty);
-      const bBoxes = p.readyBoxes !== undefined && p.readyBoxes !== null ? Number(p.readyBoxes) : (bpb > 0 ? Math.floor(readyPieces / bpb) : 0);
-      const bLoose = p.looseQty !== undefined && p.looseQty !== null ? Number(p.looseQty) : (bpb > 0 ? readyPieces % bpb : readyPieces);
+      const bpb = getBpb(bId, bName, p.boxQty, p, useRowBpb);
+      const bBoxes = useRowBpb || p.readyBoxes === undefined || p.readyBoxes === null
+        ? (bpb > 0 ? Math.floor(readyPieces / bpb) : 0)
+        : Number(p.readyBoxes);
+      const bLoose = useRowBpb || p.looseQty === undefined || p.looseQty === null
+        ? (bpb > 0 ? readyPieces % bpb : readyPieces)
+        : Number(p.looseQty);
       bottles = [
         {
           bottleId: bId,
@@ -958,6 +981,7 @@ async function getAvailableQuantityForChallanLine({
   let totalAvailablePieces = 0;
   const matchingPlans = [];
   const bottleLinesMap = new Map();
+  let hasConnectedPrintingPlan = false;
 
   const combinedRows = [
     ...matchedPrinting.map((r) => ({ ...r, _type: "PrintingPlan" })),
@@ -972,6 +996,9 @@ async function getAvailableQuantityForChallanLine({
       const bBpb = Number(b?.bottlePerBox) > 0 ? Number(b.bottlePerBox) : bpb;
       const bPieces = Number(b?.pieces) || (bBoxes * bBpb + bLoose);
       if (bBoxes <= 0 && bLoose <= 0 && bPieces <= 0) continue;
+      if (row._type === "PrintingPlan" && Array.isArray(row.bottleSplits) && row.bottleSplits.length > 1) {
+        hasConnectedPrintingPlan = true;
+      }
       const bKey = b.bottleId ? `id:${b.bottleId.toString()}` : `name:${normalizeName(b.bottleName)}`;
       const existing = bottleLinesMap.get(bKey) || {
         bottleId: b.bottleId || null,
@@ -1029,11 +1056,18 @@ async function getAvailableQuantityForChallanLine({
     }
   }
 
-  if (bpb > 0 && totalAvailableLoose >= bpb) {
-    const extraBoxes = Math.floor(totalAvailableLoose / bpb);
+  const singleBottleLine = !hasConnectedPrintingPlan && bottleLinesMap.size === 1
+    ? Array.from(bottleLinesMap.values())[0]
+    : null;
+  const availableBpb = Number(singleBottleLine?.bottlePerBox) > 0
+    ? Number(singleBottleLine.bottlePerBox)
+    : bpb;
+
+  if (availableBpb > 0 && totalAvailableLoose >= availableBpb) {
+    const extraBoxes = Math.floor(totalAvailableLoose / availableBpb);
     totalAvailableBoxes += extraBoxes;
-    totalAvailableLoose = totalAvailableLoose % bpb;
-    totalAvailablePieces = totalAvailableBoxes * bpb + totalAvailableLoose;
+    totalAvailableLoose = totalAvailableLoose % availableBpb;
+    totalAvailablePieces = totalAvailableBoxes * availableBpb + totalAvailableLoose;
   }
 
   const bottleLines = Array.from(bottleLinesMap.values()).map((bl) => {
@@ -1059,7 +1093,7 @@ async function getAvailableQuantityForChallanLine({
     availablePieces: totalAvailablePieces,
     availableBoxes: totalAvailableBoxes,
     availableLoose: totalAvailableLoose,
-    bottlePerBox: bpb,
+    bottlePerBox: availableBpb,
     bottleName: resolvedBottleName,
     bottleId: resolvedBottleId,
     matchingPlans,

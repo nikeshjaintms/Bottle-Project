@@ -50,6 +50,12 @@ const variantLineSchema = new mongoose.Schema({
     default: 0,
     min: 0,
   },
+
+  bottlePerBox: {
+    type: Number,
+    default: null,
+    min: 0,
+  },
   
   producedQty: {
     type: Number,

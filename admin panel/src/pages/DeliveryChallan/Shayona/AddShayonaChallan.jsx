@@ -376,7 +376,9 @@ export default function AddShayonaChallan() {
           targetLine.availableLoose = d.availableLoose;
           targetLine.bottleName = d.bottleName || bottleName;
           targetLine.bottleLines = buildBottleLinesFromAvailability(d.bottleLines, targetLine.bottleLines) || undefined;
-          if (d.bottlePerBox && (!targetLine.unit || targetLine.unit === 1)) {
+          const currentUnit = Number(targetLine.unit) || 0;
+          const masterUnit = Number(findUnitPerBox(bottleName)) || 0;
+          if (d.bottlePerBox && (!currentUnit || currentUnit === 1 || currentUnit === masterUnit)) {
             targetLine.unit = d.bottlePerBox;
           }
           nextLines[lIdx] = targetLine;
