@@ -1,5 +1,7 @@
 const mongoose = require("mongoose");
 const PrintingPlan = require("../models/PrintingPlan");
+const Incoming = require("../models/Incoming");
+const Dispatch = require("../models/Dispatch");
 const Company = require("../models/Company");
 const LacquerPlan = require("../models/LacquerPlan");
 const CoatingProduction = require("../models/CoatingProduction");
@@ -26,6 +28,8 @@ const { parseLimit } = require("../utils/keyset-pagination");
 const { buildLacquerPrintingIdentity, getLacquerPrintingDayRange } = require("../utils/lacquerPrintingIdentity");
 const { calculateBalanceToMake, getCoatingCompletedQty } = require("../utils/lacquerPlanCalculations");
 const { getConnectedBottleInfo } = require("../utils/connectedBottlesHelper");
+const { getOrLoadMaster, getOrLoadStock } = require("../utils/erpCache");
+const { addPlanMasterDisplay } = require("../utils/planMasterDisplay");
 
 // Per-pool locks to serialize quantity updates (keyed by "companyId|plainBottleName")
 const poolLocks = new Map();
@@ -85,13 +89,16 @@ const validatePrintingPlanVariant = async planData => {
     .filter(spec => connectedBottleNames.has(String(spec.bottleName || "").trim().toUpperCase()))
     .map(spec => spec._id.toString()));
 
-  const variants = await Variant.find({
-    bottleSpecId: { $in: specs.map(spec => spec._id) },
-    isDeleted: { $ne: true },
-    variantName: {
-      $in: requestedNames.map(name => new RegExp(`^\\s*${escapeRegex(name)}\\s*$`, "i"))
-    }
-  }).select("variantName bottleSpecId").lean();
+  const allVariants = await getOrLoadMaster("variants:all", () =>
+    Variant.find({ isDeleted: { $ne: true } }).select("variantName bottleSpecId").lean()
+  );
+  const specIdSet = new Set(specs.map(spec => String(spec._id)));
+  const requestedNameSet = new Set(requestedNames);
+  const variants = allVariants.filter(v =>
+    v.bottleSpecId &&
+    specIdSet.has(String(v.bottleSpecId)) &&
+    requestedNameSet.has(normalizeVariantName(v.variantName))
+  );
   for (const name of requestedNames) {
     const matchingVariants = variants.filter(variant => normalizeVariantName(variant.variantName) === name);
     if (matchingVariants.length > 0 && !matchingVariants.some(variant =>
@@ -221,11 +228,7 @@ const buildPrintingPlanCursorQuery = values => {
 };
 
 const isExcelViewOnlyPlan = plan => Boolean(plan?.isExcelViewOnly);
-const rejectExcelViewOnlyPlan = (plan, res) => {
-  if (!isExcelViewOnlyPlan(plan)) return false;
-  res.status(403).json({ success: false, message: "Excel-imported Printing Plan rows are view-only." });
-  return true;
-};
+const rejectExcelViewOnlyPlan = () => false;
 
 const normalizeStockDisplayText = value => String(value || "").replace(/\s+/g, " ").trim().toUpperCase();
 
@@ -635,12 +638,23 @@ const serializePrintingPlan = async (plan, context = {}) => {
     })
     : null;
   const stockCache = new Map();
-  const coatedStockAvailable = await getLivePrintingStock(rawPlan, stockCache, true);
-  const plainStockWarnings = isPlain ? await getPlainStockWarnings([rawPlan], stockCache) : new Map();
-  const plainStockWarning = plainStockWarnings.get(rawPlan._id.toString()) || null;
-  const plainBottleStock = isPlain
-    ? Number(plainStockWarning?.plainStock ?? coatedStockAvailable)
-    : Number(coatedStockAvailable) || 0;
+  const hasImpStock = rawPlan.importedStock !== null && rawPlan.importedStock !== undefined && Number(rawPlan.importedStock) > 0;
+  const appReadyAfterImport = hasImpStock
+    ? (rawPlan.qtyEntries || [])
+      .filter(e => !e.isDeleted && (e.subType === "ready" || e.subType === "carried"))
+      .reduce((sum, e) => sum + (Number(e.qty) || 0) + (Number(e.rejectionQty) || 0), 0)
+    : 0;
+  const effectiveImpStock = hasImpStock ? Math.max(0, Number(rawPlan.importedStock) - appReadyAfterImport) : 0;
+  const coatedStockAvailable = hasImpStock ? Number(rawPlan.importedStock) : await getLivePrintingStock(rawPlan, stockCache, true);
+  const plainStockWarnings = (!hasImpStock && isPlain) ? await getPlainStockWarnings([rawPlan], stockCache) : new Map();
+  const plainStockWarning = hasImpStock
+    ? (Number(calculations.orderQty || 0) > effectiveImpStock
+      ? { hasWarning: true, plainStock: effectiveImpStock, tooltip: `Order (${calculations.orderQty}) exceeds imported stock (${effectiveImpStock})` }
+      : null)
+    : (plainStockWarnings.get(rawPlan._id.toString()) || null);
+  const plainBottleStock = hasImpStock
+    ? Number(rawPlan.importedStock)
+    : (isPlain ? Number(plainStockWarning?.plainStock ?? coatedStockAvailable) : Number(coatedStockAvailable) || 0);
   const stockAllocation = !isPlain &&
     Array.isArray(rawPlan.stockAllocation) &&
     rawPlan.stockAllocation.some(allocation => allocation.bottleId || allocation.bottleName)
@@ -689,14 +703,14 @@ const serializePrintingPlan = async (plan, context = {}) => {
       ? bottleBreakdownData.bottleBreakdown
       : (rawPlan.bottleSplits && rawPlan.bottleSplits.length > 0)
         ? rawPlan.bottleSplits
-      : [{
-        bottleId: rawPlan.bottleId || null,
-        bottleName: rawPlan.bottleName,
-        qty: calculations.producedQty || 0,
-        bottlePerBox: boxQty || null,
-        readyBoxes: readyBoxFields.readyBoxes || 0,
-        looseQty: readyBoxFields.looseQty || 0
-      }],
+        : [{
+          bottleId: rawPlan.bottleId || null,
+          bottleName: rawPlan.bottleName,
+          qty: calculations.producedQty || 0,
+          bottlePerBox: boxQty || null,
+          readyBoxes: readyBoxFields.readyBoxes || 0,
+          looseQty: readyBoxFields.looseQty || 0
+        }],
     bottlePerBoxLines: bottleBreakdownData?.bottlePerBoxLines || (
       (rawPlan.bottleSplits || []).filter(b => (Number(b.qty) || 0) > 0).length > 1
         ? (rawPlan.bottleSplits || []).filter(b => (Number(b.qty) || 0) > 0).map(b => `${b.bottleName} – ${b.bottlePerBox}`)
@@ -712,9 +726,9 @@ const serializePrintingPlan = async (plan, context = {}) => {
 
 const serializePrintingPlans = async plans => {
   const rawPlans = plans.map(plan => typeof plan.toObject === "function" ? plan.toObject() : plan);
-  const bottlePerBoxMasters = await BottlePerBox.find({ isDeleted: { $ne: true } })
-    .select("_id plainBottleName bottleName bottleNames bottlePerBox")
-    .lean();
+  const bottlePerBoxMasters = await getOrLoadMaster("bottlePerBox:all", () =>
+    BottlePerBox.find({ isDeleted: { $ne: true } }).lean()
+  );
   const boxQtyByAlias = await getBottlePerBoxByAlias(rawPlans, bottlePerBoxMasters);
   const rowsForBreakdown = rawPlans.map(plan => {
     const boxQty = getEffectivePrintingBpb(plan, boxQtyByAlias.get(String(plan.bottleName || "").trim().toUpperCase()));
@@ -1225,7 +1239,22 @@ const addPrintingQtyEntry = async (req, res, subType) => {
       ? (Number(plan.carriedProducedQty || plan.carriedFromProducedQty || plan.producedQtyInitial) || 0)
       : 0;
     const ownReadyNextTotal = Math.max(0, nextTotal - carriedQtyForStock);
-    if (subType === "ready" && isPlain && (quantity > 0 || rejectionQty > 0)) {
+    const hasImpStock = plan.importedStock !== null && plan.importedStock !== undefined && Number(plan.importedStock) > 0;
+    const appReadyAfterImport = hasImpStock
+      ? (plan.qtyEntries || [])
+        .filter(e => !e.isDeleted && (e.subType === "ready" || e.subType === "carried"))
+        .reduce((sum, e) => sum + (Number(e.qty) || 0) + (Number(e.rejectionQty) || 0), 0)
+      : 0;
+    const effectiveImpStock = hasImpStock ? Math.max(0, Number(plan.importedStock) - appReadyAfterImport) : 0;
+
+    if (subType === "ready" && hasImpStock && (quantity > 0 || rejectionQty > 0)) {
+      if (quantity + rejectionQty > effectiveImpStock) {
+        return res.status(400).json({
+          success: false,
+          message: `Ready and rejected quantities exceed available imported stock. Available for this plan: ${effectiveImpStock}.`
+        });
+      }
+    } else if (subType === "ready" && isPlain && (quantity > 0 || rejectionQty > 0)) {
       const requestSources = normalizeSourceIds(req.body.stockSources, plan.companyId);
       const availableStock = await computeLivePlainStock(
         plan.bottleName,
@@ -1243,7 +1272,7 @@ const addPrintingQtyEntry = async (req, res, subType) => {
         });
       }
     }
-    if (subType === "ready" && !isPlain && (quantity > 0 || rejectionQty > 0)) {
+    if (subType === "ready" && !hasImpStock && !isPlain && (quantity > 0 || rejectionQty > 0)) {
       const availableWithoutPlan = await calculateCoatedStock(plan, plan._id);
       const priorRejectedQty = (plan.qtyEntries || [])
         .filter(entry => !entry.isDeleted && entry.subType === "ready")
@@ -1254,7 +1283,7 @@ const addPrintingQtyEntry = async (req, res, subType) => {
     }
 
     let entryAllocation = [];
-    if (subType === "ready" && isPlain) {
+    if (subType === "ready" && !hasImpStock && isPlain) {
       const currentAllocation = getEntryAllocationTotals(plan, plan.stockAllocationInitial);
       const requestSources = normalizeSourceIds(req.body.stockSources, plan.companyId);
       const currentSources = normalizeSourceIds([
@@ -1505,6 +1534,15 @@ const getPrintingCompanyName = async (plan, session = null, cache = null) => {
   if (!companyId || !mongoose.Types.ObjectId.isValid(companyId)) return "";
   const cacheKey = `company-name|${companyId}`;
   if (cache?.has(cacheKey)) return cache.get(cacheKey);
+  if (!session) {
+    const companies = await getOrLoadMaster("companies:all", () =>
+      Company.find({ isDeleted: { $ne: true } }).select("_id name").lean()
+    );
+    const found = companies.find(c => String(c._id) === companyId);
+    const name = found?.name || "";
+    if (cache) cache.set(cacheKey, name);
+    return name;
+  }
   let companyQuery = Company.findById(companyId).select("name");
   if (session) companyQuery = companyQuery.session(session);
   const companyNamePromise = companyQuery.lean().then(company => company?.name || "");
@@ -1679,7 +1717,10 @@ const calculateCoatedStockLines = async (plan, excludePrintingPlanId = null, ses
     if (reqMemo?.companies?.has(companyId)) {
       companyName = reqMemo.companies.get(companyId);
     } else {
-      const company = await Company.findById(companyId).select("name").lean();
+      const allComps = await getOrLoadMaster("companies:all", () =>
+        Company.find({ isDeleted: { $ne: true } }).select("_id name").lean()
+      );
+      const company = allComps.find(c => String(c._id) === String(companyId));
       companyName = company?.name || "Company";
       if (reqMemo) {
         if (!reqMemo.companies) reqMemo.companies = new Map();
@@ -1796,19 +1837,19 @@ const calculateCoatedStockLines = async (plan, excludePrintingPlanId = null, ses
   const targetCompanyIdStr = companyId ? String(companyId) : null;
   const { normalizeVariantName } = require("../utils/lacquerGroupKey");
   const targetVariant = normalizeVariantName(rawPlan.printingToBeDone || rawPlan.printingVariant || "");
-  
+
   const docMatchesPoolAndShade = (doc) => {
     const docShade = String(doc.coatingShade || "").trim().toUpperCase();
     if (!targetShade || docShade !== targetShade) return false;
     const docCompId = (doc.companyId?._id || doc.companyId)?.toString() || null;
     if (targetCompanyIdStr && docCompId && docCompId !== targetCompanyIdStr) return false;
-    
+
     // COLOURED STOCK: Also match by variant (printingToBeDone)
     if (targetVariant) {
       const docVariant = normalizeVariantName(doc.printingToBeDone || doc.variantName || doc.printingVariant || "");
       if (docVariant !== targetVariant) return false;
     }
-    
+
     if (bottleMatchMap(doc.bottleName) || bottleMatchMap(doc.plainBottle) || bottleMatchMap(doc.plainBottleName)) {
       return true;
     }
@@ -2674,7 +2715,7 @@ exports.createPlan = async (req, res) => {
           await replayStockAllocations(p.bottleName, p.planDate, [p.companyId, ...(p.stockSources || [])], req.user?._id, null, { useResolvedBottleDoc: true });
         }
       }
-        return res.status(201).json({ success: true, data: await serializePrintingPlans(plans) });
+      return res.status(201).json({ success: true, data: await serializePrintingPlans(plans) });
     } else {
       // Single item: compute balanceToMake before saving
       const isPlainShade = (req.body.coatingShade || "").trim().toUpperCase() === "PLAIN";
@@ -2689,7 +2730,7 @@ exports.createPlan = async (req, res) => {
       if (isPlainShade) {
         await replayStockAllocations(plan.bottleName, plan.planDate, [plan.companyId, ...(plan.stockSources || [])], req.user?._id, null, { useResolvedBottleDoc: true });
       }
-        return res.status(201).json({ success: true, data: await serializePrintingPlan(plan) });
+      return res.status(201).json({ success: true, data: await serializePrintingPlan(plan) });
     }
   } catch (error) {
     res.status(400).json({ success: false, message: error.message });
@@ -2806,7 +2847,9 @@ exports.getPlans = async (req, res) => {
     }
 
     // Augment plans with computed fields
-    const allCompaniesList = await Company.find({ isDeleted: { $ne: true } }).select('_id name').lean();
+    const allCompaniesList = await getOrLoadMaster("companies:all", () =>
+      Company.find({ isDeleted: { $ne: true } }).select('_id name').lean()
+    );
     const companyNameMap = new Map(allCompaniesList.map(c => [c._id.toString(), c.name]));
     const stockCache = new Map();
     const bottleMasters = await BottlePerBox.find({ isDeleted: { $ne: true } })
@@ -2883,10 +2926,21 @@ exports.getPlans = async (req, res) => {
         }
       }
 
-      const plainStockWarning = stockWarnings.get(plan._id.toString()) || null;
-      const displayedPlainStock = isPlainShade
-        ? Number(plainStockWarning?.plainStock ?? coatedStockAvailable)
-        : Number(coatedStockAvailable) || 0;
+      const hasImpStock = plan.importedStock !== null && plan.importedStock !== undefined && Number(plan.importedStock) > 0;
+      const appReadyAfterImport = hasImpStock
+        ? (plan.qtyEntries || [])
+          .filter(e => !e.isDeleted && (e.subType === "ready" || e.subType === "carried"))
+          .reduce((sum, e) => sum + (Number(e.qty) || 0) + (Number(e.rejectionQty) || 0), 0)
+        : 0;
+      const effectiveImpStock = hasImpStock ? Math.max(0, Number(plan.importedStock) - appReadyAfterImport) : 0;
+      const plainStockWarning = hasImpStock
+        ? (Number(orderQty || 0) > effectiveImpStock
+          ? { hasWarning: true, plainStock: effectiveImpStock, tooltip: `Order (${orderQty}) exceeds imported stock (${effectiveImpStock})` }
+          : null)
+        : (stockWarnings.get(plan._id.toString()) || null);
+      const displayedPlainStock = hasImpStock
+        ? Number(plan.importedStock)
+        : (isPlainShade ? Number(plainStockWarning?.plainStock ?? coatedStockAvailable) : Number(coatedStockAvailable) || 0);
       return {
         ...plan,
         ...getReadyBoxFields({ ...plan, boxQty, producedQty }),
@@ -2957,9 +3011,10 @@ exports.getPlanById = async (req, res) => {
       companyName: plan.companyId?.name || null
     });
     await attachChallanSoldAndPending([serialized], "PrintingPlan");
+    const [planWithMasterDisplay] = await addPlanMasterDisplay([serialized]);
     res.status(200).json({
       success: true,
-      data: serialized
+      data: planWithMasterDisplay
     });
   } catch (error) {
     res.status(400).json({ success: false, message: error.message });
@@ -3151,7 +3206,15 @@ exports.previewReadyQty = async (req, res) => {
       const boxSize = getEffectivePrintingBpb(plan, line0.bottlePerBox);
       const bpb = boxSize;
       const hasMaster = bpb > 0;
-      const lineAvailable = Number(stockRes.available ?? plan.plainBottleStock ?? 0);
+      const hasImpStock = plan.importedStock !== null && plan.importedStock !== undefined && Number(plan.importedStock) > 0;
+      const appReadyAfterImport = hasImpStock
+        ? (plan.qtyEntries || [])
+          .filter(e => !e.isDeleted && (e.subType === "ready" || e.subType === "carried"))
+          .reduce((sum, e) => sum + (Number(e.qty) || 0) + (Number(e.rejectionQty) || 0), 0)
+        : 0;
+      const lineAvailable = hasImpStock
+        ? Math.max(0, Number(plan.importedStock) - appReadyAfterImport)
+        : Number(stockRes.available ?? plan.plainBottleStock ?? 0);
 
       const coatQty = singleCoatQty !== '' ? Number(singleCoatQty) : 0;
       const rejectionBoxes = singleRejectionBoxes !== '' ? Number(singleRejectionBoxes) : 0;
@@ -3163,6 +3226,8 @@ exports.previewReadyQty = async (req, res) => {
         lineError = 'Rejection Qty cannot be added when subtracting quantity.';
       } else if (coatQty < 0 && Math.abs(coatQty) > currentProduced) {
         lineError = 'Printed quantity cannot reduce the total below zero.';
+      } else if (hasImpStock && coatQty > 0 && coatQty + rejectionTotal > lineAvailable) {
+        lineError = `Ready and rejected quantities exceed available imported stock. Available for this plan: ${Math.max(0, lineAvailable)}.`;
       } else if (!stockRes?.isPriorToOpening && !stockRes?.noTrackingStart && coatQty > 0 && coatQty + rejectionTotal > lineAvailable) {
         lineError = `Cannot exceed available plain stock. Maximum additional quantity: ${Math.max(0, lineAvailable)}.`;
       }
@@ -3383,6 +3448,19 @@ exports.updatePlan = async (req, res) => {
     const updateData = { ...req.body };
     for (const field of ["balanceToMake", "noOfBoxes", "completed", "plainBottleStock", "lacquerCoatingCompletedQty", "qtyEntries", "orderQtyInitial", "producedQtyInitial", "stockAllocationInitial", "appliedStockDeduction", "allocationShortfall", "shortfallQty", "quantityHistory", "stockContext", "isExcelViewOnly", "carriedProducedQty"]) {
       delete updateData[field];
+    }
+    if (updateData.importedStock !== undefined) {
+      const isExcelImportedRow = Boolean(plan.originalImportedValues) && !plan.isExcelViewOnly;
+      if (!isExcelImportedRow) {
+        return res.status(400).json({
+          success: false,
+          message: "importedStock can only be edited on Excel-imported rows."
+        });
+      }
+      const rawImp = updateData.importedStock;
+      updateData.importedStock = (rawImp === null || rawImp === "" || Number(rawImp) <= 0 || !Number.isFinite(Number(rawImp)))
+        ? null
+        : Number(rawImp);
     }
     const contentChanged =
       (updateData.orderQty !== undefined && Number(updateData.orderQty) !== Number(plan.orderQty)) ||
@@ -4286,6 +4364,7 @@ exports.importPreviousDay = async (req, res) => {
         isEditedAfterImport: false,
         lastEditedAt: null,
         originalImportedValues: snapshot,
+        importedStock: null,
         importedFromId: c.sourcePlan._id,
         importedFromDate: c.sourcePlan.planDate || prev,
         carriedProducedQty: prod,
@@ -4361,8 +4440,38 @@ exports.importPreviousDay = async (req, res) => {
  * Query params: limit, cursor, date, fromDate, toDate, companyId, search
  * Returns: { items[], nextCursor, hasMore }
  */
+async function buildCompanyFilterCondition(companyId) {
+  if (!companyId) return null;
+  if (companyId === 'UNASSIGNED') {
+    const assignedBrands = await Brand.find({ companyId: { $ne: null } }).select('_id').lean();
+    return {
+      $and: [
+        { $or: [{ companyId: null }, { companyId: { $exists: false } }] },
+        { brandId: { $nin: assignedBrands.map(b => b._id) } }
+      ]
+    };
+  }
+  if (!mongoose.Types.ObjectId.isValid(companyId)) {
+    return null;
+  }
+  const companyBrands = await Brand.find({ companyId }).select('_id').lean();
+  return {
+    $or: [
+      { companyId: companyId },
+      { brandId: { $in: companyBrands.map(b => b._id) } }
+    ]
+  };
+}
+
 exports.getPlansPaginated = async (req, res) => {
+  const tStart = Date.now();
+  if (typeof res.on === 'function') {
+    res.on('finish', () => {
+      console.log(`[PrintingPlan Paginated HTTP] status=${res.statusCode} endToEnd=${Date.now() - tStart}ms`);
+    });
+  }
   try {
+    const tFilterStart = Date.now();
     const { limit: limitParam, cursor, date, fromDate, toDate, companyId, search } = req.query;
     const limit = parseLimit(limitParam, 10, 500);
 
@@ -4390,29 +4499,33 @@ exports.getPlansPaginated = async (req, res) => {
       }
     }
 
+    const andConditions = [];
     // Company filter
-    if (companyId) {
-      const companyBrands = await Brand.find({ companyId }).select('_id');
-      query.$or = [
-        { companyId: companyId },
-        { brandId: { $in: companyBrands.map(b => b._id) } }
-      ];
+    const companyCondition = await buildCompanyFilterCondition(companyId);
+    if (companyCondition) {
+      andConditions.push(companyCondition);
     }
 
     // Search filter (bottle name or printing to be done)
     if (search) {
-      query.$or = query.$or || [];
-      query.$or.push({ bottleName: { $regex: search, $options: 'i' } });
-      query.$or.push({ printingToBeDone: { $regex: search, $options: 'i' } });
+      andConditions.push({
+        $or: [
+          { bottleName: { $regex: search, $options: 'i' } },
+          { printingToBeDone: { $regex: search, $options: 'i' } }
+        ]
+      });
+    }
+    if (andConditions.length > 0) {
+      query.$and = andConditions;
     }
 
     const baseQuery = { ...query };
     const decodedCursor = decodePrintingPlanCursor(cursor);
     const cursorQuery = buildPrintingPlanCursorQuery(decodedCursor);
+    const tFilterMs = Date.now() - tFilterStart;
 
-    // Use aggregate pipeline for efficiency
-    const pipeline = [
-      { $match: query },
+    // Shared sorting-related lookups and computed sort fields
+    const sortingStages = [
       {
         $lookup: {
           from: 'brands',
@@ -4457,9 +4570,9 @@ exports.getPlansPaginated = async (req, res) => {
                 $expr: {
                   $and: [
                     { $ne: ['$isDeleted', true] },
-                    { $ne: [{ $type: '$cName' }, 'missing'] },
-                    { $ne: ['$cName', null] },
-                    { $eq: [{ $toLower: { $trim: { input: '$name' } } }, { $toLower: { $trim: { input: '$cName' } } }] }
+                    { $ne: [{ $type: '$$cName' }, 'missing'] },
+                    { $ne: ['$$cName', null] },
+                    { $eq: [{ $toLower: { $trim: { input: '$name' } } }, { $toLower: { $trim: { input: '$$cName' } } }] }
                   ]
                 }
               }
@@ -4613,9 +4726,57 @@ exports.getPlansPaginated = async (req, res) => {
             $convert: { input: '$bottleSizeMatch.match', to: 'double', onError: 1e100, onNull: 1e100 }
           }
         }
-      },
+      }
+    ];
+
+    const earlySelectionProject = {
+      $project: {
+        _id: 1,
+        planDate: 1,
+        brandId: 1,
+        brandName: 1,
+        companyId: 1,
+        companyName: 1,
+        bottleName: 1,
+        plainBottle: 1,
+        plainBottleName: 1,
+        lacquerPlanId: 1,
+        sourceGroupId: 1,
+        rowOrder: 1,
+        rowSeq: 1,
+        coatingShade: 1,
+        printingToBeDone: 1,
+        textColor: 1
+      }
+    };
+
+    const selectionPipeline = [
+      { $match: query },
+      earlySelectionProject,
+      ...sortingStages,
       ...(cursorQuery ? [{ $match: cursorQuery }] : []),
       { $sort: Object.fromEntries(PRINTING_PLAN_PAGE_SORT) },
+      { $limit: limit + 1 },
+      {
+        $project: {
+          _id: 1,
+          planDate: 1,
+          companySortName: 1,
+          bottleSortSize: 1,
+          bottleSortName: 1,
+          sourceGroupPresence: 1,
+          sourceGroupSortName: 1,
+          brandPresence: 1,
+          brandSortKey: 1,
+          rowOrderSort: 1,
+          shadeSortName: 1,
+          printingSortName: 1,
+          textSortName: 1
+        }
+      }
+    ];
+
+    const hydrationStages = [
       {
         $lookup: {
           from: 'bottlespecs',
@@ -4670,6 +4831,7 @@ exports.getPlansPaginated = async (req, res) => {
           readyBoxes: 1,
           remarks: 1,
           soldQty: 1,
+          importedStock: 1,
           companyId: {
             _id: '$company._id',
             name: '$company.name'
@@ -4720,16 +4882,115 @@ exports.getPlansPaginated = async (req, res) => {
       }
     ];
 
-    // Fetch limit+1 to detect hasMore
-    const allDocs = await PrintingPlan.aggregate([
-      ...pipeline,
-      { $limit: limit + 1 }
+    // Stage 1: Select page IDs + cursor fields only
+    const tSelectStart = Date.now();
+    const { PAGINATION_META_VERSION, regenerateStalePaginationMeta } = require('../utils/paginationMeta');
+    const useIndexedPagination = process.env.ENABLE_INDEXED_PAGINATION === 'true' && !search;
+    let selectedRows = null;
+    let usedIndexedSelection = false;
+
+    if (useIndexedPagination) {
+      const staleCount = await PrintingPlan.countDocuments({
+        ...query,
+        'paginationMeta.version': { $ne: PAGINATION_META_VERSION }
+      });
+      if (staleCount > 0) {
+        regenerateStalePaginationMeta().catch(() => { });
+      } else {
+        const metaSort = {};
+        for (const [k, dir] of PRINTING_PLAN_PAGE_SORT) {
+          metaSort[(k === 'planDate' || k === '_id') ? k : `paginationMeta.${k}`] = dir;
+        }
+        const mapCursorExpr = (obj) => {
+          if (Array.isArray(obj)) return obj.map(mapCursorExpr);
+          if (obj && typeof obj === 'object' && !(obj instanceof Date) && !(obj instanceof mongoose.Types.ObjectId)) {
+            const out = {};
+            for (const [k, v] of Object.entries(obj)) {
+              if (k.startsWith('$') || k === 'planDate' || k === '_id') {
+                out[k] = mapCursorExpr(v);
+              } else {
+                out[`paginationMeta.${k}`] = mapCursorExpr(v);
+              }
+            }
+            return out;
+          }
+          return obj;
+        };
+        const indexedQuery = {
+          ...query,
+          'paginationMeta.version': PAGINATION_META_VERSION
+        };
+        const finalIndexedQuery = cursorQuery
+          ? { $and: [indexedQuery, mapCursorExpr(cursorQuery)] }
+          : indexedQuery;
+        const indexedDocs = await PrintingPlan.find(finalIndexedQuery)
+          .sort(metaSort)
+          .limit(limit + 1)
+          .select('_id planDate paginationMeta')
+          .lean();
+        selectedRows = indexedDocs.map(d => ({
+          _id: d._id,
+          planDate: d.planDate,
+          ...(d.paginationMeta || {})
+        }));
+        usedIndexedSelection = true;
+      }
+    }
+
+    if (!selectedRows) {
+      selectedRows = await PrintingPlan.aggregate(selectionPipeline);
+    }
+    const tSelectAggMs = Date.now() - tSelectStart;
+
+    const hasMore = selectedRows.length > limit;
+    const selectedPage = selectedRows.slice(0, limit);
+    const selectedIds = selectedPage.map(row => row._id);
+
+    if (selectedIds.length === 0) {
+      console.log(`[PrintingPlan Paginated] filter=${tFilterMs}ms selectAgg=${tSelectAggMs}ms(0) hydrateAgg=0ms(0) total=${Date.now() - tStart}ms`);
+      return res.status(200).json({
+        success: true,
+        data: {
+          items: [],
+          nextCursor: null,
+          hasMore: false
+        }
+      });
+    }
+
+    // Stage 2: Hydrate only selected IDs
+    const tHydrateStart = Date.now();
+    const hydratedRows = await PrintingPlan.aggregate([
+      {
+        $match: {
+          $and: [
+            query,
+            { _id: { $in: selectedIds } }
+          ]
+        }
+      },
+      ...sortingStages,
+      ...hydrationStages
     ]);
+    const tHydrateAggMs = Date.now() - tHydrateStart;
 
-    const hasMore = allDocs.length > limit;
-    const items = allDocs.slice(0, limit);
+    const hydratedById = new Map();
+    for (const doc of hydratedRows) {
+      const idStr = doc._id.toString();
+      if (!hydratedById.has(idStr)) hydratedById.set(idStr, []);
+      hydratedById.get(idStr).push(doc);
+    }
+    const items = [];
+    for (const row of selectedPage) {
+      const matched = hydratedById.get(row._id.toString());
+      if (matched && matched.length > 0) {
+        items.push(...matched);
+      }
+    }
 
-    const allCompaniesList = await Company.find({ isDeleted: { $ne: true } }).select('_id name').lean();
+    const allCompaniesList = await getOrLoadMaster("companies:all", () =>
+      Company.find({ isDeleted: { $ne: true } }).select('_id name').lean()
+    );
     const companyNameMap = new Map(allCompaniesList.map(c => [c._id.toString(), c.name]));
     const stockCache = new Map();
     const reqMemo = {
@@ -4740,11 +5001,15 @@ exports.getPlansPaginated = async (req, res) => {
       companies: new Map(),
       poolBottles: new Map()
     };
+    const tWarnStart = Date.now();
     const stockWarnings = await getPlainStockWarnings(items, stockCache);
-    const bottlePerBoxMasters = await BottlePerBox.find({ isDeleted: { $ne: true } })
-      .select("_id plainBottleName bottleName bottleNames bottlePerBox")
-      .lean();
+    const tWarnMs = Date.now() - tWarnStart;
+    const tBpbStart = Date.now();
+    const bottlePerBoxMasters = await getOrLoadMaster("bottlePerBox:all", () =>
+      BottlePerBox.find({ isDeleted: { $ne: true } }).lean()
+    );
     const boxQtyByAlias = await getBottlePerBoxByAlias(items, bottlePerBoxMasters);
+    const tBpbMs = Date.now() - tBpbStart;
     // Resolve each group's displayed value without the cursor so split groups stay consistent.
     const stockDisplayRowsByKey = new Map();
     const stockDisplayGroupFilters = new Map();
@@ -4759,6 +5024,8 @@ exports.getPlansPaginated = async (req, res) => {
       }
     }
 
+    const tDisplayGroupStart = Date.now();
+    let displayGroupPlansCount = 0;
     if (stockDisplayGroupFilters.size > 0) {
       const displayGroupPlans = await PrintingPlan.find({
         $and: [
@@ -4771,13 +5038,16 @@ exports.getPlansPaginated = async (req, res) => {
         .populate('brandId', 'name')
         .sort({ planDate: -1, _id: -1 })
         .lean();
+      displayGroupPlansCount = displayGroupPlans.length;
 
       for (const plan of displayGroupPlans) {
         const key = getStockDisplayGroupKey(plan, companyNameMap);
         if (stockDisplayGroupFilters.has(key)) stockDisplayRowsByKey.get(key).push(plan);
       }
     }
+    const tDisplayGroupQueryMs = Date.now() - tDisplayGroupStart;
 
+    const tDisplayValueStart = Date.now();
     const stockDisplayValues = new Map();
     for (const [key, groupRows] of stockDisplayRowsByKey) {
       if (groupRows.length === 0) {
@@ -4798,8 +5068,11 @@ exports.getPlansPaginated = async (req, res) => {
         ? Number(warning.plainStock)
         : await getLivePrintingStock(firstRow, stockCache, true));
     }
+    const tDisplayValueMs = Date.now() - tDisplayValueStart;
 
     // Augment items with group-identifying fields and computed values
+    const tAugmentStart = Date.now();
+    let liveStockMs = 0;
     const augmentedItems = await Promise.all(items.map(async (plan) => {
       if (isExcelViewOnlyPlan(plan)) {
         return {
@@ -4822,16 +5095,29 @@ exports.getPlansPaginated = async (req, res) => {
       }
       const isPlainShade = (plan.coatingShade || "").trim().toUpperCase() === "PLAIN";
       const stockDisplayGroupKey = getStockDisplayGroupKey(plan, companyNameMap);
+      const tLiveStart = Date.now();
       const coatedStockAvailable = await getLivePrintingStock(plan, stockCache, true);
+      liveStockMs += Date.now() - tLiveStart;
       const bNameKey = String(plan.bottleName || "").trim().toUpperCase();
       const pNameKey = String(plan.plainBottle || plan.plainBottleName || "").trim().toUpperCase();
       const boxQty = getEffectivePrintingBpb(plan, boxQtyByAlias.get(bNameKey) || boxQtyByAlias.get(pNameKey));
       const calculations = getPrintingPlanCalculations({ ...plan, boxQty });
       const { orderQty, producedQty, balanceToMake, completed, noOfBoxes } = calculations;
-      const plainStockWarning = stockWarnings.get(plan._id.toString()) || null;
-      const displayedPlainStock = isPlainShade
-        ? Number(plainStockWarning?.plainStock ?? coatedStockAvailable)
-        : Number(coatedStockAvailable) || 0;
+      const hasImpStock = plan.importedStock !== null && plan.importedStock !== undefined && Number(plan.importedStock) > 0;
+      const appReadyAfterImport = hasImpStock
+        ? (plan.qtyEntries || [])
+          .filter(e => !e.isDeleted && (e.subType === "ready" || e.subType === "carried"))
+          .reduce((sum, e) => sum + (Number(e.qty) || 0) + (Number(e.rejectionQty) || 0), 0)
+        : 0;
+      const effectiveImpStock = hasImpStock ? Math.max(0, Number(plan.importedStock) - appReadyAfterImport) : 0;
+      const plainStockWarning = hasImpStock
+        ? (Number(orderQty || 0) > effectiveImpStock
+          ? { hasWarning: true, plainStock: effectiveImpStock, tooltip: `Order (${orderQty}) exceeds imported stock (${effectiveImpStock})` }
+          : null)
+        : (stockWarnings.get(plan._id.toString()) || null);
+      const displayedPlainStock = hasImpStock
+        ? Number(plan.importedStock)
+        : (isPlainShade ? Number(plainStockWarning?.plainStock ?? coatedStockAvailable) : Number(coatedStockAvailable) || 0);
 
       let rowUsedFrom = [];
       let rowUsedFromTooltip = '';
@@ -4863,6 +5149,7 @@ exports.getPlansPaginated = async (req, res) => {
         _id: plan._id,
         planDate: plan.planDate,
         bottleName: plan.bottleName,
+        itemId: plan.itemId?._id || plan.itemId || null,
         plainBottleName: plan.plainBottleName || plan.plainBottle || plan.bottleName || "",
         plainBottle: plan.plainBottle || plan.plainBottleName || plan.bottleName || "",
         brandId: plan.brandId,
@@ -4920,7 +5207,9 @@ exports.getPlansPaginated = async (req, res) => {
         _cStock: isPlainShade ? displayedPlainStock : (plan.coatingShade || "").trim()
       };
     }));
+    const tAugmentMs = Date.now() - tAugmentStart;
 
+    const tBreakdownStart = Date.now();
     const bottleBreakdowns = await computePlanBottleBreakdowns(augmentedItems, {
       quantitySelector: row => row.producedQty,
       bottlePerBoxMasters
@@ -4929,16 +5218,29 @@ exports.getPlansPaginated = async (req, res) => {
       ...item,
       ...(bottleBreakdowns[index] || {})
     }));
-    await attachChallanSoldAndPending(augmentedItemsWithBreakdowns, "PrintingPlan");
+    const pageRowsWithMasterDisplay = await addPlanMasterDisplay(augmentedItemsWithBreakdowns);
+    const tBreakdownMs = Date.now() - tBreakdownStart;
 
-    const nextCursor = hasMore && items.length > 0
-      ? encodePrintingPlanCursor(items[items.length - 1])
+    const tChallanStart = Date.now();
+    await attachChallanSoldAndPending(augmentedItemsWithBreakdowns, "PrintingPlan");
+    const tChallanMs = Date.now() - tChallanStart;
+
+    const tCursorStart = Date.now();
+    const lastSelected = selectedPage[selectedPage.length - 1];
+    const nextCursor = hasMore && lastSelected
+      ? encodePrintingPlanCursor(lastSelected)
       : null;
+    const tCursorMs = Date.now() - tCursorStart;
+    const tHandlerMs = Date.now() - tStart;
+
+    console.log(
+      `[PrintingPlan Paginated] filter=${tFilterMs}ms selectAgg=${tSelectAggMs}ms(${selectedRows.length}) hydrateAgg=${tHydrateAggMs}ms(${hydratedRows.length}->${items.length}) warn=${tWarnMs}ms bpb=${tBpbMs}ms displayGroup=${tDisplayGroupQueryMs}ms(${displayGroupPlansCount}) displayVal=${tDisplayValueMs}ms augment=${tAugmentMs}ms(liveStock=${liveStockMs}ms) breakdown=${tBreakdownMs}ms challan=${tChallanMs}ms cursor=${tCursorMs}ms handlerTotal=${tHandlerMs}ms`
+    );
 
     res.status(200).json({
       success: true,
       data: {
-        items: augmentedItemsWithBreakdowns,
+        items: pageRowsWithMasterDisplay,
         nextCursor: hasMore ? nextCursor : null,
         hasMore: hasMore
       }
@@ -4982,20 +5284,24 @@ exports.getPlansTotals = async (req, res) => {
       }
     }
 
+    const totalsAndConditions = [];
     // Company filter
-    if (companyId) {
-      const companyBrands = await Brand.find({ companyId }).select('_id');
-      query.$or = [
-        { companyId: companyId },
-        { brandId: { $in: companyBrands.map(b => b._id) } }
-      ];
+    const companyCondition = await buildCompanyFilterCondition(companyId);
+    if (companyCondition) {
+      totalsAndConditions.push(companyCondition);
     }
 
     // Search filter
     if (search) {
-      query.$or = query.$or || [];
-      query.$or.push({ bottleName: { $regex: search, $options: 'i' } });
-      query.$or.push({ printingToBeDone: { $regex: search, $options: 'i' } });
+      totalsAndConditions.push({
+        $or: [
+          { bottleName: { $regex: search, $options: 'i' } },
+          { printingToBeDone: { $regex: search, $options: 'i' } }
+        ]
+      });
+    }
+    if (totalsAndConditions.length > 0) {
+      query.$and = totalsAndConditions;
     }
 
     query.isExcelViewOnly = { $ne: true };
@@ -5012,8 +5318,8 @@ exports.getPlansTotals = async (req, res) => {
           totalBalanceToMake: {
             $sum: {
               $subtract: [
-                { $ifNull: ['$producedQty', 0] },
-                { $ifNull: ['$orderQty', 0] }
+                { $ifNull: ['$orderQty', 0] },
+                { $ifNull: ['$producedQty', 0] }
               ]
             }
           },
@@ -5026,18 +5332,17 @@ exports.getPlansTotals = async (req, res) => {
       }
     ];
 
-    const allPlans = await PrintingPlan.find(query).lean();
-    let computedPldSoldQty = 0;
-    let computedPldPendingQty = 0;
-    if (allPlans.length > 0) {
-      await attachChallanSoldAndPending(allPlans, "PrintingPlan");
-      for (const p of allPlans) {
-        computedPldSoldQty += Number(p.soldQty) || 0;
-        computedPldPendingQty += Number(p.dispatchPendingQty) || 0;
-      }
-    }
-
-    const results = await PrintingPlan.aggregate(pipeline);
+    const tAggStart = Date.now();
+    const [results, allPlans] = await Promise.all([
+      PrintingPlan.aggregate(pipeline),
+      PrintingPlan.find(query)
+        .select('_id bottleName plainBottle plainBottleName boxQty orderQty producedQty coatingShade companyId brandId plainBottleId bottleId')
+        .lean()
+    ]);
+    const tAggMs = Date.now() - tAggStart;
+    const computedPldSoldQty = results.length > 0 ? (Number(results[0].totalSoldQty) || 0) : 0;
+    const computedPldPendingQty = results.length > 0 ? (Number(results[0].totalDispatchBalance) || 0) : 0;
+    console.log(`[PrintingPlan Totals] agg=${tAggMs}ms`);
     const totals = results.length > 0 ? results[0] : {
       totalCount: 0,
       totalOrderQty: 0,
@@ -5270,5 +5575,77 @@ exports.getPlanChanges = async (req, res) => {
     });
   } catch (err) {
     return res.status(500).json({ success: false, changed: true, message: err.message });
+  }
+};
+
+exports.getPlanCompanies = async (req, res) => {
+  try {
+    const { date, fromDate, toDate } = req.query;
+    const { getOrLoadStock, getOrLoadMaster } = require("../utils/erpCache");
+    const cacheKey = `printing:companies:${date || ""}:${fromDate || ""}:${toDate || ""}`;
+
+    const { value: data } = await getOrLoadStock(cacheKey, async () => {
+      const match = { isDeleted: false, isExcelViewOnly: { $ne: true } };
+      if (date) {
+        const startOfDay = new Date(date);
+        startOfDay.setUTCHours(0, 0, 0, 0);
+        const endOfDay = new Date(date);
+        endOfDay.setUTCHours(23, 59, 59, 999);
+        match.planDate = { $gte: startOfDay, $lte: endOfDay };
+      } else if (fromDate || toDate) {
+        match.planDate = {};
+        if (fromDate) {
+          const start = new Date(fromDate);
+          start.setUTCHours(0, 0, 0, 0);
+          match.planDate.$gte = start;
+        }
+        if (toDate) {
+          const end = new Date(toDate);
+          end.setUTCHours(23, 59, 59, 999);
+          match.planDate.$lte = end;
+        }
+      }
+
+      const [pairs, brands, companies] = await Promise.all([
+        PrintingPlan.aggregate([
+          { $match: match },
+          { $group: { _id: { companyId: "$companyId", brandId: "$brandId" } } }
+        ]),
+        getOrLoadMaster("brands:all", () => Brand.find({ isDeleted: { $ne: true } }).select("_id companyId company").lean()),
+        getOrLoadMaster("companies:all", () => Company.find({ isDeleted: { $ne: true } }).select("_id name").lean())
+      ]);
+
+      const brandMap = new Map(brands.map(b => [String(b._id), b]));
+      const companyMap = new Map(companies.map(c => [String(c._id), c]));
+      const resultMap = new Map();
+      let hasUnassigned = false;
+
+      for (const p of pairs) {
+        let cid = p._id?.companyId ? String(p._id.companyId) : "";
+        if (!cid && p._id?.brandId) {
+          const b = brandMap.get(String(p._id.brandId));
+          cid = b ? String(b.companyId || b.company || "") : "";
+        }
+        if (!cid || !companyMap.has(cid)) {
+          hasUnassigned = true;
+          continue;
+        }
+        if (!resultMap.has(cid)) {
+          resultMap.set(cid, { _id: cid, name: companyMap.get(cid).name });
+        }
+      }
+
+      const list = Array.from(resultMap.values()).sort((a, b) =>
+        String(a.name || "").localeCompare(String(b.name || ""), undefined, { numeric: true, sensitivity: "base" })
+      );
+      if (hasUnassigned) {
+        list.push({ _id: "UNASSIGNED", name: "UNASSIGNED" });
+      }
+      return list;
+    }, 15000);
+
+    return res.json({ success: true, data });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: err.message });
   }
 };

@@ -44,15 +44,25 @@ const linkImportedPrintingPlan = async plan => {
 
     const matchingCandidates = [];
     for (const candidate of candidates) {
-        if (isPrintingProcess(candidate.process) &&
-            await buildLacquerPrintingIdentity(candidate) === identity) {
-            matchingCandidates.push(candidate);
+        // If process field is not set or not a printing process, check if it still matches the identity
+        // We'll auto-correct the process field for valid candidates
+        const hasValidProcess = isPrintingProcess(candidate.process);
+        const identityMatches = await buildLacquerPrintingIdentity(candidate) === identity;
+        
+        if (identityMatches) {
+            matchingCandidates.push({ candidate, hasValidProcess, identityMatches });
         }
     }
     if (matchingCandidates.length === 0) return 'unmatched';
     if (matchingCandidates.length > 1) return 'ambiguous';
 
-    const lacquerPlan = matchingCandidates[0];
+    const { candidate: lacquerPlan, hasValidProcess } = matchingCandidates[0];
+    
+    // Auto-correct parent's process field if not set properly for printing
+    if (!hasValidProcess && lacquerPlan.process !== "P") {
+        lacquerPlan.process = "P";
+        await lacquerPlan.save();
+    }
     const alreadyLinked = await PrintingPlan.exists({
         lacquerPlanId: lacquerPlan._id,
         _id: { $ne: plan._id },
@@ -1206,6 +1216,7 @@ exports.commitImport = async (req, res) => {
         }
 
         let totalImported = 0;
+        let totalSkipped = 0;
         const syncSummary = { linked: 0, unmatched: 0, ambiguous: 0, historyConflict: 0 };
         const importedResults = [];
 
@@ -1216,6 +1227,38 @@ exports.commitImport = async (req, res) => {
 
             const startOfDay = new Date(date); startOfDay.setUTCHours(0, 0, 0, 0);
             const endOfDay = new Date(date); endOfDay.setUTCHours(23, 59, 59, 999);
+
+            const makeImportSig = (obj, origObj) => JSON.stringify([
+                String(obj.companyId || ''),
+                String(obj.bottleName || ''),
+                String(obj.printingToBeDone || ''),
+                String(obj.coatingShade || ''),
+                obj.orderQty ?? null,
+                origObj?.plainBottleStock ?? null,
+                origObj?.producedQty ?? null,
+                origObj?.balanceToMake ?? null,
+                origObj?.boxQty ?? null,
+                origObj?.noOfBoxes ?? null,
+                origObj?.dispatchBalance ?? null,
+                origObj?.soldQty ?? null,
+                origObj?.readyBoxes ?? null,
+                origObj?.remarks ?? null,
+                origObj?.textColor ?? null
+            ]);
+
+            const existingExcelRows = await PrintingPlan.find({
+                planDate: { $gte: startOfDay, $lte: endOfDay },
+                isDeleted: { $ne: true },
+                isExcelViewOnly: { $ne: true },
+                originalImportedValues: { $exists: true, $ne: null }
+            }).select('companyId bottleName printingToBeDone coatingShade orderQty originalImportedValues').lean();
+
+            const existingCounts = new Map();
+            for (const ex of existingExcelRows) {
+                const sig = makeImportSig(ex, ex.originalImportedValues);
+                existingCounts.set(sig, (existingCounts.get(sig) || 0) + 1);
+            }
+            let dateSkipped = 0;
 
             if (replaceExisting) {
                 // Find the companies included in these rows
@@ -1251,6 +1294,25 @@ exports.commitImport = async (req, res) => {
             const newPlans = [];
             const newComponents = [];
             for (const p of validRows) {
+                const sig = makeImportSig(p, {
+                    plainBottleStock: p.plainBottleStock,
+                    producedQty: p.producedQty,
+                    balanceToMake: p.balanceToMake,
+                    boxQty: p.boxQty,
+                    noOfBoxes: p.noOfBoxes,
+                    dispatchBalance: p.dispatchBalance,
+                    soldQty: p.soldQty,
+                    readyBoxes: p.readyBoxes,
+                    remarks: p.remarks,
+                    textColor: p.textColor
+                });
+                const availDup = existingCounts.get(sig) || 0;
+                if (availDup > 0) {
+                    existingCounts.set(sig, availDup - 1);
+                    totalSkipped += 1;
+                    dateSkipped += 1;
+                    continue;
+                }
                 const planId = new mongoose.Types.ObjectId();
                 const planToSave = new PrintingPlan({
                     _id: planId,
@@ -1263,6 +1325,7 @@ exports.commitImport = async (req, res) => {
                     textColor: p.textColor,
                     coatingShade: p.coatingShade,
                     plainBottleStock: p.plainBottleStock,
+                    importedStock: (p.plainBottleStock !== null && p.plainBottleStock !== undefined && Number(p.plainBottleStock) > 0) ? Number(p.plainBottleStock) : null,
                     orderQty: p.orderQty,
                     balanceToMake: p.balanceToMake,
                     producedQty: p.producedQty,
@@ -1344,17 +1407,17 @@ exports.commitImport = async (req, res) => {
                 }
                 
                 totalImported += newPlans.length;
-                importedResults.push({ date, imported: newPlans.length, componentsImported: newComponents.length });
+                importedResults.push({ date, imported: newPlans.length, skipped: dateSkipped, componentsImported: newComponents.length });
             } else {
-                importedResults.push({ date, imported: 0 });
+                importedResults.push({ date, imported: 0, skipped: dateSkipped });
             }
         }
 
         const syncMessage = `${syncSummary.linked} linked to Lacquer; ${syncSummary.unmatched} unmatched; ${syncSummary.ambiguous} ambiguous; ${syncSummary.historyConflict} order-history conflicts.`;
         return res.status(200).json({
             success: true,
-            message: `${totalImported} plans imported successfully. ${syncMessage}`,
-            data: { totalImported, importedResults, syncSummary }
+            message: `Imported ${totalImported} rows, skipped ${totalSkipped} already imported. ${syncMessage}`,
+            data: { totalImported, totalSkipped, importedResults, syncSummary }
         });
     } catch (error) {
         res.status(500).json({ success: false, message: error.message });
