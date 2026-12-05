@@ -6,6 +6,7 @@ const SgLabel = require("../models/SgLabel");
 const mongoose = require("mongoose");
 const { getConnectedBottleInfo } = require("../utils/connectedBottlesHelper");
 const { detectTextColor } = require('../services/textColor');
+const { batchIsVariantLinkedToPlainBottle } = require("../utils/variantLinkingHelper");
 
 const withMaterialCode = (variant) => {
   if (!variant) return variant;
@@ -199,15 +200,26 @@ exports.getVariants = async (req, res) => {
         });
       });
 
-      const total = variants.length;
+      // Batch check if each variant is linked to the primary bottle (plain bottle)
+      const plainBottle = bottleGroups[0]; // Primary bottle is first in the list
+      const variantIds = variants.map(v => v._id);
+      const linkedMap = await batchIsVariantLinkedToPlainBottle(plainBottle?.bottleName || bottleName, variantIds);
+
+      // Add isLinked field to each variant
+      const variantsWithLinking = variants.map(variant => ({
+        ...variant,
+        isLinked: linkedMap.get(variant._id.toString()) ?? false
+      }));
+
+      const total = variantsWithLinking.length;
       if (pagination === "false") {
-        return res.json({ success: true, data: variants.map(withMaterialCode), total });
+        return res.json({ success: true, data: variantsWithLinking.map(withMaterialCode), total });
       }
       const parsedPage = Math.max(1, parseInt(page, 10) || 1);
       const parsedLimit = Math.max(1, parseInt(limit, 10) || 10);
       return res.json({
         success: true,
-        data: variants.slice((parsedPage - 1) * parsedLimit, parsedPage * parsedLimit).map(withMaterialCode),
+        data: variantsWithLinking.slice((parsedPage - 1) * parsedLimit, parsedPage * parsedLimit).map(withMaterialCode),
         page: parsedPage,
         totalPages: Math.ceil(total / parsedLimit),
         total

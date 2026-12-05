@@ -4,7 +4,19 @@ const DeliveryChallan = require("../models/DeliveryChallan");
 const { getEffectivePrintingBpb } = require("./stockRecompute");
 require("../models/Dispatch");
 
-const normalizeName = (val) => String(val || "").trim().toUpperCase().replace(/\s+/g, "");
+const normalizeName = (val) => String(val || "").trim().toUpperCase().replace(/\s+/g, "").replace(/\s*\.\s*/g, "");
+
+/**
+ * Normalize shade/text color: trim, uppercase, collapse all spaces, ignore space around dot
+ */
+const normalizeNameForMatching = (val) => {
+  return String(val || "")
+    .trim()
+    .toUpperCase()
+    .replace(/\s+/g, " ")  // First collapse multiple spaces to single space
+    .replace(/\s*\.\s*/g, ".") // Normalize space around dots
+    .replace(/\s+/g, "");  // Then collapse all spaces including around dots
+};
 
 const toDateMidnight = (d) => {
   if (!d) return 0;
@@ -461,9 +473,10 @@ async function attachChallanSoldAndPending(plans, planType = "LacquerPlan", excl
     }
     // Case 3: single bottle
     else {
-      const readyPieces = isLacquer
+      let readyPieces = isLacquer
         ? Number(p.coatedQty !== undefined && p.coatedQty !== null ? p.coatedQty : p.coatingCompletedQty) || 0
         : Number(p.producedQty !== undefined && p.producedQty !== null ? p.producedQty : p.printedQty) || 0;
+      
       const bName = p.plainBottleName || p.plainBottle || p.bottleName || "";
       const bId = p.plainBottleId || p.bottleId || null;
       const bpb = getBpb(bId, bName, p.boxQty, p, useRowBpb);
@@ -930,18 +943,18 @@ async function getAvailableQuantityForChallanLine({
     activeLacquer = activeLacquer.filter((p) => toDateMidnight(p.planDate) <= challanDateLimit);
   }
 
-  const normalizeShade = (s) => normalizeName(s).replace(/^[-_]+|[-_]+$/g, "");
+  const normalizeShade = (s) => normalizeNameForMatching(s).replace(/^[-_]+|[-_]+$/g, "");
   const shadeNorm = normalizeShade(shade);
-  const vNameNorm = normalizeName(vName);
-  const textNorm = normalizeName(textColor);
-  const bNameNorm = normalizeName(resolvedBottleName);
+  const vNameNorm = normalizeNameForMatching(vName);
+  const textNorm = normalizeNameForMatching(textColor);
+  const bNameNorm = normalizeNameForMatching(resolvedBottleName);
 
   const bottleMatches = (row) => {
-    if (normalizeName(row.bottleName) === bNameNorm) return true;
+    if (normalizeNameForMatching(row.bottleName) === bNameNorm) return true;
     if (Array.isArray(row.bottleSplits) && row.bottleSplits.some((s) => {
       const sBid = (s.bottleId?._id || s.bottleId)?.toString();
       if (resolvedBottleId && sBid && sBid === resolvedBottleId.toString()) return true;
-      return normalizeName(s.bottleName) === bNameNorm;
+      return normalizeNameForMatching(s.bottleName) === bNameNorm;
     })) return true;
     return false;
   };
@@ -959,8 +972,8 @@ async function getAvailableQuantityForChallanLine({
     matchedPrinting = activePrinting.filter((p) => {
       if (!bottleMatches(p)) return false;
       if (shadeNorm && normalizeShade(p.coatingShade) !== shadeNorm) return false;
-      if (vNameNorm && normalizeName(p.printingToBeDone || p.printingVariant) !== vNameNorm) return false;
-      if (textNorm && normalizeName(p.textColor) !== textNorm) return false;
+      if (vNameNorm && normalizeNameForMatching(p.printingToBeDone || p.printingVariant) !== vNameNorm) return false;
+      if (textNorm && normalizeNameForMatching(p.textColor) !== textNorm) return false;
       return true;
     });
   } else {
@@ -968,7 +981,7 @@ async function getAvailableQuantityForChallanLine({
     matchedLacquer = activeLacquer.filter((p) => {
       if (!bottleMatches(p)) return false;
       if (shadeNorm && normalizeShade(p.coatingShade) !== shadeNorm) return false;
-      if (p.variantName && normalizeName(p.variantName) !== shadeNorm) return false;
+      if (p.variantName && normalizeNameForMatching(p.variantName) !== shadeNorm) return false;
       return true;
     });
   }
@@ -1294,6 +1307,44 @@ async function linkChallanItemsToPlans(items, companyId, excludeChallanId = null
   return { items: linkedItems, linkedPlanIds };
 }
 
+/**
+ * Update and persist sold/pending quantities to plan rows in the database.
+ * This stores the calculated values so they are available without re-calculation.
+ * Called after challan/dispatch create/edit/delete operations.
+ */
+async function updatePlanSoldAndPending(planIds, planType = "PrintingPlan") {
+  if (!planIds || !planIds.length) return;
+
+  const validIds = planIds
+    .map((id) => (id?._id || id)?.toString())
+    .filter((id) => id && mongoose.Types.ObjectId.isValid(id))
+    .map((id) => new mongoose.Types.ObjectId(id));
+
+  if (!validIds.length) return;
+
+  const ModelName = planType === "LacquerPlan" ? "LacquerPlan" : "PrintingPlan";
+  const PlanModel = mongoose.model(ModelName);
+
+  // Fetch the plan rows
+  const plans = await PlanModel.find({ _id: { $in: validIds }, isDeleted: { $ne: true } }).lean();
+
+  // Compute sold and pending for each plan
+  await attachChallanSoldAndPending(plans, planType);
+
+  // Persist the values back to database
+  for (const plan of plans) {
+    const updateData = {
+      soldQty: plan.soldQty || 0,
+      dispatchPendingQty: plan.dispatchPendingQty !== null && plan.dispatchPendingQty !== undefined ? plan.dispatchPendingQty : 0,
+      soldBreakdown: plan.soldBreakdown || [],
+      pendingBreakdown: plan.pendingBreakdown || [],
+      availableBreakdown: plan.availableBreakdown || plan.pendingBreakdown || [],
+    };
+
+    await PlanModel.updateOne({ _id: plan._id }, { $set: updateData });
+  }
+}
+
 module.exports = {
   getActiveChallanItemsForPlans,
   getSoldStats,
@@ -1308,4 +1359,5 @@ module.exports = {
   isPreviousImportLacquerCarryable,
   getAvailableQuantityForChallanLine,
   linkChallanItemsToPlans,
+  updatePlanSoldAndPending,
 };

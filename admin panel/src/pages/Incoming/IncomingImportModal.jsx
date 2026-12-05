@@ -4,6 +4,7 @@ import API from '../../services/api';
 import Swal from 'sweetalert2';
 import { useSelector } from 'react-redux';
 import AddBottleModal from '../../components/AddBottleModal';
+import { formatBottleNameFromString } from '../../utils/bottleNameFormatter';
 
 export default function IncomingImportModal({ show, onClose, onImportComplete, companyId: propCompanyId }) {
   const { companyId: routeCompanyId } = useParams();
@@ -361,7 +362,7 @@ export default function IncomingImportModal({ show, onClose, onImportComplete, c
                 <tr key={i} className={!r.isValid ? 'table-danger' : ''}>
                   <td className="text-center fw-bold">{r.excelRowNumber}</td>
                   <td>
-                    <div>{r.bottleNameRaw || 'N/A'}</div>
+                    <div>{formatBottleNameFromString(r.bottleNameRaw, r.isWashing) || 'N/A'}</div>
                     {r.matchNote && (
                       <div className="text-info small" style={{ fontSize: '11px' }}>{r.matchNote}</div>
                     )}

@@ -742,7 +742,22 @@ export default function AddLacquerPlan() {
 
       if (savedRows && newVariantId && rowIndex !== undefined && savedRows[rowIndex]) {
         dispatch(fetchVariants({ pagination: 'false' }));
-        const updatedRows = [...savedRows];
+        const targetRow = savedRows[rowIndex];
+        const targetSectionId = targetRow.sectionId || targetRow.sharedGroupId;
+        const restoredCompanyId = sCompanyId?._id || sCompanyId || targetRow.companyId?._id || targetRow.companyId || '';
+        const restoredBrandId = sBrandId?._id || sBrandId || targetRow.brandId?._id || targetRow.brandId || '';
+        const updatedRows = savedRows.map((row, index) => {
+          const sameSection = targetSectionId
+            ? (row.sectionId || row.sharedGroupId) === targetSectionId
+            : index === rowIndex;
+          return sameSection
+            ? {
+                ...row,
+                companyId: restoredCompanyId,
+                brandId: restoredBrandId
+              }
+            : { ...row };
+        });
         updatedRows[rowIndex].variantId = [newVariantId];
         if (shade) {
           updatedRows[rowIndex].colour = shade;
@@ -1730,6 +1745,8 @@ export default function AddLacquerPlan() {
       state: {
         autoSelectSpecId: specId,
         autoSelectCoatingShade: colour || '',
+        coatingShade: colour || '',
+        variantName: rows[rowIndex]?.variantName || '',
         returnTo: `/lacquer-plan/add`,
         savedRows: rows,
         rowIndex: rowIndex,
@@ -1850,7 +1867,7 @@ export default function AddLacquerPlan() {
         const companyName = companyOptions.find(o => o.value === row.companyId)?.label || (companies || []).find(c => c._id === row.companyId)?.name || '';
         const isShreno = companyName.toLowerCase().includes('shreno');
 
-        if (!isShreno && (!row.variantId || row.variantId.length === 0)) {
+        if (!isShreno && (!row.variantId || row.variantId.length === 0) && !row.variantName) {
           hasError = true;
         }
         if (!row.colour || !row.orderQty || !row.process) {
@@ -2196,7 +2213,7 @@ export default function AddLacquerPlan() {
                             <label className="form-label fw-bold small text-primary">{labels.company} <span className="text-danger">*</span></label>
                             <Select
                               options={companyOptions}
-                              value={companyOptions.find(o => o.value === gCompanyId) || null}
+                              value={companyOptions.find(o => String(o.value) === String(gCompanyId)) || null}
                               onChange={(selected) => handleRowChange(group.items[0].originalIndex, 'companyId', selected ? selected.value : '')}
                               placeholder="Select company..."
                               isClearable
@@ -2207,7 +2224,7 @@ export default function AddLacquerPlan() {
                             <label className="form-label fw-bold small text-primary">{labels.brand} <span className="text-danger">*</span></label>
                             <Select
                               options={brandOptions}
-                              value={brandOptions.find(o => o.value === gBrandId) || null}
+                              value={brandOptions.find(o => String(o.value) === String(gBrandId)) || null}
                               onChange={(selected) => handleRowChange(group.items[0].originalIndex, 'brandId', selected ? selected.value : '')}
                               placeholder={gCompanyId ? "Select brand..." : "Select company first..."}
                               isDisabled={!gCompanyId}
@@ -2220,7 +2237,7 @@ export default function AddLacquerPlan() {
                         <div className="d-flex justify-content-between align-items-center mb-3 pb-2 border-bottom lacquer-plan-group-toolbar">
                           {(() => {
                             const companyName = gCompanyName || `Company ${groupIndex}`;
-                            const brandName = (brandOptions.find(o => o.value === gBrandId)?.label) || `Brand ${groupIndex}`;
+                            const brandName = (brandOptions.find(o => String(o.value) === String(gBrandId))?.label) || `Brand ${groupIndex}`;
                             return (
                               <h5 className="mb-0 text-primary fw-bold">
                                 <i className="bi bi-box-seam me-2"></i>
@@ -2543,7 +2560,7 @@ export default function AddLacquerPlan() {
                                                 onChange={(selected) => handleRowChange(index, 'variantId', selected ? selected.map(s => s.value) : [])}
                                                 placeholder={isShrenoSection ? "Variant (optional)..." : "Variant..."}
                                                 isClearable
-                                                required={!isShrenoSection}
+                                                required={!isShrenoSection && !row.variantName}
                                                 menuPortalTarget={document.body}
                                                 formatOptionLabel={(option, { context }) => context === 'menu' ? (
                                                   <span>

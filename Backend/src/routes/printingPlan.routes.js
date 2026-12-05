@@ -25,6 +25,9 @@ router.get("/", printingPlanController.getPlans);
 // GET /printing-plan/paginated (keyset pagination with group boundary logic)
 router.get("/paginated", printingPlanController.getPlansPaginated);
 
+// GET /printing-plan/companies (lightweight date-specific company options)
+router.get("/companies", printingPlanController.getPlanCompanies);
+
 // GET /printing-plan/totals (aggregate totals for all matching records)
 router.get("/totals", printingPlanController.getPlansTotals);
 

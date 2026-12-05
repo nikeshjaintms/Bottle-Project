@@ -22,14 +22,16 @@ const {
 const Variant = require("../models/Variant");
 const PlainBottleStock = require("../models/PlainBottleStock");
 const { deriveRowLines, resolveEffectivePlanSplits, recomputePlainStock, computeLivePlainStock, computeSelectedPlainStock, deductDraftQuantitiesFromLines, getPoolBottles, replayStockAllocations, validateStockBeforeSave, validateStockAllocation, getBottleSourcesInfo, getPrintingReadyRejectionAllocations, computePlanBottleBreakdowns, resolveBottlePerBoxDoc, getEffectivePrintingBpb, evaluateStockWarning } = require("../utils/stockRecompute");
-const { resolveCanonicalPlainBottle } = require("../utils/lacquerGroupKey");
+const { normalizeBottleName, resolveCanonicalPlainBottle } = require("../utils/lacquerGroupKey");
 const { isPrintingProcess } = require("../utils/processRouting");
 const { parseLimit } = require("../utils/keyset-pagination");
 const { buildLacquerPrintingIdentity, getLacquerPrintingDayRange } = require("../utils/lacquerPrintingIdentity");
 const { calculateBalanceToMake, getCoatingCompletedQty } = require("../utils/lacquerPlanCalculations");
 const { getConnectedBottleInfo } = require("../utils/connectedBottlesHelper");
 const { getOrLoadMaster, getOrLoadStock } = require("../utils/erpCache");
+const { isVariantLinkedToPlainBottle } = require("../utils/variantLinkingHelper");
 const { addPlanMasterDisplay } = require("../utils/planMasterDisplay");
+const { getFinancialYear, getFinancialYearRange } = require("../utils/financialYear");
 
 // Per-pool locks to serialize quantity updates (keyed by "companyId|plainBottleName")
 const poolLocks = new Map();
@@ -3509,15 +3511,25 @@ exports.updatePlan = async (req, res) => {
     const nextShade = updateData.coatingShade ?? plan.coatingShade;
     const nextDate = updateData.planDate || plan.planDate;
     const nextIsPlain = (nextShade || "").trim().toUpperCase() === "PLAIN";
-    const variantIdentityChanged = ["companyId", "brandId", "bottleName", "printingToBeDone", "printingVariant"]
-      .some(field => updateData[field] !== undefined);
+    const nextPrintingToBeDone = updateData.printingToBeDone !== undefined
+      ? updateData.printingToBeDone
+      : plan.printingToBeDone;
+    const nextPrintingVariant = updateData.printingVariant !== undefined
+      ? updateData.printingVariant
+      : plan.printingVariant;
+    const variantIdentityChanged =
+      String(nextCompanyId?._id || nextCompanyId || "") !== String(plan.companyId?._id || plan.companyId || "") ||
+      String(nextBrandId?._id || nextBrandId || "") !== String(plan.brandId?._id || plan.brandId || "") ||
+      normalizeBottleName(nextBottleName) !== normalizeBottleName(plan.bottleName) ||
+      normalizeVariantName(nextPrintingToBeDone) !== normalizeVariantName(plan.printingToBeDone) ||
+      normalizeVariantName(nextPrintingVariant) !== normalizeVariantName(plan.printingVariant);
     if (variantIdentityChanged) {
       await validatePrintingPlanVariant({
         companyId: nextCompanyId,
         brandId: nextBrandId,
         bottleName: nextBottleName,
-        printingToBeDone: updateData.printingToBeDone !== undefined ? updateData.printingToBeDone : plan.printingToBeDone,
-        printingVariant: updateData.printingVariant !== undefined ? updateData.printingVariant : plan.printingVariant
+        printingToBeDone: nextPrintingToBeDone,
+        printingVariant: nextPrintingVariant
       });
     }
     const identityChanged = String(nextBottleName || "") !== String(plan.bottleName || "") ||
@@ -4055,31 +4067,81 @@ exports.getComputedStats = async (req, res) => {
 // Import Previous Day
 exports.importPreviousDay = async (req, res) => {
   try {
-    const { targetDate, sourceDate, importMode } = req.body;
+    const { targetDate, sourceDate, importMode, companyId } = req.body;
     if (!targetDate) return res.status(400).json({ success: false, message: "Target date is required" });
 
-    let prev;
-    if (sourceDate) {
-      prev = new Date(sourceDate);
-    } else {
-      const current = new Date(targetDate);
-      prev = new Date(current);
-      prev.setUTCDate(prev.getUTCDate() - 1);
+    const target = new Date(targetDate);
+    if (Number.isNaN(target.getTime())) {
+      return res.status(400).json({ success: false, message: "A valid target date is required." });
     }
 
-    const startOfPrevDay = new Date(prev);
-    startOfPrevDay.setUTCHours(0, 0, 0, 0);
-    const endOfPrevDay = new Date(prev);
-    endOfPrevDay.setUTCHours(23, 59, 59, 999);
+    const previousCalendarDay = new Date(target);
+    previousCalendarDay.setUTCHours(0, 0, 0, 0);
+    previousCalendarDay.setUTCDate(previousCalendarDay.getUTCDate() - 1);
 
-    const oldPlans = await PrintingPlan.find({
-      isDeleted: false,
-      isExcelViewOnly: { $ne: true },
-      planDate: { $gte: startOfPrevDay, $lte: endOfPrevDay }
+    let prev = new Date(sourceDate || previousCalendarDay);
+    if (Number.isNaN(prev.getTime())) {
+      return res.status(400).json({ success: false, message: "A valid source date is required." });
+    }
+    prev.setUTCHours(0, 0, 0, 0);
+    const isDefaultPreviousDay = prev.getTime() === previousCalendarDay.getTime();
+
+    const getDayRange = date => {
+      const start = new Date(date);
+      start.setUTCHours(0, 0, 0, 0);
+      const end = new Date(start);
+      end.setUTCHours(23, 59, 59, 999);
+      return { start, end };
+    };
+    let { start: startOfPrevDay, end: endOfPrevDay } = getDayRange(prev);
+    const companyFilter = await buildCompanyFilterCondition(companyId);
+    const sourceFilter = {
+      isDeleted: false
+    };
+    const loadSourcePlans = dateRange => PrintingPlan.find({
+      ...sourceFilter,
+      ...(companyFilter || {}),
+      planDate: { $gte: dateRange.start, $lte: dateRange.end }
     }).lean();
 
+    let oldPlans = await loadSourcePlans({ start: startOfPrevDay, end: endOfPrevDay });
+    let usedNearestEarlierDate = false;
+
     if (!oldPlans || oldPlans.length === 0) {
-      return res.status(404).json({ success: false, message: "No plans found for the source date" });
+      if (isDefaultPreviousDay) {
+        const fyRange = getFinancialYearRange(getFinancialYear(target));
+        const nearestPlan = fyRange
+          ? await PrintingPlan.findOne({
+            ...sourceFilter,
+            ...(companyFilter || {}),
+            planDate: { $gte: fyRange.startDate, $lt: startOfPrevDay }
+          }).sort({ planDate: -1, _id: -1 }).select("planDate").lean()
+          : null;
+
+        if (!nearestPlan) {
+          return res.status(404).json({ success: false, message: "No earlier plans found" });
+        }
+
+        prev = new Date(nearestPlan.planDate);
+        prev.setUTCHours(0, 0, 0, 0);
+        ({ start: startOfPrevDay, end: endOfPrevDay } = getDayRange(prev));
+        oldPlans = await loadSourcePlans({ start: startOfPrevDay, end: endOfPrevDay });
+        usedNearestEarlierDate = true;
+      } else {
+        return res.status(404).json({ success: false, message: "No plans found for selected source date" });
+      }
+    }
+
+    const sourceDateKey = prev.toISOString().slice(0, 10);
+    const sourceDateLabel = `${String(prev.getUTCDate()).padStart(2, "0")}-${String(prev.getUTCMonth() + 1).padStart(2, "0")}-${prev.getUTCFullYear()}`;
+    if (usedNearestEarlierDate) {
+      return res.status(200).json({
+        success: true,
+        requiresSourceDateConfirmation: true,
+        sourceDate: sourceDateKey,
+        sourceDateLabel,
+        message: `Plans from ${sourceDateLabel} will be imported.`
+      });
     }
 
     const startOfTargetDay = new Date(targetDate);
@@ -4088,8 +4150,8 @@ exports.importPreviousDay = async (req, res) => {
     endOfTargetDay.setUTCHours(23, 59, 59, 999);
 
     const existingTargetPlans = await PrintingPlan.find({
+      ...(companyFilter || {}),
       isDeleted: false,
-      isExcelViewOnly: { $ne: true },
       planDate: { $gte: startOfTargetDay, $lte: endOfTargetDay }
     }).lean();
 
@@ -4128,6 +4190,8 @@ exports.importPreviousDay = async (req, res) => {
         hasEditedPlans: true,
         editedCount,
         totalPlans: oldPlans.length,
+        sourceDate: sourceDateKey,
+        sourceDateLabel,
         message: `The source plan has ${editedCount} manually edited entry(s). Please choose whether to import with changes or without changes.`
       });
     }
@@ -4361,6 +4425,7 @@ exports.importPreviousDay = async (req, res) => {
         ...finalValues,
         appliedStockDeduction: 0,
         planDate: new Date(targetDate),
+        isExcelViewOnly: true,
         isEditedAfterImport: false,
         lastEditedAt: null,
         originalImportedValues: snapshot,
@@ -4426,8 +4491,12 @@ exports.importPreviousDay = async (req, res) => {
     res.status(200).json({
       success: true,
       data: newPlans,
+      carriedCount: newPlans.length,
       skippedCompletedCount: oldPlans.length - openCandidates.length,
-      importMode: importMode || 'normal'
+      importMode: importMode || 'normal',
+      sourceDate: sourceDateKey,
+      sourceDateLabel,
+      message: `${newPlans.length} rows carried, ${oldPlans.length - openCandidates.length} completed rows not carried`
     });
   } catch (error) {
     res.status(400).json({ success: false, message: error.message });
@@ -4457,7 +4526,7 @@ async function buildCompanyFilterCondition(companyId) {
   const companyBrands = await Brand.find({ companyId }).select('_id').lean();
   return {
     $or: [
-      { companyId: companyId },
+      { companyId: new mongoose.Types.ObjectId(companyId) },
       { brandId: { $in: companyBrands.map(b => b._id) } }
     ]
   };
@@ -5218,12 +5287,13 @@ exports.getPlansPaginated = async (req, res) => {
       ...item,
       ...(bottleBreakdowns[index] || {})
     }));
-    const pageRowsWithMasterDisplay = await addPlanMasterDisplay(augmentedItemsWithBreakdowns);
     const tBreakdownMs = Date.now() - tBreakdownStart;
 
     const tChallanStart = Date.now();
     await attachChallanSoldAndPending(augmentedItemsWithBreakdowns, "PrintingPlan");
     const tChallanMs = Date.now() - tChallanStart;
+
+    const pageRowsWithMasterDisplay = await addPlanMasterDisplay(augmentedItemsWithBreakdowns);
 
     const tCursorStart = Date.now();
     const lastSelected = selectedPage[selectedPage.length - 1];

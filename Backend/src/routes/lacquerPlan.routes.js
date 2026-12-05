@@ -9,6 +9,7 @@ const upload = multer({ storage: multer.memoryStorage() }); // using memory stor
 router.post("/", lacquerPlanController.createPlan);
 router.post("/layout", auth, lacquerPlanController.previewPlanLayout);
 router.get("/paginated", lacquerPlanController.getPlansPaginated);
+router.get("/companies", lacquerPlanController.getPlanCompanies);
 router.get("/totals", lacquerPlanController.getPlansTotals);
 router.get("/changes", lacquerPlanController.getPlanChanges);
 router.get("/", lacquerPlanController.getPlans);

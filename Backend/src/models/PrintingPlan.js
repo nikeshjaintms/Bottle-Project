@@ -56,6 +56,10 @@ const printingPlanSchema = new mongoose.Schema({
   plainBottleStock: {
     type: Number
   },
+  importedStock: {
+    type: Number,
+    default: null
+  },
   orderQty: {
     type: Number
   },
@@ -311,6 +315,10 @@ const printingPlanSchema = new mongoose.Schema({
   shortfallQty: {
     type: Number,
     default: 0
+  },
+  paginationMeta: {
+    type: mongoose.Schema.Types.Mixed,
+    default: null
   }
 }, { timestamps: true });
 

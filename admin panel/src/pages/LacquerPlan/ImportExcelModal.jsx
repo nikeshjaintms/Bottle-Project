@@ -220,6 +220,19 @@ export default function ImportExcelModal({ show, onClose, onImportComplete }) {
           </div>
         </div>
 
+        {activeData.messages?.length > 0 && (
+          <div className="alert alert-info py-2 mb-3">
+            <strong>Import messages</strong>
+            <ul className="mb-0 mt-1">
+              {activeData.messages.map((entry, index) => (
+                <li key={`${entry.type}-${entry.excelRowNumber}-${index}`}>
+                  Row {entry.excelRowNumber}: {entry.message}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+
         <div className="d-flex justify-content-between align-items-center mb-3">
            <div className="btn-group shadow-sm">
              <button 
@@ -429,6 +442,20 @@ export default function ImportExcelModal({ show, onClose, onImportComplete }) {
                         </ul>
                       </div>
                     </div>
+                  </div>
+                )}
+
+                {previewData.messages?.length > 0 && (
+                  <div className="alert alert-info border-0 shadow-sm mb-4">
+                    <h6 className="fw-bold mb-2"><i className="bi bi-info-circle-fill me-2"></i>Import messages</h6>
+                    <ul className="mb-0 ps-3" style={{ maxHeight: '220px', overflowY: 'auto' }}>
+                      {previewData.messages.map((entry, index) => (
+                        <li key={`${entry.type}-${entry.date || 'master'}-${entry.excelRowNumber || index}`}>
+                          {entry.date && <strong>{entry.date}{entry.excelRowNumber ? ` · Row ${entry.excelRowNumber}` : ''}: </strong>}
+                          {entry.message}
+                        </li>
+                      ))}
+                    </ul>
                   </div>
                 )}
                 

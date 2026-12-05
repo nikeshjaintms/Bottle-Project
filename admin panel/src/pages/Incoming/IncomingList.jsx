@@ -15,6 +15,7 @@ import Swal from 'sweetalert2';
 import api from '../../services/api';
 import * as XLSX from 'xlsx';
 import { formatDateDDMMYY } from '../../utils/dateFormatter';
+import { formatBottleDisplayName } from '../../utils/bottleNameFormatter';
 import FinancialYearDropdown from '../../components/FinancialYearDropdown';
 import { getSavedListState, clearListState, useListScrollPersistence } from '../../hooks/useListStateCache';
 
@@ -890,7 +891,7 @@ export default function IncomingList() {
                               )}
                               
                               <td className="py-3 border-bottom">
-                                <div className="fw-500">{item.bottleId?.bottleName}</div>
+                                <div className="fw-500">{formatBottleDisplayName(item.bottleId, item.isWashing)}</div>
                               </td>
                               <td className="py-3 text-center border-bottom">{item.box}</td>
                               <td className="py-3 text-center border-bottom">{item.qty}</td>

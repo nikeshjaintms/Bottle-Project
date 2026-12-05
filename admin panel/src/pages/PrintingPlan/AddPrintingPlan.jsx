@@ -424,6 +424,7 @@ export default function AddPrintingPlan() {
 
   useEffect(() => {
     if (location.state?.savedBlocks) {
+      dispatch(fetchVariants({ pagination: 'false' }));
       setBlocks(location.state.savedBlocks);
       const { blockIndex, itemIndex, newVariantName, newCoatingShade, sPlanDate } = location.state;
       if (blockIndex !== undefined && itemIndex !== undefined && newVariantName) {
@@ -2328,6 +2329,13 @@ export default function AddPrintingPlan() {
                                     </div>
                                     {connectedVariantErrors[variantSelectionKey] && (
                                       <div className="small text-danger mt-1">{connectedVariantErrors[variantSelectionKey]}</div>
+                                    )}
+                                    {item.printingToBeDone && !variantCandidates.some(v =>
+                                      String(v.variantName || '').trim().toUpperCase() === String(item.printingToBeDone).trim().toUpperCase()
+                                    ) && (
+                                      <div className="small text-warning fw-semibold mt-1">
+                                        {item.printingToBeDone} - not in master
+                                      </div>
                                     )}
                                     {item.bottleName && rowVariantOptions.length === 0 && (
                                       <div style={{ fontSize: '0.7rem' }} className="text-warning mt-1">

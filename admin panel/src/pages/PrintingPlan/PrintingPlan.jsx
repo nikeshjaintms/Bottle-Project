@@ -149,6 +149,32 @@ export default function PrintingPlan() {
   const [toDate, setToDate] = useState(savedState?.toDate || '');
   const [search, setSearch] = useState(savedState?.search || '');
   const [selectedCompanyId, setSelectedCompanyId] = useState(savedState?.selectedCompanyId || '');
+  const [dateCompanies, setDateCompanies] = useState([]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const params = {
+      date: (!fromDate && !toDate) ? selectedDate : '',
+      fromDate,
+      toDate
+    };
+    API.get('/printing-plan/companies', { params, signal: controller.signal })
+      .then((res) => {
+        if (controller.signal.aborted) return;
+        const list = Array.isArray(res.data?.data) ? res.data.data : [];
+        setDateCompanies(list);
+        setSelectedCompanyId((prev) => {
+          if (list.length === 0) return '';
+          if (prev && list.some((c) => String(c._id) === String(prev))) return prev;
+          return String(list[0]._id);
+        });
+      })
+      .catch((err) => {
+        if (err?.name === 'CanceledError' || err?.code === 'ERR_CANCELED') return;
+        setDateCompanies([]);
+      });
+    return () => controller.abort();
+  }, [selectedDate, fromDate, toDate]);
   const [selectedBrandId, setSelectedBrandId] = useState(savedState?.selectedBrandId || '');
 
   const [importing, setImporting] = useState(false);
@@ -260,6 +286,14 @@ export default function PrintingPlan() {
     if (isFirstMount.current) {
       isFirstMount.current = false;
       if (isChildRoute) return;
+      if (location.state?.refreshPlanMaster) {
+        hasLoadedOnceRef.current = true;
+        lastLoadedAtRef.current = Date.now();
+        infiniteScroll.refreshInBackground(Math.max(infiniteScroll.items.length, 10));
+        clearSavedPrintingListState();
+        navigate(`${location.pathname}${location.search}`, { replace: true, state: null });
+        return;
+      }
       if (savedState && Array.isArray(savedState.items) && savedState.items.length > 0) {
         hasLoadedOnceRef.current = true;
         const restoreScroll = () => {
@@ -463,6 +497,11 @@ export default function PrintingPlan() {
   };
 
   const handleImportPrevious = async () => {
+    const formatImportDate = value => {
+      const [year, month, day] = String(value || '').slice(0, 10).split('-');
+      return year && month && day ? `${day}-${month}-${year}` : String(value || '');
+    };
+
     try {
       const defaultPrevDate = new Date(selectedDate);
       defaultPrevDate.setDate(defaultPrevDate.getDate() - 1);
@@ -497,16 +536,42 @@ export default function PrintingPlan() {
       }
 
       const sourceDate = result.value;
+      const importScope = selectedCompanyId ? { companyId: selectedCompanyId } : {};
 
       setImporting(true);
-      const res = await API.post('/printing-plan/import-previous', { targetDate: selectedDate, sourceDate });
-      if (res.data.success) {
-        if (res.data.requiresConfirmation) {
+      let response = await API.post('/printing-plan/import-previous', { targetDate: selectedDate, sourceDate, ...importScope });
+      let effectiveSourceDate = response.data.sourceDate || sourceDate;
+      if (response.data.requiresSourceDateConfirmation) {
+        setImporting(false);
+        const effectiveSourceDateLabel = response.data.sourceDateLabel || formatImportDate(effectiveSourceDate);
+        const sourceDateConfirmation = await Swal.fire({
+          title: 'Import Earlier Plan?',
+          text: `Plans from ${effectiveSourceDateLabel} will be imported into ${formatImportDate(selectedDate)}.`,
+          icon: 'question',
+          showCancelButton: true,
+          confirmButtonText: 'Import This Plan',
+          cancelButtonText: 'Cancel'
+        });
+        if (!sourceDateConfirmation.isConfirmed) return;
+
+        setImporting(true);
+        response = await API.post('/printing-plan/import-previous', {
+          targetDate: selectedDate,
+          sourceDate: effectiveSourceDate,
+          ...importScope
+        });
+        effectiveSourceDate = response.data.sourceDate || effectiveSourceDate;
+      }
+
+      if (response.data.success) {
+        const effectiveSourceDateLabel = response.data.sourceDateLabel || formatImportDate(effectiveSourceDate);
+        if (response.data.requiresConfirmation) {
           setImporting(false);
           const choice = await Swal.fire({
             title: 'Previous Plan Modified',
             html: `
-              <p class="text-muted mb-2">The source plan for <strong>${sourceDate}</strong> has <strong>${res.data.editedCount}</strong> entry(s) that were manually edited after import.</p>
+              <p class="text-muted mb-2">Plans from <strong>${effectiveSourceDateLabel}</strong> will be imported.</p>
+              <p class="text-muted mb-2">The source plan has <strong>${response.data.editedCount}</strong> entry(s) that were manually edited after import.</p>
               <p class="mb-0 fw-bold">How would you like to carry forward this plan?</p>
             `,
             icon: 'warning',
@@ -527,21 +592,22 @@ export default function PrintingPlan() {
           setImporting(true);
           const finalRes = await API.post('/printing-plan/import-previous', {
             targetDate: selectedDate,
-            sourceDate,
-            importMode
+            sourceDate: effectiveSourceDate,
+            importMode,
+            ...importScope
           });
 
           if (finalRes.data.success) {
             fetchPlans();
             Swal.fire(
               'Imported!',
-              `Previous plan imported ${importMode === 'with_changes' ? 'with edited changes' : 'with original values'}.`,
+              `Plans from ${finalRes.data.sourceDateLabel || effectiveSourceDateLabel} imported ${importMode === 'with_changes' ? 'with edited changes' : 'with original values'}.`,
               'success'
             );
           }
         } else {
           fetchPlans();
-          Swal.fire('Imported!', 'Previous plan imported successfully.', 'success');
+          Swal.fire('Imported!', `Plans from ${effectiveSourceDateLabel} imported successfully.`, 'success');
         }
       }
     } catch (err) {
@@ -707,7 +773,7 @@ export default function PrintingPlan() {
             <th className="py-3 text-uppercase fw-bolder text-center" style={{ fontSize: '15px', backgroundColor: 'var(--accent)', color: 'white' }}>{labels.sr}</th>
             {showDate && <th className="py-3 text-uppercase fw-bolder text-center" style={{ fontSize: '15px', backgroundColor: 'var(--accent)', color: 'white' }}>{labels.date}</th>}
             <th className="py-3 text-uppercase fw-bolder text-center" style={{ fontSize: '15px', backgroundColor: 'var(--accent)', color: 'white' }}>{labels.bottleName}</th>
-            <th className="py-3 text-uppercase fw-bolder text-center" style={{ fontSize: '15px', backgroundColor: 'var(--accent)', color: 'white' }}>{labels.coatingShade}</th>
+            <th className="py-3 text-uppercase fw-bolder text-center" style={{ fontSize: '15px', backgroundColor: 'var(--accent)', color: 'white', minWidth: '150px' }}>{labels.coatingShade}</th>
             <th className="py-3 text-uppercase fw-bolder text-center" style={{ fontSize: '15px', backgroundColor: 'var(--accent)', color: 'white' }}>{labels.brand}</th>
             {hasPrintingToBeDone && <th className="py-3 text-uppercase fw-bolder text-center" style={{ fontSize: '15px', backgroundColor: 'var(--accent)', color: 'white', minWidth: '220px' }}>{labels.printingToBeDone}</th>}
             <th className="py-3 text-uppercase fw-bolder text-center" style={{ fontSize: '15px', backgroundColor: 'var(--accent)', color: 'white' }}>{isShreno && language === 'gu' ? 'ટાઈપ' : labels.textColor}</th>
@@ -764,20 +830,31 @@ export default function PrintingPlan() {
                 </td>
                 {showDate && <td className="py-3 text-center">{new Date(plan.planDate).toLocaleDateString()}</td>}
 
-                {renderGroupedTd('_cBottle', plan.plainBottleName || plan.plainBottle || plan.bottleName || '*', "py-3 text-center fw-bolder text-dark align-middle")}
+                {renderGroupedTd('_cBottle', (
+                  <>
+                    {plan.plainBottleName || plan.plainBottle || plan.bottleName || '*'}
+                    {plan.bottleNotInMaster && <> <span title="Not in master" className="text-danger fw-bold">*</span></>}
+                  </>
+                ), "py-3 text-center fw-bolder text-dark align-middle")}
 
                 {renderGroupedTd('_cShade', plan.coatingShade ? (
                   <span className="badge bg-soft-warning text-warning-accent px-3 py-2 text-wrap shade-badge" style={{ fontSize: 18, fontWeight: 800, maxWidth: '300px', display: 'inline-block', whiteSpace: 'normal', wordBreak: 'break-word', lineHeight: '1.3' }}>{plan.coatingShade}</span>
                 ) : '-')}
 
                 <td className="py-3 text-center text-accent fw-bolder align-middle" style={{ fontWeight: 800 }}>
-                  {plan.brandId?.name || plan.brandName || '-'}
+                  {plan.displayBrandName || plan.brandId?.name || plan.brandName || '-'}
                 </td>
 
                 {hasPrintingToBeDone && (
                   <td className="py-3 text-center align-middle">
                     <span className="badge bg-soft-primary text-primary px-3 py-2 text-wrap printing-badge" style={{ fontSize: 18, fontWeight: 800, maxWidth: '340px', display: 'inline-block', whiteSpace: 'normal', wordBreak: 'break-word', lineHeight: '1.3' }}>
                       {plan.printingToBeDone || plan.variantId?.variantName || plan.variantName || '-'}
+                      {(plan.variantNotInMaster || plan.variantLinkedToDifferentBottle) && (
+                        <> <span
+                          title={plan.variantLinkedToDifferentBottle ? "Variant is in the master but not linked to this bottle" : "Not in master"}
+                          className="text-danger fw-bold"
+                        >*</span></>
+                      )}
                     </span>
                   </td>
                 )}
@@ -824,22 +901,22 @@ export default function PrintingPlan() {
                       )}
                     </>
                   );
-                })(), (!plan.isExcelViewOnly && plan.plainStockWarning?.hasWarning) ? 'py-3 text-center align-middle bg-warning text-dark' : 'py-3 text-center align-middle')}
+                })(), 'py-3 text-center align-middle')}
 
                 <td
-                  className={`py-3 text-center fw-bold align-middle ${!plan.isExcelViewOnly && plan.plainStockWarning?.hasWarning ? 'bg-warning' : ''}`}
-                  style={{ cursor: plan.isExcelViewOnly ? 'default' : 'pointer' }}
-                  onClick={plan.isExcelViewOnly ? undefined : () => openQuantityModal('order', plan)}
-                  title={plan.isExcelViewOnly ? 'Imported Excel row — view only' : (plan.plainStockWarning ? plan.plainStockWarning.tooltip : 'Click to add Order Qty')}
+                  className="py-3 text-center fw-bold align-middle"
+                  style={{ cursor: 'pointer' }}
+                  onClick={() => openQuantityModal('order', plan)}
+                  title={plan.plainStockWarning ? plan.plainStockWarning.tooltip : 'Click to add Order Qty'}
                 >
                   {plan.orderQty !== null && plan.orderQty !== undefined ? plan.orderQty : '-'}
                 </td>
 
                 <td
                   className="py-3 text-center align-middle"
-                  style={{ cursor: plan.isExcelViewOnly ? 'default' : 'pointer' }}
-                  onClick={plan.isExcelViewOnly ? undefined : () => openQuantityModal('ready', plan)}
-                  title={plan.isExcelViewOnly ? 'Imported Excel row — view only' : ((plan.coatingShade || '').trim().toUpperCase() === 'PLAIN' && plan.usedFromTooltip ? plan.usedFromTooltip : 'Click to add Ready (Printed) Qty')}
+                  style={{ cursor: 'pointer' }}
+                  onClick={() => openQuantityModal('ready', plan)}
+                  title={(plan.coatingShade || '').trim().toUpperCase() === 'PLAIN' && plan.usedFromTooltip ? plan.usedFromTooltip : 'Click to add Ready (Printed) Qty'}
                 >
                   <div>{plan.producedQty !== null && plan.producedQty !== undefined ? plan.producedQty : 0}</div>
                   {Number(plan.readyRejectionQty) > 0 && (
@@ -854,7 +931,7 @@ export default function PrintingPlan() {
                 </td>
 
                 <td className={`py-3 text-center fw-bold align-middle ${plan.balanceToMake > 0 ? 'text-danger' : 'text-success'}`}>
-                  {plan.balanceToMake !== null && plan.balanceToMake !== undefined ? -Number(plan.balanceToMake) : '-'}
+                  {plan.balanceToMake !== null && plan.balanceToMake !== undefined ? Number(plan.balanceToMake) : '-'}
                 </td>
 
                 {renderGroupedTd('_cBoxQty', (
@@ -922,56 +999,94 @@ export default function PrintingPlan() {
                     <Link to={`/printing-plan/view/${plan._id}`} className="btn btn-outline-info border-0 rounded-3 shadow-none p-2" title="View">
                       <i className="bi bi-eye fs-4"></i>
                     </Link>
-                    {plan.isExcelViewOnly ? (
-                      <span className="badge bg-secondary align-self-center">Excel · View only</span>
-                    ) : (
-                      <>
-                        <Link
-                          to={`/printing-plan/edit/${(() => {
+                    <>
+                      <Link
+                        to={`/printing-plan/edit/${(() => {
+                          const curBottle = (plan.plainBottle || plan.bottleName || '').trim().toUpperCase();
+                          const curBrand = (plan.brandId?._id || plan.brandId || plan.brandName || '').toString();
+                          const matchingPlans = contiguousPlanList.filter(p => {
+                            if (plan.importGroupId && p.importGroupId === plan.importGroupId) return true;
+                            const pBottle = (p.plainBottle || p.bottleName || '').trim().toUpperCase();
+                            const pBrand = (p.brandId?._id || p.brandId || p.brandName || '').toString();
+                            return pBottle === curBottle && pBrand === curBrand;
+                          });
+                          return (matchingPlans.length > 0 ? matchingPlans : [plan]).map(p => p._id).join(',');
+                        })()}`}
+                        state={{
+                          editGroup: (() => {
                             const curBottle = (plan.plainBottle || plan.bottleName || '').trim().toUpperCase();
                             const curBrand = (plan.brandId?._id || plan.brandId || plan.brandName || '').toString();
                             const matchingPlans = contiguousPlanList.filter(p => {
-                              if (p.isExcelViewOnly) return false;
                               const pBottle = (p.plainBottle || p.bottleName || '').trim().toUpperCase();
                               const pBrand = (p.brandId?._id || p.brandId || p.brandName || '').toString();
                               return pBottle === curBottle && pBrand === curBrand;
                             });
-                            return (matchingPlans.length > 0 ? matchingPlans : [plan]).map(p => p._id).join(',');
-                          })()}`}
-                          state={{
-                            editGroup: (() => {
-                              const curBottle = (plan.plainBottle || plan.bottleName || '').trim().toUpperCase();
-                              const curBrand = (plan.brandId?._id || plan.brandId || plan.brandName || '').toString();
-                              const matchingPlans = contiguousPlanList.filter(p => {
-                                if (p.isExcelViewOnly) return false;
-                                const pBottle = (p.plainBottle || p.bottleName || '').trim().toUpperCase();
-                                const pBrand = (p.brandId?._id || p.brandId || p.brandName || '').toString();
-                                return pBottle === curBottle && pBrand === curBrand;
+                            return matchingPlans.length > 0 ? matchingPlans : [plan];
+                          })()
+                        }}
+                        className="btn btn-outline-primary border-0 rounded-3 shadow-none p-2"
+                        title="Edit Group"
+                        onClick={async (e) => {
+                          const bName = (plan.plainBottle || plan.bottleName || '').trim();
+                          if (!bName) return;
+                          e.preventDefault();
+                          const curBottle = bName.toUpperCase();
+                          const curBrand = (plan.brandId?._id || plan.brandId || plan.brandName || '').toString();
+                          const matchingPlans = contiguousPlanList.filter(p => {
+                            if (plan.importGroupId && p.importGroupId === plan.importGroupId) return true;
+                            const pBottle = (p.plainBottle || p.bottleName || '').trim().toUpperCase();
+                            const pBrand = (p.brandId?._id || p.brandId || p.brandName || '').toString();
+                            return pBottle === curBottle && pBrand === curBrand;
+                          });
+                          const groupList = matchingPlans.length > 0 ? matchingPlans : [plan];
+                          const editUrl = `/printing-plan/edit/${groupList.map(p => p._id).join(',')}`;
+                          if (plan.bottlePerBoxNotInMaster) {
+                            const message = plan.bottleSpecNotInMaster
+                              ? `"${bName}" is missing from the Bottle Per Box master and Bottle Specifications.`
+                              : `"${bName}" exists in Bottle Specifications, but not in the Bottle Per Box master.`;
+                            const result = await Swal.fire({
+                              icon: 'warning',
+                              title: 'Bottle Per Box entry required',
+                              text: `${message} Add a Bottle Per Box configuration to continue.`,
+                              showCancelButton: true,
+                              confirmButtonText: '+ Add Plain Bottle',
+                              cancelButtonText: 'Cancel',
+                            });
+                            if (result.isConfirmed) {
+                              navigate('/bottle-per-box/add', {
+                                state: {
+                                  prefillName: bName,
+                                  returnTo: `${location.pathname}${location.search}`,
+                                  returnState: { refreshPlanMaster: true },
+                                },
                               });
-                              return matchingPlans.length > 0 ? matchingPlans : [plan];
-                            })()
-                          }}
-                          className="btn btn-outline-primary border-0 rounded-3 shadow-none p-2"
-                          title="Edit Group"
+                            }
+                            return;
+                          }
+                          navigate(editUrl, {
+                            state: {
+                              editGroup: groupList,
+                            },
+                          });
+                        }}
+                      >
+                        <i className="bi bi-pencil-square fs-4"></i>
+                      </Link>
+                      {ability && ability.can('send', 'printingplan') && Number(plan.producedQty || plan.printedQty || 0) > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => handleSendToReadyToDispatch(plan)}
+                          disabled={sendingPlanId === plan._id}
+                          className="btn btn-outline-success border-0 rounded-3 shadow-none p-2"
+                          title="Send to Ready To Dispatch"
                         >
-                          <i className="bi bi-pencil-square fs-4"></i>
-                        </Link>
-                        {ability && ability.can('send', 'printingplan') && Number(plan.producedQty || plan.printedQty || 0) > 0 && (
-                          <button
-                            type="button"
-                            onClick={() => handleSendToReadyToDispatch(plan)}
-                            disabled={sendingPlanId === plan._id}
-                            className="btn btn-outline-success border-0 rounded-3 shadow-none p-2"
-                            title="Send to Ready To Dispatch"
-                          >
-                            <i className="bi bi-send fs-4"></i>
-                          </button>
-                        )}
-                        <button onClick={() => handleDelete(plan._id)} className="btn btn-outline-danger border-0 rounded-3 shadow-none p-2" title="Delete">
-                          <i className="bi bi-trash fs-4"></i>
+                          <i className="bi bi-send fs-4"></i>
                         </button>
-                      </>
-                    )}
+                      )}
+                      <button onClick={() => handleDelete(plan._id)} className="btn btn-outline-danger border-0 rounded-3 shadow-none p-2" title="Delete">
+                        <i className="bi bi-trash fs-4"></i>
+                      </button>
+                    </>
                   </div>
                 </td>
               </tr>

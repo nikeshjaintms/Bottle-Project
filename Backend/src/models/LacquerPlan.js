@@ -436,6 +436,10 @@ const lacquerPlanSchema = new mongoose.Schema({
   shortfallQty: {
     type: Number,
     default: 0
+  },
+  paginationMeta: {
+    type: mongoose.Schema.Types.Mixed,
+    default: null
   }
 }, { timestamps: true });
 

@@ -12,6 +12,7 @@ const { recomputePlainStock } = require('../utils/stockRecompute');
 const { matchBottleNameFromMaster, normalizeBottleForMatching, levenshteinDistance, getSimilarityScore, normalizeBottle } = require('../utils/bottleMatching');
 const { resolveCompanyFromFilename, resolveImportTargetCompany } = require('../utils/companyFromFilename');
 const { getImportMasterBottles } = require('../utils/getImportMasterBottles');
+const { normalizeWashingVariant } = require('../utils/washingNormalizer');
 const {
     getCellWithMerge,
     detectShrenoIncomingHeader,
@@ -251,7 +252,8 @@ const parseTppIncoming = (rowData, rowIndex, allBottles, sheetName = null, sheet
         errors: [],
         isContinuationRow: false,
         sourceFormat: 'TPP',
-        recordType: 'INCOMING'
+        recordType: 'INCOMING',
+        isWashing: false
     };
 
     record.isOpeningBalance = false;
@@ -321,23 +323,31 @@ const parseTppIncoming = (rowData, rowIndex, allBottles, sheetName = null, sheet
         // BOTTLE RESOLUTION via shared tolerant matcher (exact -> normalized -> strict fuzzy)
         if (bottleNameText) {
             const rowBottleText = bottleNameText.trim().replace(/\s+/g, ' ');
-            const rowMatch = matchBottleNameFromMaster(rowBottleText, allBottles);
+            
+            // Extract washing suffix BEFORE matching against master
+            const washingNormalized = normalizeWashingVariant(rowBottleText);
+            const baseBottleName = washingNormalized.baseBottleName;
+            const isWashing = washingNormalized.isWashing;
+            
+            const rowMatch = matchBottleNameFromMaster(baseBottleName, allBottles);
 
             if (!rowMatch.unmatched && rowMatch.matchedBottle) {
                 const matchedBottle = rowMatch.matchedBottle;
-                record.bottleNameRaw = matchedBottle.plainBottleName || matchedBottle.bottleName || rowBottleText;
+                record.bottleNameRaw = matchedBottle.plainBottleName || matchedBottle.bottleName || baseBottleName;
                 record.bottleId = matchedBottle._id ? String(matchedBottle._id) : null;
+                record.isWashing = isWashing;
                 if (rowMatch.matchNote) {
                     record.matchNote = rowMatch.matchNote;
                 }
             } else {
-                record.bottleNameRaw = rowBottleText;
+                record.bottleNameRaw = baseBottleName;
+                record.isWashing = isWashing;
                 if (rowMatch.suggestedBottles?.length > 0) {
                     record.suggestedBottles = rowMatch.suggestedBottles;
                 }
                 record.errors.push(rowMatch.ambiguous
-                    ? `Bottle "${rowBottleText}": ${rowMatch.suggestion}`
-                    : `Bottle "${rowBottleText}": bottle not found in master`);
+                    ? `Bottle "${baseBottleName}": ${rowMatch.suggestion}`
+                    : `Bottle "${baseBottleName}": bottle not found in master`);
             }
         } else {
             // Column D is empty: keep today's behaviour exactly
@@ -1969,7 +1979,8 @@ exports.commitImport = async (req, res) => {
                         items: {
                             $elemMatch: {
                                 bottleId: bottleId,
-                                totalQty: Number(record.totalQty) || 0
+                                totalQty: Number(record.totalQty) || 0,
+                                isWashing: record.isWashing || false
                             }
                         },
                         isDeleted: false
@@ -1984,6 +1995,7 @@ exports.commitImport = async (req, res) => {
                             'items.box': record.noOfBox,
                             'items.qty': itemQty,
                             'items.totalQty': record.totalQty,
+                            'items.isWashing': record.isWashing || false,
                             isDeleted: false
                         }
                         : {
@@ -1994,6 +2006,7 @@ exports.commitImport = async (req, res) => {
                             'items.box': record.noOfBox,
                             'items.qty': itemQty,
                             'items.totalQty': record.totalQty,
+                            'items.isWashing': record.isWashing || false,
                             isDeleted: false  // CRITICAL: Only non-deleted records count as existing
                         });
                 
@@ -2031,7 +2044,8 @@ exports.commitImport = async (req, res) => {
                             bottleId,
                             box: Number(record.noOfBox) || 0,
                             qty: Number(itemQty) || 0,
-                            totalQty: Number(record.totalQty) || 0
+                            totalQty: Number(record.totalQty) || 0,
+                            isWashing: record.isWashing || false
                         }
                     ]
                 });

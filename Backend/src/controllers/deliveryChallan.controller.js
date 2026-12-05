@@ -16,6 +16,7 @@ const {
   validateChallanPlanLines,
   getAvailableQuantityForChallanLine,
   linkChallanItemsToPlans,
+  updatePlanSoldAndPending,
 } = require("../utils/planChallanSync");
 
 const challanMutexLocks = new Map();
@@ -588,6 +589,27 @@ exports.createChallan = async (req, res) => {
     const populated = await challan.populate("companyId", "name");
     await syncChallanToDispatch(challan);
 
+    // Update plan row sold and pending quantities
+    const planIds = (challan.items || [])
+      .map((item) => item.planId)
+      .filter((id) => id);
+    if (planIds.length > 0) {
+      const planTypes = new Map();
+      for (const item of challan.items || []) {
+        if (item.planId && item.planType) {
+          planTypes.set(String(item.planId), item.planType);
+        }
+      }
+      const printingIds = planIds.filter((id) => planTypes.get(String(id)) !== "LacquerPlan");
+      const lacquerIds = planIds.filter((id) => planTypes.get(String(id)) === "LacquerPlan");
+      if (printingIds.length > 0) {
+        await updatePlanSoldAndPending(printingIds, "PrintingPlan");
+      }
+      if (lacquerIds.length > 0) {
+        await updatePlanSoldAndPending(lacquerIds, "LacquerPlan");
+      }
+    }
+
     res.status(201).json({
       success: true,
       message: "Delivery Challan created successfully",
@@ -932,6 +954,27 @@ exports.updateChallan = async (req, res) => {
     await updated.populate("shippedToAddressId");
     await syncChallanToDispatch(updated);
 
+    // Update plan row sold and pending quantities
+    const planIds = (updated.items || [])
+      .map((item) => item.planId)
+      .filter((id) => id);
+    if (planIds.length > 0) {
+      const planTypes = new Map();
+      for (const item of updated.items || []) {
+        if (item.planId && item.planType) {
+          planTypes.set(String(item.planId), item.planType);
+        }
+      }
+      const printingIds = planIds.filter((id) => planTypes.get(String(id)) !== "LacquerPlan");
+      const lacquerIds = planIds.filter((id) => planTypes.get(String(id)) === "LacquerPlan");
+      if (printingIds.length > 0) {
+        await updatePlanSoldAndPending(printingIds, "PrintingPlan");
+      }
+      if (lacquerIds.length > 0) {
+        await updatePlanSoldAndPending(lacquerIds, "LacquerPlan");
+      }
+    }
+
     res.json({
       success: true,
       message: "Delivery Challan updated successfully",
@@ -1040,6 +1083,12 @@ exports.downloadChallanPdf = async (req, res) => {
 // ✅ DELETE CHALLAN
 exports.deleteChallan = async (req, res) => {
   try {
+    // Get the challan before deleting to retrieve plan IDs
+    const challan = await DeliveryChallan.findById(req.params.id).select("items");
+    if (!challan) {
+      return res.status(404).json({ success: false, message: "Delivery Challan not found" });
+    }
+
     const deleted = await DeliveryChallan.findByIdAndUpdate(
       req.params.id,
       { isDeleted: true },
@@ -1051,6 +1100,27 @@ exports.deleteChallan = async (req, res) => {
     }
 
     await deleteChallanDispatch(req.params.id);
+
+    // Update plan row sold and pending quantities after deletion
+    const planIds = (challan.items || [])
+      .map((item) => item.planId)
+      .filter((id) => id);
+    if (planIds.length > 0) {
+      const planTypes = new Map();
+      for (const item of challan.items || []) {
+        if (item.planId && item.planType) {
+          planTypes.set(String(item.planId), item.planType);
+        }
+      }
+      const printingIds = planIds.filter((id) => planTypes.get(String(id)) !== "LacquerPlan");
+      const lacquerIds = planIds.filter((id) => planTypes.get(String(id)) === "LacquerPlan");
+      if (printingIds.length > 0) {
+        await updatePlanSoldAndPending(printingIds, "PrintingPlan");
+      }
+      if (lacquerIds.length > 0) {
+        await updatePlanSoldAndPending(lacquerIds, "LacquerPlan");
+      }
+    }
 
     res.json({ success: true, message: "Delivery Challan deleted successfully" });
   } catch (err) {

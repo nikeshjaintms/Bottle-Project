@@ -58,8 +58,9 @@ const linkImportedPrintingPlan = async plan => {
 
     const { candidate: lacquerPlan, hasValidProcess } = matchingCandidates[0];
     
-    // Auto-correct parent's process field if not set properly for printing
-    if (!hasValidProcess && lacquerPlan.process !== "P") {
+    // Auto-correct parent's process field only if null/undefined
+    // Preserve existing valid processes like "C+P" or "C+F"
+    if (!hasValidProcess && !lacquerPlan.process) {
         lacquerPlan.process = "P";
         await lacquerPlan.save();
     }

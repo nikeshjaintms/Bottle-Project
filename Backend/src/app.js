@@ -33,6 +33,44 @@ app.use(express.json({ limit: "50mb" }));
 app.use(express.urlencoded({ limit: "50mb", extended: true }));
 const { initRequestCache } = require('./middleware/cache.middleware');
 app.use(initRequestCache);
+const { invalidateMasterCache, invalidateStockCache } = require('./utils/erpCache');
+const { invalidateAllPaginationMeta } = require('./utils/paginationMeta');
+app.use((req, res, next) => {
+  if (req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS') {
+    res.on('finish', () => {
+      if (res.statusCode >= 200 && res.statusCode < 400) {
+        const p = req.originalUrl || req.path || '';
+        if (p.startsWith('/api/bottle-per-box')) invalidateMasterCache(['bottlePerBox:all', 'bottlePerBox:index', 'bottleConnections:all', 'bottleGroups:all']);
+        else if (p.startsWith('/api/bottle-connections')) invalidateMasterCache('bottleConnections:all');
+        else if (p.startsWith('/api/bottle-group')) invalidateMasterCache('bottleGroups:all');
+        else if (p.startsWith('/api/company')) invalidateMasterCache(['companies:all', 'companies:full']);
+        else if (p.startsWith('/api/brand')) invalidateMasterCache('brands:all');
+        else if (p.startsWith('/api/variant')) invalidateMasterCache('variants:all');
+      if (
+        p.startsWith('/api/bottle-per-box') || p.startsWith('/api/bottle-connections') || p.startsWith('/api/bottle-group') || p.startsWith('/api/company') || p.startsWith('/api/brand') || p.startsWith('/api/variant')
+      ) {
+        invalidateAllPaginationMeta().catch(() => {});
+      }
+        else if (
+          p.startsWith('/api/incoming') ||
+          p.startsWith('/api/shreno-incoming') ||
+          p.startsWith('/api/lacquer-plan') ||
+          p.startsWith('/api/printing-plan') ||
+          p.startsWith('/api/production') ||
+          p.startsWith('/api/coating-production') ||
+          p.startsWith('/api/ready-to-dispatch') ||
+          p.startsWith('/api/dispatch') ||
+          p.startsWith('/api/delivery-challan') ||
+          p.startsWith('/api/bottle-group') ||
+          p.startsWith('/api/variant')
+        ) {
+          invalidateStockCache();
+        }
+      }
+    });
+  }
+  next();
+});
 const compression = require("compression");
 app.use(compression());
 
@@ -80,6 +118,7 @@ app.use("/api/delivery-challan", require("./routes/deliveryChallan.routes"));
 app.use("/api/delivery-challans", require("./routes/deliveryChallan.routes"));
 app.use("/api/ready-to-dispatch", require("./routes/readyToDispatch.routes"));
 app.use("/api/summary", require("./routes/summary.routes"));
+app.use("/api/shayona-use", require("./routes/shayonaUse.routes"));
 app.use("/api/financial-years", require("./routes/financialYear.routes"));
 
 // Added testing routes for the browser

@@ -62,6 +62,10 @@ const incomingSchema = new mongoose.Schema(
           type: Number,
           required: true,
           default: 0,
+        },
+        isWashing: {
+          type: Boolean,
+          default: false,
         }
       }
     ],
@@ -91,6 +95,11 @@ const incomingSchema = new mongoose.Schema(
       type: String,
       default: null,
     },
+    remark: {
+      type: String,
+      default: "",
+      trim: true,
+    },
   },
   { timestamps: true }
 );
@@ -102,5 +111,6 @@ incomingSchema.index({ billToId: 1, isDeleted: 1, isImported: 1, documentDate: -
 incomingSchema.index({ 'items.bottleId': 1, isDeleted: 1, isImported: 1 });
 incomingSchema.index({ billToId: 1, createdAt: -1 });
 incomingSchema.index({ deliveryNumber: 1, isDeleted: 1 });
+incomingSchema.index({ billToId: 1, isDeleted: 1, documentDate: 1, createdAt: 1, _id: 1 });
 
 module.exports = mongoose.model("Incoming", incomingSchema);

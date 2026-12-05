@@ -158,6 +158,32 @@ export default function LacquerPlan() {
   const [toDate, setToDate] = useState(savedState?.toDate || '');
   const [search, setSearch] = useState(savedState?.search || '');
   const [selectedCompanyId, setSelectedCompanyId] = useState(savedState?.selectedCompanyId || '');
+  const [dateCompanies, setDateCompanies] = useState([]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const params = {
+      date: (!fromDate && !toDate) ? selectedDate : '',
+      fromDate,
+      toDate
+    };
+    API.get('/lacquer-plan/companies', { params, signal: controller.signal })
+      .then((res) => {
+        if (controller.signal.aborted) return;
+        const list = Array.isArray(res.data?.data) ? res.data.data : [];
+        setDateCompanies(list);
+        setSelectedCompanyId((prev) => {
+          if (list.length === 0) return '';
+          if (prev && list.some((c) => String(c._id) === String(prev))) return prev;
+          return String(list[0]._id);
+        });
+      })
+      .catch((err) => {
+        if (err?.name === 'CanceledError' || err?.code === 'ERR_CANCELED') return;
+        setDateCompanies([]);
+      });
+    return () => controller.abort();
+  }, [selectedDate, fromDate, toDate]);
   const [selectedBrandId, setSelectedBrandId] = useState(savedState?.selectedBrandId || '');
 
   const [importing, setImporting] = useState(false);
@@ -262,6 +288,14 @@ export default function LacquerPlan() {
   // Initial load on mount (skip while on a child route like /add, /edit/:id, /view/:id)
   useEffect(() => {
     if (isChildRoute) return;
+    if (location.state?.refreshPlanMaster) {
+      hasLoadedOnceRef.current = true;
+      lastLoadedAtRef.current = Date.now();
+      infiniteScroll.refreshInBackground(Math.max(infiniteScroll.items.length, 10));
+      clearSavedLacquerListState();
+      navigate(`${location.pathname}${location.search}`, { replace: true, state: null });
+      return;
+    }
     if (savedState && Array.isArray(savedState.items) && savedState.items.length > 0) {
       hasLoadedOnceRef.current = true;
       const restoreScroll = () => {
@@ -389,16 +423,14 @@ export default function LacquerPlan() {
   };
 
   const companySelectOptions = useMemo(() => {
-    const list = allCompaniesList.length > 0 ? allCompaniesList : (companies || []);
-    const sorted = [...list].sort((a, b) =>
-      (a.name || '').localeCompare(b.name || '', undefined, { numeric: true, sensitivity: 'base' })
-    );
+    if (dateCompanies.length === 0) {
+      return [{ value: '', label: 'All Companies' }];
+    }
     return [
       { value: '', label: 'All Companies' },
-      ...sorted.map(c => ({ value: c._id, label: c.name })),
-      { value: 'UNASSIGNED', label: 'UNASSIGNED' }
+      ...dateCompanies.map(c => ({ value: c._id, label: c.name }))
     ];
-  }, [allCompaniesList, companies]);
+  }, [dateCompanies]);
 
   const activeCompanySummaries = useMemo(() => {
     const map = new Map();
@@ -529,6 +561,11 @@ export default function LacquerPlan() {
   };
 
   const handleImportPrevious = async () => {
+    const formatImportDate = value => {
+      const [year, month, day] = String(value || '').slice(0, 10).split('-');
+      return year && month && day ? `${day}-${month}-${year}` : String(value || '');
+    };
+
     try {
       const defaultPrevDate = new Date(selectedDate);
       defaultPrevDate.setDate(defaultPrevDate.getDate() - 1);
@@ -563,22 +600,49 @@ export default function LacquerPlan() {
       }
 
       const sourceDate = result.value;
+      const importScope = selectedCompanyId ? { companyId: selectedCompanyId } : {};
 
       setImporting(true);
-      const res = await API.post('/lacquer-plan/import-previous', { targetDate: selectedDate, sourceDate });
-      if (res.data.success) {
-        if (res.data.requiresConfirmation) {
+      let response = await API.post('/lacquer-plan/import-previous', { targetDate: selectedDate, sourceDate, ...importScope });
+      let effectiveSourceDate = response.data.sourceDate || sourceDate;
+      if (response.data.requiresSourceDateConfirmation) {
+        setImporting(false);
+        const effectiveSourceDateLabel = response.data.sourceDateLabel || formatImportDate(effectiveSourceDate);
+        const sourceDateConfirmation = await Swal.fire({
+          title: 'Import Earlier Plan?',
+          text: `Plans from ${effectiveSourceDateLabel} will be imported into ${formatImportDate(selectedDate)}.`,
+          icon: 'question',
+          showCancelButton: true,
+          confirmButtonText: 'Import This Plan',
+          cancelButtonText: 'Cancel'
+        });
+        if (!sourceDateConfirmation.isConfirmed) return;
+
+        setImporting(true);
+        response = await API.post('/lacquer-plan/import-previous', {
+          targetDate: selectedDate,
+          sourceDate: effectiveSourceDate,
+          ...importScope
+        });
+        effectiveSourceDate = response.data.sourceDate || effectiveSourceDate;
+      }
+
+      if (response.data.success) {
+        const effectiveSourceDateLabel = response.data.sourceDateLabel || formatImportDate(effectiveSourceDate);
+        if (response.data.requiresConfirmation) {
           setImporting(false);
-          const isExisting = res.data.hasExistingImport;
+          const isExisting = response.data.hasExistingImport;
           const choice = await Swal.fire({
             title: isExisting ? 'Previous Plan Already Imported' : 'Previous Plan Modified',
             html: isExisting
               ? `
-                <p class="text-muted mb-2">This date already has imports from <strong>${sourceDate}</strong>.</p>
+                <p class="text-muted mb-2">Plans from <strong>${effectiveSourceDateLabel}</strong> will be imported.</p>
+                <p class="text-muted mb-2">This date already has imports from <strong>${effectiveSourceDateLabel}</strong>.</p>
                 <p class="mb-0 fw-bold">How would you like to proceed?</p>
               `
               : `
-                <p class="text-muted mb-2">The source plan for <strong>${sourceDate}</strong> has <strong>${res.data.editedCount || 'several'}</strong> entry(s) that were manually edited after import.</p>
+                <p class="text-muted mb-2">Plans from <strong>${effectiveSourceDateLabel}</strong> will be imported.</p>
+                <p class="text-muted mb-2">The source plan has <strong>${response.data.editedCount || 'several'}</strong> entry(s) that were manually edited after import.</p>
                 <p class="mb-0 fw-bold">How would you like to carry forward this plan?</p>
               `,
             icon: isExisting ? 'question' : 'warning',
@@ -599,19 +663,20 @@ export default function LacquerPlan() {
           setImporting(true);
           const finalRes = await API.post('/lacquer-plan/import-previous', {
             targetDate: selectedDate,
-            sourceDate,
-            importMode
+            sourceDate: effectiveSourceDate,
+            importMode,
+            ...importScope
           });
 
           if (finalRes.data.success) {
             fetchPlans();
             const summaryMsg = finalRes.data.message || `${finalRes.data.carriedCount || 0} rows carried, ${finalRes.data.completedSentCount || 0} completed rows sent to Ready To Dispatch, ${finalRes.data.notCarriedCount || 0} not carried`;
-            Swal.fire('Import Complete', summaryMsg, 'success');
+            Swal.fire('Import Complete', `Plans from ${finalRes.data.sourceDateLabel || effectiveSourceDateLabel}: ${summaryMsg}`, 'success');
           }
         } else {
           fetchPlans();
-          const summaryMsg = res.data.message || `${res.data.carriedCount || 0} rows carried, ${res.data.completedSentCount || 0} completed rows sent to Ready To Dispatch, ${res.data.notCarriedCount || 0} not carried`;
-          Swal.fire('Import Complete', summaryMsg, 'success');
+          const summaryMsg = response.data.message || `${response.data.carriedCount || 0} rows carried, ${response.data.completedSentCount || 0} completed rows sent to Ready To Dispatch, ${response.data.notCarriedCount || 0} not carried`;
+          Swal.fire('Import Complete', `Plans from ${effectiveSourceDateLabel}: ${summaryMsg}`, 'success');
         }
       }
     } catch (err) {
@@ -734,7 +799,7 @@ export default function LacquerPlan() {
             {showDate && <th className="py-3 text-uppercase fw-bolder text-center" style={{ fontSize: '15px', backgroundColor: 'var(--accent)', color: 'white' }}>{labels.date}</th>}
             <th className="py-3 text-uppercase fw-bolder text-center" style={{ fontSize: '15px', backgroundColor: 'var(--accent)', color: 'white' }}>{labels.bottleName}</th>
             <th className="py-3 text-uppercase fw-bolder text-center" style={{ fontSize: '15px', backgroundColor: 'var(--accent)', color: 'white', minWidth: '220px' }}>{labels.variant}</th>
-            <th className="py-3 text-uppercase fw-bolder text-center" style={{ fontSize: '15px', backgroundColor: 'var(--accent)', color: 'white' }}>{labels.coatingShade}</th>
+            <th className="py-3 text-uppercase fw-bolder text-center" style={{ fontSize: '15px', backgroundColor: 'var(--accent)', color: 'white', minWidth: '150px' }}>{labels.coatingShade}</th>
             <th className="py-3 text-uppercase fw-bolder text-center" style={{ fontSize: '15px', backgroundColor: 'var(--accent)', color: 'white' }}>{labels.brand}</th>
             <th className="py-3 text-uppercase fw-bolder text-center" style={{ fontSize: '15px', backgroundColor: 'var(--accent)', color: 'white' }}>{labels.process}</th>
             <th className="py-3 text-uppercase fw-bolder text-center" style={{ fontSize: '15px', backgroundColor: 'var(--accent)', color: 'white' }}>{labels.plainStock}</th>
@@ -757,6 +822,9 @@ export default function LacquerPlan() {
             const getBlockKey = (p) => p.blockKey || `${p.planDate ? new Date(p.planDate).toISOString().split('T')[0] : ''}__${String(p.canonicalCompanyId || (p.companyId?._id || p.companyId) || p.companyName || 'UNASSIGNED').trim()}__${p.canonicalBottleNormalized || p.plainBottle || p.plainBottleName || p.bottleName || ''}`;
             const getBrandKey = (p) => (p.brandId?._id || p.brandId || p.brandName || '').toString().trim().toLowerCase();
             const getProcessKey = (p) => String(p.process || '').trim().toUpperCase();
+            const displayVariantName = plan.isExcelViewOnly && plan.variantName
+              ? plan.variantName
+              : plan.variantId?.variantName || plan.variantName;
 
             const curBlockKey = getBlockKey(plan);
             const prevPlan = index > 0 ? contiguousPlanList[index - 1] : null;
@@ -846,13 +914,20 @@ export default function LacquerPlan() {
                 {showDate && <td className="py-3 text-center">{new Date(plan.planDate).toLocaleDateString()}</td>}
 
                 {isFirstInPlainBottleCell && (
-                  <td className="py-3 text-center fw-bolder text-dark align-middle" style={{ fontSize: 17, fontWeight: 800 }} rowSpan={plainBottleRowSpan}>{plan.bottleName || '*'}</td>
+                  <td className="py-3 text-center fw-bolder text-dark align-middle" style={{ fontSize: 17, fontWeight: 800 }} rowSpan={plainBottleRowSpan}>
+                    {plan.bottleName || '*'}{plan.bottleNotInMaster && <> <span title="Not in master" className="text-danger fw-bold">*</span></>}
+                  </td>
                 )}
 
                 <td className="py-3 text-center align-middle" style={{ minWidth: '220px' }}>
-                  {(plan.variantId?.variantName || plan.variantName) ? (
+                  {displayVariantName ? (
                     <span className="badge bg-soft-primary text-primary px-3 py-2 variant-badge" style={{ fontSize: 18, fontWeight: 800, display: 'inline-block', whiteSpace: 'nowrap', lineHeight: '1.3' }}>
-                      {plan.variantId?.variantName || plan.variantName}
+                      {displayVariantName}{(plan.variantNotInMaster || plan.variantLinkedToDifferentBottle) && (
+                        <> <span
+                          title={plan.variantLinkedToDifferentBottle ? "Variant is in the master but not linked to this bottle" : "Not in master"}
+                          className="text-danger fw-bold"
+                        >*</span></>
+                      )}
                     </span>
                   ) : '-'}
                 </td>
@@ -864,7 +939,7 @@ export default function LacquerPlan() {
                   </td>
                 )}
                 <td className="py-3 text-center text-accent fw-bolder align-middle" style={{ fontWeight: 800 }}>
-                  {plan.brandId?.name || plan.brandName || '-'}
+                  {plan.displayBrandName || plan.brandId?.name || plan.brandName || '-'}
                 </td>
 
                 {isFirstInProcess && (
@@ -943,18 +1018,18 @@ export default function LacquerPlan() {
                           )}
                         </td>
                       )}
-                      <td className={`py-3 text-center fw-bold ${isRowExceeding ? 'bg-warning text-dark' : ''}`} style={{ cursor: plan.isExcelViewOnly ? 'default' : 'pointer' }} onClick={plan.isExcelViewOnly ? undefined : () => openOrderQtyModal(plan)} title={plan.isExcelViewOnly ? 'Excel-imported value (view only)' : rowTooltip}>
+                      <td className={`py-3 text-center fw-bold ${isRowExceeding ? 'bg-warning text-dark' : ''}`} style={{ cursor: 'pointer' }} onClick={() => openOrderQtyModal(plan)} title={rowTooltip}>
                         {plan.orderQty !== null && plan.orderQty !== undefined ? plan.orderQty : '-'}
                       </td>
                     </>
                   );
                 })()}
-                <td className="py-3 text-center" style={{ cursor: plan.isExcelViewOnly ? 'default' : 'pointer' }} onClick={plan.isExcelViewOnly ? undefined : () => openCoatingQtyModal(plan)} title={plan.isExcelViewOnly ? 'Excel-imported value (view only)' : (plan.usedFromTooltip || "Click to add Coating Completed Qty")}>
-                  <div>{plan.isExcelViewOnly ? (plan.coatingCompletedQty ?? plan.coatedQty ?? '-') : getCoatedQty(plan)}</div>
+                <td className="py-3 text-center" style={{ cursor: 'pointer' }} onClick={() => openCoatingQtyModal(plan)} title={plan.usedFromTooltip || "Click to add Coating Completed Qty"}>
+                  <div>{getCoatedQty(plan)}</div>
                   {Number(plan.coatingRejectedQty) > 0 && (
                     <div className="small text-muted">Rejected: {plan.coatingRejectedQty}</div>
                   )}
-                  {!plan.isExcelViewOnly && (() => {
+                  {(() => {
                     if (!Array.isArray(plan.usedFrom) || plan.usedFrom.length === 0) return null;
                     const splitLine = plan.usedFrom.map(u => `${u.label || u.companyName} ${u.qty}`).join(' · ');
                     return (
@@ -965,10 +1040,10 @@ export default function LacquerPlan() {
                   })()}
                 </td>
                 <td className={`py-3 text-center fw-bold ${plan.balanceToMake <= 0 ? 'text-success' : 'text-danger'}`}>
-                  {plan.balanceToMake !== null && plan.balanceToMake !== undefined ? -Number(plan.balanceToMake) : '-'}
+                  {plan.balanceToMake !== null && plan.balanceToMake !== undefined ? Number(plan.balanceToMake) : '-'}
                   {plan.isClosed || plan.productionStatus === 'CLOSED' ? (
                     <span className="d-block mt-1 badge bg-secondary" style={{ fontSize: 10 }}>CLOSED</span>
-                  ) : !plan.isExcelViewOnly && isPlanRowCompleted(plan) ? (
+                  ) : isPlanRowCompleted(plan) ? (
                     <span className="d-block mt-1 badge bg-success" style={{ fontSize: 10 }}>COMPLETED</span>
                   ) : null}
                 </td>
@@ -1031,11 +1106,13 @@ export default function LacquerPlan() {
                     <Link to={`/lacquer-plan/view/${plan._id}`} className="btn btn-outline-info border-0 rounded-3 shadow-none p-2" title="View">
                       <i className="bi bi-eye fs-4"></i>
                     </Link>
-                    {!plan.isExcelViewOnly && (() => {
+                    {(() => {
                       const currentBrandKey = (plan.brandId?._id || plan.brandId || plan.brandName || '').toString().trim().toLowerCase();
                       const currentProcess = String(plan.process || '').trim().toUpperCase();
                       const bottlePlans = contiguousPlanList.filter(p => {
-                        const sameBlock = plan.blockKey ? p.blockKey === plan.blockKey : p._id === plan._id;
+                        const sameBlock = plan.importGroupId
+                          ? p.importGroupId === plan.importGroupId
+                          : (plan.blockKey ? p.blockKey === plan.blockKey : p._id === plan._id);
                         const sameBrand = ((p.brandId?._id || p.brandId || p.brandName || '').toString().trim().toLowerCase() === currentBrandKey);
                         const sameProcess = (String(p.process || '').trim().toUpperCase() === currentProcess);
                         return sameBlock && sameBrand && sameProcess;
@@ -1045,6 +1122,39 @@ export default function LacquerPlan() {
                         <Link
                           to={editUrl}
                           state={{ groupVariantIds: bottlePlans.map(p => p.variantId?._id || p.variantId) }}
+                          onClick={async (e) => {
+                            const bName = (plan.plainBottle || plan.bottleName || '').trim();
+                            if (!bName) return;
+                            e.preventDefault();
+                            if (plan.bottlePerBoxNotInMaster) {
+                              const message = plan.bottleSpecNotInMaster
+                                ? `"${bName}" is missing from the Bottle Per Box master and Bottle Specifications.`
+                                : `"${bName}" exists in Bottle Specifications, but not in the Bottle Per Box master.`;
+                              const result = await Swal.fire({
+                                icon: 'warning',
+                                title: 'Bottle Per Box entry required',
+                                text: `${message} Add a Bottle Per Box configuration to continue.`,
+                                showCancelButton: true,
+                                confirmButtonText: '+ Add Plain Bottle',
+                                cancelButtonText: 'Cancel',
+                              });
+                              if (result.isConfirmed) {
+                                navigate('/bottle-per-box/add', {
+                                  state: {
+                                    prefillName: bName,
+                                    returnTo: `${location.pathname}${location.search}`,
+                                    returnState: { refreshPlanMaster: true },
+                                  },
+                                });
+                              }
+                              return;
+                            }
+                            navigate(editUrl, {
+                              state: {
+                                groupVariantIds: bottlePlans.map(p => p.variantId?._id || p.variantId),
+                              },
+                            });
+                          }}
                           className="btn btn-outline-primary border-0 rounded-3 shadow-none p-2"
                           title="Edit Bottle Plan"
                         >
@@ -1068,11 +1178,9 @@ export default function LacquerPlan() {
                         </button>
                       );
                     })()}
-                    {!plan.isExcelViewOnly && (
-                      <button onClick={() => handleDelete(plan._id)} className="btn btn-outline-danger border-0 rounded-3 shadow-none p-2" title="Delete">
-                        <i className="bi bi-trash fs-4"></i>
-                      </button>
-                    )}
+                    <button onClick={() => handleDelete(plan._id)} className="btn btn-outline-danger border-0 rounded-3 shadow-none p-2" title="Delete">
+                      <i className="bi bi-trash fs-4"></i>
+                    </button>
                   </div>
                 </td>
               </tr>

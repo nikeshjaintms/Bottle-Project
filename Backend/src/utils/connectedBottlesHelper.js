@@ -1,6 +1,13 @@
 const mongoose = require("mongoose");
 const BottleConnection = require("../models/BottleConnection");
 const BottlePerBox = require("../models/BottlePerBox");
+const { getOrLoadMaster } = require("./erpCache");
+
+async function getAllBottleConnectionsCached() {
+  return getOrLoadMaster("bottleConnections:all", async () => {
+    return BottleConnection.find({ isDeleted: false }).populate("bottles").lean();
+  });
+}
 
 function getStockRecompute() {
   return require("./stockRecompute");
@@ -59,7 +66,13 @@ async function getConnectedBottleInfo(companyId, bottleRef, session = null) {
     directConnId = refStr.replace("conn_", "");
   } else if (mongoose.Types.ObjectId.isValid(refStr)) {
     // Check if this ID is directly a BottleConnection ID
-    const isConn = await BottleConnection.findOne({ _id: refStr, isDeleted: false }).populate("bottles").lean();
+    let isConn = null;
+    if (!session) {
+      const allConns = await getAllBottleConnectionsCached();
+      isConn = allConns.find(c => String(c._id) === refStr) || null;
+    } else {
+      isConn = await BottleConnection.findOne({ _id: refStr, isDeleted: false }).populate("bottles").lean();
+    }
     if (isConn) {
       const validBottles = (isConn.bottles || []).filter(b => b && !b.isDeleted);
       const bIds = validBottles.map(b => b._id);
@@ -79,7 +92,13 @@ async function getConnectedBottleInfo(companyId, bottleRef, session = null) {
   }
 
   if (directConnId && mongoose.Types.ObjectId.isValid(directConnId)) {
-    const connDoc = await BottleConnection.findOne({ _id: directConnId, isDeleted: false }).populate("bottles").lean();
+    let connDoc = null;
+    if (!session) {
+      const allConns = await getAllBottleConnectionsCached();
+      connDoc = allConns.find(c => String(c._id) === String(directConnId)) || null;
+    } else {
+      connDoc = await BottleConnection.findOne({ _id: directConnId, isDeleted: false }).populate("bottles").lean();
+    }
     if (connDoc) {
       const validBottles = (connDoc.bottles || []).filter(b => b && !b.isDeleted);
       const bIds = validBottles.map(b => b._id);
@@ -142,7 +161,15 @@ async function getConnectedBottleInfo(companyId, bottleRef, session = null) {
     if (!cName && cIdObj) {
       try {
         const Company = mongoose.model("Company");
-        const compDoc = await Company.findById(cIdObj).lean();
+        let compDoc = null;
+        if (!session) {
+          const allComps = await getOrLoadMaster("companies:all", () =>
+            require("../models/Company").find({ isDeleted: { $ne: true } }).select("_id name").lean()
+          );
+          compDoc = allComps.find(c => String(c._id) === String(cIdObj)) || null;
+        } else {
+          compDoc = await Company.findById(cIdObj).lean();
+        }
         if (compDoc) {
           cName = compDoc.name;
         }
@@ -168,25 +195,47 @@ async function getConnectedBottleInfo(companyId, bottleRef, session = null) {
     }
 
     if (companyConditions.length > 0) {
-      connection = await BottleConnection.findOne({
-        bottles: bp._id,
-        isDeleted: false,
-        $or: companyConditions
-      }).populate("bottles").lean();
+      if (!session) {
+        const allConns = await getAllBottleConnectionsCached();
+        const bpIdStr = String(bp._id);
+        const cNameLower = cName ? cName.toLowerCase() : "";
+        connection = allConns.find(c =>
+          (c.bottles || []).some(b => String(b._id || b) === bpIdStr) &&
+          (
+            (cIdStr && (String(c.companyId || "") === cIdStr || String(c.company || "") === cIdStr)) ||
+            (cNameLower && (String(c.company || "").toLowerCase() === cNameLower || String(c.companyName || "").toLowerCase() === cNameLower))
+          )
+        ) || null;
+      } else {
+        connection = await BottleConnection.findOne({
+          bottles: bp._id,
+          isDeleted: false,
+          $or: companyConditions
+        }).populate("bottles").lean();
+      }
     }
   }
 
   // If no company-specific connection found, check for global connection (no company)
   if (!connection) {
-    connection = await BottleConnection.findOne({
-      bottles: bp._id,
-      isDeleted: false,
-      $and: [
-        { $or: [{ companyId: null }, { companyId: { $exists: false } }] },
-        { $or: [{ company: null }, { company: { $exists: false } }, { company: "" }] },
-        { $or: [{ companyName: null }, { companyName: { $exists: false } }, { companyName: "" }] }
-      ]
-    }).populate("bottles").lean();
+    if (!session) {
+      const allConns = await getAllBottleConnectionsCached();
+      const bpIdStr = String(bp._id);
+      connection = allConns.find(c =>
+        (c.bottles || []).some(b => String(b._id || b) === bpIdStr) &&
+        !c.companyId && !c.company && !c.companyName
+      ) || null;
+    } else {
+      connection = await BottleConnection.findOne({
+        bottles: bp._id,
+        isDeleted: false,
+        $and: [
+          { $or: [{ companyId: null }, { companyId: { $exists: false } }] },
+          { $or: [{ company: null }, { company: { $exists: false } }, { company: "" }] },
+          { $or: [{ companyName: null }, { companyName: { $exists: false } }, { companyName: "" }] }
+        ]
+      }).populate("bottles").lean();
+    }
   }
 
   if (connection && Array.isArray(connection.bottles) && connection.bottles.length > 0) {

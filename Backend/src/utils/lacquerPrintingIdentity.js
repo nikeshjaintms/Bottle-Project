@@ -59,11 +59,26 @@ const resolveVariantIds = async (plan, session = null) => {
   }).select("_id"), session).lean();
   if (specs.length === 0) return [];
 
-  const variants = await queryInSession(Variant.find({
-    bottleSpecId: { $in: specs.map(spec => spec._id) },
-    isDeleted: { $ne: true },
-    variantName: { $in: names.map(name => new RegExp(`^\\s*${escapeRegex(name)}\\s*$`, "i")) }
-  }).select("_id"), session).lean();
+  let variants;
+  if (!session) {
+    const { getOrLoadMaster } = require("./erpCache");
+    const allVariants = await getOrLoadMaster("variants:all", () =>
+      Variant.find({ isDeleted: { $ne: true } }).select("variantName bottleSpecId").lean()
+    );
+    const specSet = new Set(specs.map(s => String(s._id)));
+    const nameSet = new Set(names.map(n => n.trim().toLowerCase()));
+    variants = allVariants.filter(v =>
+      v.bottleSpecId &&
+      specSet.has(String(v.bottleSpecId)) &&
+      nameSet.has(String(v.variantName || "").trim().toLowerCase())
+    );
+  } else {
+    variants = await queryInSession(Variant.find({
+      bottleSpecId: { $in: specs.map(spec => spec._id) },
+      isDeleted: { $ne: true },
+      variantName: { $in: names.map(name => new RegExp(`^\\s*${escapeRegex(name)}\\s*$`, "i")) }
+    }).select("_id"), session).lean();
+  }
   return [...new Set(variants.map(variant => normalizeLacquerPrintingId(variant._id)))].sort();
 };
 
@@ -93,12 +108,22 @@ const buildLacquerPrintingIdentity = async (plan, session = null) => {
     plan.printingVariant
   ].map(normalizeLacquerPrintingText).find(Boolean) || "";
   const variantIds = variantName ? [] : await resolveVariantIds(plan, session);
-  const variantDocs = variantIds.length > 0
-    ? await queryInSession(Variant.find({
-      _id: { $in: variantIds },
-      isDeleted: { $ne: true }
-    }).select("variantName"), session).lean()
-    : [];
+  let variantDocs = [];
+  if (variantIds.length > 0) {
+    if (!session) {
+      const { getOrLoadMaster } = require("./erpCache");
+      const allVariants = await getOrLoadMaster("variants:all", () =>
+        Variant.find({ isDeleted: { $ne: true } }).select("variantName bottleSpecId").lean()
+      );
+      const idSet = new Set(variantIds.map(id => String(id)));
+      variantDocs = allVariants.filter(v => idSet.has(String(v._id)));
+    } else {
+      variantDocs = await queryInSession(Variant.find({
+        _id: { $in: variantIds },
+        isDeleted: { $ne: true }
+      }).select("variantName"), session).lean();
+    }
+  }
   const canonicalVariantNames = [...new Set(
     variantDocs.map(variant => normalizeLacquerPrintingText(variant.variantName)).filter(Boolean)
   )].sort();

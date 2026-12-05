@@ -92,34 +92,45 @@ export const useLacquerPlanInfiniteScroll = (filters, initialSavedState = null) 
           params.cursor = pageCursor;
         }
 
-        const abortController = abortControllerRef.current;
-
-        // 20-second timeout for fetch
-        const timeoutHandle = setTimeout(() => {
-          if (abortController) {
-            abortController.abort();
-          }
-        }, 20000);
-
-        const res = await API.get('/lacquer-plan/paginated', {
-          params,
-          signal: abortController?.signal
-        });
-
-        clearTimeout(timeoutHandle);
-
-        // Check for stale response
-        if (requestId !== requestIdRef.current) {
+        const parentController = abortControllerRef.current;
+        const pageController = new AbortController();
+        if (parentController?.signal?.aborted) {
           return resolve(null);
         }
+        const onParentAbort = () => pageController.abort();
+        parentController?.signal?.addEventListener('abort', onParentAbort, { once: true });
 
-        resolve({
-          items: res.data?.data?.items || [],
-          nextCursor: res.data?.data?.nextCursor || null,
-          hasMore: res.data?.data?.hasMore || false
-        });
+        let timedOut = false;
+        const timeoutHandle = setTimeout(() => {
+          timedOut = true;
+          pageController.abort();
+        }, 60000);
+
+        try {
+          const res = await API.get('/lacquer-plan/paginated', {
+            params,
+            signal: pageController.signal
+          });
+
+          // Check for stale response
+          if (requestId !== requestIdRef.current) {
+            return resolve(null);
+          }
+
+          resolve({
+            items: res.data?.data?.items || [],
+            nextCursor: res.data?.data?.nextCursor || null,
+            hasMore: res.data?.data?.hasMore || false
+          });
+        } finally {
+          clearTimeout(timeoutHandle);
+          parentController?.signal?.removeEventListener('abort', onParentAbort);
+        }
       } catch (err) {
         if (err.name === 'AbortError' || err.name === 'CanceledError' || err.code === 'ERR_CANCELED' || err.message === 'canceled') {
+          if (typeof timedOut !== 'undefined' && timedOut) {
+            return reject(new Error('Request timed out. Please retry.'));
+          }
           return resolve(null);
         }
         reject(err);
@@ -197,9 +208,14 @@ export const useLacquerPlanInfiniteScroll = (filters, initialSavedState = null) 
         setCursor(pageData.nextCursor);
         setHasMore(pageData.hasMore);
         setStatus('idle');
+      } else if (requestId === requestIdRef.current) {
+        setStatus('idle');
       }
     } catch (err) {
       if (err.name === 'AbortError' || err.name === 'CanceledError' || err.code === 'ERR_CANCELED' || err.message === 'canceled') {
+        if (requestId === requestIdRef.current) {
+          setStatus('idle');
+        }
         return;
       }
       if (requestId === requestIdRef.current) {

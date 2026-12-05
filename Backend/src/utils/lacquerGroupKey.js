@@ -23,16 +23,8 @@ function formatPlanDate(date) {
 async function resolveCanonicalPlainBottle(rawBottleName, companyId = null) {
   if (!rawBottleName) return '';
   const trimmed = String(rawBottleName).trim();
-  const BottlePerBox = require('../models/BottlePerBox');
-
-  const bp = await BottlePerBox.findOne({
-    $or: [
-      { bottleName: { $regex: new RegExp('^' + trimmed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$', 'i') } },
-      { plainBottleName: { $regex: new RegExp('^' + trimmed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$', 'i') } },
-      { bottleNames: { $regex: new RegExp('^' + trimmed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$', 'i') } }
-    ],
-    isDeleted: false
-  }).lean();
+  const { resolveBottlePerBoxDoc } = require('./stockRecompute');
+  const bp = await resolveBottlePerBoxDoc(trimmed);
 
   if (bp) {
     return normalizeBottleName(bp.plainBottleName || bp.bottleName);

@@ -413,10 +413,10 @@ const parseDispatchSheet = (worksheet, sheetName, bottles, rawBottles = null) =>
   const markerText = getLowText(getCell(worksheet, markerRow, markerCol));
   const isShrenoDispatch = markerText.includes('shreno');
 
-  // Find header columns in the 2 rows below marker
+  // Find header columns in the 2 rows below marker (supports both 1-row and 2-row merged headers like TPP)
   const columns = {};
   let headerRow = markerRow + 1;
-  for (let r = markerRow + 1; r <= markerRow + 2; r++) {
+  for (let r = markerRow + 1; r <= Math.min(markerRow + 2, maxRow); r++) {
     let rowCols = 0;
     for (let c = markerCol; c <= maxCol; c++) {
       const text = getLowText(getCell(worksheet, r, c));
@@ -435,9 +435,8 @@ const parseDispatchSheet = (worksheet, sheetName, bottles, rawBottles = null) =>
       else if (/^dispatch\s*qty$|^total$/.test(text) && columns.total === undefined) { columns.total = c; rowCols++; }
       else if (/^remark/.test(text) && columns.remarks === undefined) { columns.remarks = c; rowCols++; }
     }
-    if (rowCols >= 3) {
+    if (rowCols > 0) {
       headerRow = r;
-      break;
     }
   }
   const usesProductNameCol = columns.productName !== undefined && columns.coating === undefined && columns.printing === undefined;

@@ -6,6 +6,7 @@ const Variant = require("../models/Variant");
 const PrintingType = require("../models/PrintingType");
 const mongoose = require("mongoose");
 const { computePlainBottleKeys, updatePlainBottleKeysAtomic, normalizeBottleName } = require("../utils/computePlainBottleKeys");
+const { updatePlanSoldAndPending } = require("../utils/planChallanSync");
 
 exports.getBottleOptions = async (req, res) => {
   try {
@@ -601,6 +602,32 @@ exports.createDispatch = async (req, res) => {
       message: "Dispatch created successfully",
       dispatch
     });
+
+    // Update plan row sold and pending quantities asynchronously
+    const planIds = (validatedItems || [])
+      .filter(item => item.planId)
+      .map(item => item.planId);
+    if (planIds.length > 0) {
+      try {
+        const planTypes = new Map();
+        for (const item of validatedItems || []) {
+          if (item.planId && item.planType) {
+            planTypes.set(String(item.planId), item.planType);
+          }
+        }
+        const printingIds = planIds.filter((id) => planTypes.get(String(id)) !== "LacquerPlan");
+        const lacquerIds = planIds.filter((id) => planTypes.get(String(id)) === "LacquerPlan");
+        if (printingIds.length > 0) {
+          await updatePlanSoldAndPending(printingIds, "PrintingPlan");
+        }
+        if (lacquerIds.length > 0) {
+          await updatePlanSoldAndPending(lacquerIds, "LacquerPlan");
+        }
+      } catch (err) {
+        console.error("Failed to update plan sold/pending:", err.message);
+        // Don't throw - the dispatch was already created successfully
+      }
+    }
   } catch (err) {
     res.status(500).json({ message: err.message });
   }
@@ -714,6 +741,32 @@ exports.updateDispatch = async (req, res) => {
       message: "Dispatch updated successfully",
       dispatch
     });
+
+    // Update plan row sold and pending quantities asynchronously
+    const planIds = (dispatch.items || [])
+      .filter(item => item.planId)
+      .map(item => item.planId);
+    if (planIds.length > 0) {
+      try {
+        const planTypes = new Map();
+        for (const item of dispatch.items || []) {
+          if (item.planId && item.planType) {
+            planTypes.set(String(item.planId), item.planType);
+          }
+        }
+        const printingIds = planIds.filter((id) => planTypes.get(String(id)) !== "LacquerPlan");
+        const lacquerIds = planIds.filter((id) => planTypes.get(String(id)) === "LacquerPlan");
+        if (printingIds.length > 0) {
+          await updatePlanSoldAndPending(printingIds, "PrintingPlan");
+        }
+        if (lacquerIds.length > 0) {
+          await updatePlanSoldAndPending(lacquerIds, "LacquerPlan");
+        }
+      } catch (err) {
+        console.error("Failed to update plan sold/pending:", err.message);
+        // Don't throw - the dispatch was already updated successfully
+      }
+    }
   } catch (err) {
     res.status(500).json({ message: err.message });
   }
@@ -761,10 +814,38 @@ exports.deleteDispatch = async (req, res) => {
       return res.status(404).json({ message: "Dispatch not found" });
     }
 
+    // Store plan IDs before marking dispatch as deleted
+    const planIds = (dispatch.items || [])
+      .filter(item => item.planId)
+      .map(item => item.planId);
+
     dispatch.isDeleted = true;
     await dispatch.save();
 
     res.json({ message: "Dispatch deleted successfully" });
+
+    // Update plan row sold and pending quantities asynchronously
+    if (planIds.length > 0) {
+      try {
+        const planTypes = new Map();
+        for (const item of dispatch.items || []) {
+          if (item.planId && item.planType) {
+            planTypes.set(String(item.planId), item.planType);
+          }
+        }
+        const printingIds = planIds.filter((id) => planTypes.get(String(id)) !== "LacquerPlan");
+        const lacquerIds = planIds.filter((id) => planTypes.get(String(id)) === "LacquerPlan");
+        if (printingIds.length > 0) {
+          await updatePlanSoldAndPending(printingIds, "PrintingPlan");
+        }
+        if (lacquerIds.length > 0) {
+          await updatePlanSoldAndPending(lacquerIds, "LacquerPlan");
+        }
+      } catch (err) {
+        console.error("Failed to update plan sold/pending:", err.message);
+        // Don't throw - the dispatch was already deleted successfully
+      }
+    }
   } catch (err) {
     res.status(500).json({ message: err.message });
   }

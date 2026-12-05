@@ -10,15 +10,16 @@ import CoatingShadeSelect from '../../components/CoatingShadeSelect';
 
 export default function AddVariant() {
   const navigate = useNavigate();
+  const location = useLocation();
   const dispatch = useDispatch();
   const { bottleSpecs } = useSelector((state) => state.bottleSpecs);
   const { loading, variants } = useSelector((state) => state.variants);
 
   const [formData, setFormData] = useState({
-    variantName: '',
+    variantName: location.state?.variantName || '',
     variantSize: '',
     materialCode: '',
-    coatingShade: '',
+    coatingShade: location.state?.coatingShade || '',
     status: 'active',
     bottleSpecId: '',
     image: null,
@@ -103,20 +104,31 @@ export default function AddVariant() {
     if (errors[name]) setErrors(prev => ({ ...prev, [name]: '' }));
   };
 
-  const location = useLocation();
 
   useEffect(() => {
     dispatch(fetchBottleSpecs({ pagination: 'false', type: 'all' }));
     dispatch(fetchVariants({ pagination: 'false' }));
+  }, [dispatch]);
+
+  useEffect(() => {
     if (location.state) {
-      setFormData(prev => ({ 
-        ...prev, 
-        bottleSpecId: location.state.autoSelectSpecId || prev.bottleSpecId,
-        coatingShade: location.state.autoSelectCoatingShade || prev.coatingShade,
-        variantName: location.state.autoSelectVariantName || prev.variantName
+      setFormData(prev => ({
+        ...prev,
+        bottleSpecId: location.state.autoSelectSpecId || location.state.bottleSpecId || prev.bottleSpecId,
+        coatingShade: location.state.autoSelectCoatingShade || location.state.coatingShade || prev.coatingShade,
+        variantName: location.state.autoSelectVariantName || location.state.variantName || prev.variantName
       }));
     }
-  }, [dispatch, location.state]);
+  }, [location.state]);
+
+  useEffect(() => {
+    const specId = String(location.state?.autoSelectSpecId || location.state?.bottleSpecId || '');
+    if (!specId || bottleSpecs.length === 0) return;
+    const matchingSpec = bottleSpecs.find(spec => String(spec._id) === specId);
+    if (matchingSpec) {
+      setFormData(prev => ({ ...prev, bottleSpecId: String(matchingSpec._id) }));
+    }
+  }, [bottleSpecs, location.state]);
 
   const handleSubmit = (e) => {
     e.preventDefault();
@@ -151,6 +163,7 @@ export default function AddVariant() {
 
     dispatch(createVariant(submitData)).then((res) => {
       if (!res.error) {
+        const createdVariant = res.payload?.data || res.payload || {};
         Swal.fire('Success!', `Variant "${formData.variantName}" added!`, 'success');
         if (location.state?.returnTo) {
           navigate(location.state.returnTo, {
@@ -162,7 +175,7 @@ export default function AddVariant() {
                 coatingShade: formData.coatingShade || location.state.savedFormData?.coatingShade || ''
               },
               coatingShade: formData.coatingShade || '',
-              newVariantId: res.payload._id || res.payload?.data?._id,
+              newVariantId: createdVariant._id || createdVariant.id || '',
               newVariantName: formData.variantName || ''
             }
           });
@@ -185,7 +198,7 @@ export default function AddVariant() {
     });
   };
 
-  const selectedSpec = bottleSpecs.find(s => s._id === formData.bottleSpecId);
+  const selectedSpec = bottleSpecs.find(s => String(s._id) === String(formData.bottleSpecId));
   const selectableBottleSpecs = bottleSpecs
     .filter(s =>
       (s.isPrinting === true || s.isCoating !== true || s._id === location.state?.autoSelectSpecId) &&

@@ -674,6 +674,9 @@ exports.deleteIncoming = async (req, res) => {
     const incoming = await Incoming.findById(req.params.id);
     if (!incoming) return res.status(404).json({ message: "Record not found" });
     if (incoming.isDeleted) return res.status(400).json({ message: "Record already deleted" });
+    if (incoming.source === "shayona_use") {
+      return res.status(400).json({ message: "This Incoming was created from Shayona use. Edit or delete it from the source company's Summary page." });
+    }
     
     incoming.isDeleted = true;
     await incoming.save();

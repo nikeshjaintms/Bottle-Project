@@ -2254,3 +2254,56 @@ body {
     border: 1px solid transparent !important;
   }
 }
+
+.lacquer-plan-page,
+.printing-plan-page,
+.lacquer-plan-import-modal,
+.printing-plan-import-modal,
+.incoming-module-page,
+.dispatch-module-page,
+.summary-container,
+.lacquer-plan-page *,
+.printing-plan-page *,
+.lacquer-plan-import-modal *,
+.printing-plan-import-modal *,
+.incoming-module-page *,
+.dispatch-module-page *,
+.summary-container * {
+  font-family: "Times New Roman", Times, serif;
+  font-weight: 900 !important;
+}
+
+.lacquer-plan-page,
+.printing-plan-page,
+.lacquer-plan-import-modal,
+.printing-plan-import-modal,
+.incoming-module-page,
+.dispatch-module-page,
+.summary-container,
+.lacquer-plan-page table td,
+.lacquer-plan-page table th,
+.printing-plan-page table td,
+.printing-plan-page table th,
+.incoming-module-page table td,
+.incoming-module-page table th,
+.dispatch-module-page table td,
+.dispatch-module-page table th,
+.summary-container table td,
+.summary-container table th,
+.lacquer-plan-page .form-control,
+.lacquer-plan-page .form-select,
+.lacquer-plan-page .btn,
+.printing-plan-page .form-control,
+.printing-plan-page .form-select,
+.printing-plan-page .btn,
+.incoming-module-page .form-control,
+.incoming-module-page .form-select,
+.incoming-module-page .btn,
+.dispatch-module-page .form-control,
+.dispatch-module-page .form-select,
+.dispatch-module-page .btn,
+.summary-container .form-control,
+.summary-container .form-select,
+.summary-container .btn {
+  font-size: 16px !important;
+}

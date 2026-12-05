@@ -164,12 +164,14 @@ export default function AddIncoming() {
   const [imageFile, setImageFile] = useState(null);
   const [cameraSource, setCameraSource] = useState(null);
   const [mode, setMode] = useState('manual');
+  const [isWashing, setIsWashing] = useState(false);
 
   const [items, setItems] = useState([{
     bottleId: '',
     box: '',
     qty: '',
-    totalQty: 0
+    totalQty: 0,
+    isWashing: false
   }]);
   const itemsRef = useRef(items);
   const nextScanRowId = useRef(0);
@@ -319,13 +321,22 @@ export default function AddIncoming() {
   };
 
   const addItemRow = () => {
-    setItems([...items, { bottleId: '', box: '', qty: '', totalQty: 0 }]);
+    setItems([...items, { bottleId: '', box: '', qty: '', totalQty: 0, isWashing: isWashing }]);
   };
 
   const removeItemRow = (index) => {
     if (items.length > 1) {
       setItems(items.filter((_, i) => i !== index));
     }
+  };
+
+  const handleWashingToggle = (newValue) => {
+    setIsWashing(newValue);
+    // Apply washing flag to all current items
+    setItems(items.map(item => ({
+      ...item,
+      isWashing: newValue
+    })));
   };
 
   const handleItemChange = (index, field, value) => {
@@ -920,6 +931,7 @@ export default function AddIncoming() {
     dispatch(createIncoming(payload)).then(res => {
       if (!res.error) {
         const notice = res.payload?.notice || res.data?.notice;
+        setIsWashing(false); // Reset washing toggle after successful save
         if (notice) {
           Swal.fire({
             position: 'center',
@@ -1537,7 +1549,24 @@ export default function AddIncoming() {
           </div>
 
           <div className="d-flex align-items-center justify-content-between mb-3 border-bottom pb-2 mt-4">
-            <h6 className="fw-bold text-primary mb-0">BOTTLE ENTRIES</h6>
+            <div className="d-flex align-items-center gap-3">
+              <h6 className="fw-bold text-primary mb-0">BOTTLE ENTRIES</h6>
+              <div className="d-flex align-items-center gap-2">
+                <label className="form-check-label small fw-bold text-muted mb-0" htmlFor="washingToggle">
+                  Washing
+                </label>
+                <div className="form-check form-switch mb-0">
+                  <input 
+                    className="form-check-input" 
+                    type="checkbox" 
+                    id="washingToggle"
+                    checked={isWashing}
+                    onChange={(e) => handleWashingToggle(e.target.checked)}
+                    style={{cursor: 'pointer'}}
+                  />
+                </div>
+              </div>
+            </div>
           </div>
 
           <div className="table-responsive mb-3 incoming-entry-table">

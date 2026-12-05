@@ -2,6 +2,7 @@ const mongoose = require("mongoose");
 const BottleConnection = require("../models/BottleConnection");
 const BottlePerBox = require("../models/BottlePerBox");
 const { resolveBottlePerBoxDoc } = require("../utils/stockRecompute");
+const { invalidateMasterCache } = require("../utils/erpCache");
 
 /**
  * Helper to validate bottles array and ensure:
@@ -157,6 +158,7 @@ exports.createBottleConnection = async (req, res) => {
     const populated = await BottleConnection.findById(connection._id)
       .populate("bottles", "plainBottleName bottleName bottlePerBox boxWeight bottleNames")
       .lean();
+    invalidateMasterCache("summary_bottle_master_v1");
 
     res.status(201).json({
       success: true,
@@ -193,6 +195,7 @@ exports.updateBottleConnection = async (req, res) => {
     existing.updatedBy = req.user?._id || null;
 
     await existing.save();
+    invalidateMasterCache("summary_bottle_master_v1");
 
     const populated = await BottleConnection.findById(existing._id)
       .populate("bottles", "plainBottleName bottleName bottlePerBox boxWeight bottleNames")
@@ -226,6 +229,7 @@ exports.deleteBottleConnection = async (req, res) => {
     existing.deletedAt = new Date();
     existing.deletedBy = req.user?._id || null;
     await existing.save();
+    invalidateMasterCache("summary_bottle_master_v1");
 
     res.status(200).json({
       success: true,

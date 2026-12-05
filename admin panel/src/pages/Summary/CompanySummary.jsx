@@ -7,6 +7,8 @@ import Swal from 'sweetalert2';
 import api from '../../services/api';
 import { useSummaryLanguage } from '../../hooks/useSummaryLanguage';
 import { compareBottleNames } from '../../utils/printingPlanSort';
+import { formatBottleDisplayName } from '../../utils/bottleNameFormatter';
+import ShayonaUseBox from './ShayonaUseBox';
 
 const sortOldStockFirst = (items) => {
   if (!Array.isArray(items) || items.length === 0) return items || [];
@@ -71,6 +73,13 @@ export default function CompanySummary({ stockPosition = {} }) {
   const [fromDate, setFromDate] = useState('');
   const [toDate, setToDate] = useState('');
   const [searchFilter, setSearchFilter] = useState('');
+  const [debouncedSearchFilter, setDebouncedSearchFilter] = useState('');
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedSearchFilter(searchFilter);
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [searchFilter]);
     const { selectedFY: financialYear, setFinancialYear } = useFinancialYear();
   const [exporting, setExporting] = useState(false);
 
@@ -156,7 +165,9 @@ export default function CompanySummary({ stockPosition = {} }) {
     const fetchStockPositions = async () => {
       setStockPositionLoading(true);
       try {
-        const res = await api.get(`/summary/company/${companyId}/bottle/${selectedBottleId}/stock-positions`);
+        const res = await api.get(`/summary/company/${companyId}/bottle/${selectedBottleId}/stock-positions`, {
+          params: { financialYear: financialYear || undefined }
+        });
         if (isMounted) {
           setLocalStockPosition(res.data?.data?.stock_positions || {});
           setStockPosAsOfDate(res.data?.data?.asOfDate || null);
@@ -175,7 +186,7 @@ export default function CompanySummary({ stockPosition = {} }) {
 
     fetchStockPositions();
     return () => { isMounted = false; };
-  }, [companyId, selectedBottleId]); // Only these two dependencies
+  }, [companyId, selectedBottleId, financialYear]);
 
   const saveStockPosition = async (key, value) => {
     if (!selectedBottleId || selectedBottleId === 'all') {
@@ -328,7 +339,7 @@ export default function CompanySummary({ stockPosition = {} }) {
             companyId,
             fromDate,
             toDate,
-            search: searchFilter,
+            search: debouncedSearchFilter,
             financialYear
           }
         });
@@ -351,7 +362,7 @@ export default function CompanySummary({ stockPosition = {} }) {
 
     fetchOverview();
     return () => { isMounted = false; };
-  }, [companyId, selectedBottleId, fromDate, toDate, searchFilter, financialYear]);
+  }, [companyId, selectedBottleId, fromDate, toDate, debouncedSearchFilter, financialYear]);
 
   // ========== Infinite Scroll Helpers ==========
 
@@ -371,7 +382,7 @@ export default function CompanySummary({ stockPosition = {} }) {
       const params = {
         fromDate,
         toDate,
-        search: searchFilter,
+        search: debouncedSearchFilter,
         financialYear
       };
 
@@ -393,7 +404,7 @@ export default function CompanySummary({ stockPosition = {} }) {
       console.error(`Failed to fetch ${section} totals:`, err);
       return null;  // Return null instead of throwing to prevent Promise.all from failing
     }
-  }, [companyId, selectedBottleId, fromDate, toDate, searchFilter, financialYear]);
+  }, [companyId, selectedBottleId, fromDate, toDate, debouncedSearchFilter, financialYear]);
 
   const fetchPaginatedItems = useCallback(async (section, cursorVal, requestId, includeTotals = false) => {
     try {
@@ -412,7 +423,7 @@ export default function CompanySummary({ stockPosition = {} }) {
         limit: PAGE_SIZE,
         fromDate,
         toDate,
-        search: searchFilter,
+        search: debouncedSearchFilter,
         financialYear
       };
       if (includeTotals) {
@@ -466,7 +477,7 @@ export default function CompanySummary({ stockPosition = {} }) {
       console.error(`Failed to fetch ${section} items:`, err);
       throw err;
     }
-  }, [companyId, selectedBottleId, fromDate, toDate, searchFilter, financialYear]);
+  }, [companyId, selectedBottleId, fromDate, toDate, debouncedSearchFilter, financialYear]);
 
   const getSectionRefs = useCallback((section) => {
     if (section === 'incoming') {
@@ -661,7 +672,7 @@ export default function CompanySummary({ stockPosition = {} }) {
   };
 
   // ========== Reset & reload first 10 rows on filter / bottle / company / FY change ==========
-  const filterKey = `${companyId}|${selectedBottleId}|${fromDate}|${toDate}|${searchFilter}|${financialYear}`;
+  const filterKey = `${companyId}|${selectedBottleId}|${fromDate}|${toDate}|${debouncedSearchFilter}|${financialYear}`;
 
   useEffect(() => {
     if (!selectedBottleId || selectedBottleId === 'all') return;
@@ -1405,7 +1416,7 @@ export default function CompanySummary({ stockPosition = {} }) {
                           {srDisplay}
                         </td>
                         <td className="fw-500 text-dark">
-                          {row.bottleName || row.plainBottleName || '-'}
+                          {formatBottleDisplayName(row, row.isWashing) || '-'}
                           {row.isOldStock && (
                             <span className="badge bg-primary-subtle text-primary border border-primary-subtle ms-2" style={{ fontSize: '10px', fontWeight: 600 }}>
                               OLD STOCK
@@ -1776,6 +1787,34 @@ export default function CompanySummary({ stockPosition = {} }) {
                 </table>
               )}
             </section>
+          )}
+          {selectedBottleId && selectedBottleId !== 'all' && (
+            <ShayonaUseBox
+              companyId={companyId}
+              companyName={company?.name || ''}
+              bottleId={selectedBottleId}
+              onChanged={() => {
+                api.get(`/summary/company/${companyId}/bottle/${selectedBottleId}/stock-positions`)
+                  .then((res) => {
+                    setLocalStockPosition(res.data?.data?.stock_positions || {});
+                    setStockPosAsOfDate(res.data?.data?.asOfDate || null);
+                  })
+                  .catch(() => {});
+                api.get('/summary/live-stock', {
+                  params: { companyId, bottleId: selectedBottleId, toDate: toDate || undefined }
+                }).then((res) => {
+                  if (res.data?.success && res.data?.data) {
+                    setLiveStockTotals({
+                      isConnection: Boolean(res.data.data.isConnection),
+                      connectionName: res.data.data.connectionName || '',
+                      bottles: Array.isArray(res.data.data.bottles) ? res.data.data.bottles : [],
+                      totalAvailable: Number(res.data.data.totalAvailable) || 0,
+                      availableBoxes: Number(res.data.data.availableBoxes) || 0,
+                    });
+                  }
+                }).catch(() => {});
+              }}
+            />
           )}
         </div>
       )}

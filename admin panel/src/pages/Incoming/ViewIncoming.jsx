@@ -4,6 +4,7 @@ import { useDispatch, useSelector } from 'react-redux';
 import { fetchIncomingById } from '../../redux/slices/incomingSlice';
 import { V_URL } from '../../../Baseurl.js';
 import { formatDateDDMMYY } from '../../utils/dateFormatter';
+import { formatBottleDisplayName } from '../../utils/bottleNameFormatter';
 
 export default function ViewIncoming() {
   const { id } = useParams();
@@ -167,7 +168,7 @@ export default function ViewIncoming() {
                 {/* Item Rows */}
                 {items.map((item, index) => (
                   <div key={index} className="row align-items-center px-3 py-3 bg-light rounded-4 border border-light-subtle">
-                    <div className="col-5 fw-bold fs-6 text-dark">{item.bottleId?.plainBottleName || item.bottleId?.bottleName || 'Unknown'}</div>
+                    <div className="col-5 fw-bold fs-6 text-dark">{formatBottleDisplayName(item.bottleId, item.isWashing) || 'Unknown'}</div>
                     <div className="col-2 text-center">
                       <span className="badge bg-white text-dark border px-3 py-2 rounded-pill fs-6 shadow-sm">{item.box || 0}</span>
                     </div>

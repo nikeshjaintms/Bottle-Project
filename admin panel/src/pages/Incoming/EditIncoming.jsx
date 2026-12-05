@@ -123,6 +123,7 @@ export default function EditIncoming() {
   useEffect(() => {
     itemsRef.current = items;
   }, [items]);
+  const [isWashing, setIsWashing] = useState(false);
   const [clearedBottleCount, setClearedBottleCount] = useState(0);
   const [otherBottles, setOtherBottles] = useState([]); // Results from /bottle-per-box/search
   const [searchLoading, setSearchLoading] = useState(false); // Loading indicator for debounced search
@@ -155,13 +156,22 @@ export default function EditIncoming() {
             existingImage: data.incoming.image || null,
           });
           if (data.items && data.items.length > 0) {
-            setItems(data.items.map(item => ({
+            const mappedItems = data.items.map(item => ({
               bottleId: item.bottleId?._id || item.bottleId || '',
               bottleLabel: getBottleLabel(item.bottleId, bottlePerBoxes),
               box: item.box || '',
               qty: item.qty || '',
-              totalQty: item.totalQty || 0
-            })));
+              totalQty: item.totalQty || 0,
+              isWashing: item.isWashing || false
+            }));
+            setItems(mappedItems);
+            // Set toggle state: if all items have same washing status, reflect it in toggle
+            const allWashing = mappedItems.every(item => item.isWashing);
+            if (allWashing && mappedItems.length > 0) {
+              setIsWashing(true);
+            } else {
+              setIsWashing(false);
+            }
           }
         }
       });
@@ -322,6 +332,14 @@ export default function EditIncoming() {
     setItems(newItems);
   };
 
+  const handleWashingToggle = (newValue) => {
+    setIsWashing(newValue);
+    setItems((currentItems) => currentItems.map((item) => ({
+      ...item,
+      isWashing: newValue
+    })));
+  };
+
   // Debounced global bottle search (called by CreatableSelect onInputChange)
   const debouncedSearch = useMemo(() => {
     const fn = async (inputValue) => {
@@ -462,7 +480,7 @@ export default function EditIncoming() {
   };
 
   const addItemRow = () => {
-    setItems([...items, { bottleId: '', box: '', qty: '', totalQty: 0 }]);
+    setItems([...items, { bottleId: '', box: '', qty: '', totalQty: 0, isWashing: isWashing }]);
   };
 
   const removeItemRow = (index) => {
@@ -1035,7 +1053,24 @@ export default function EditIncoming() {
           </div>
 
           <div className="d-flex align-items-center justify-content-between mb-3 border-bottom pb-2 mt-4">
-            <h6 className="fw-bold text-primary mb-0">BOTTLE ENTRIES</h6>
+            <div className="d-flex align-items-center gap-3">
+              <h6 className="fw-bold text-primary mb-0">BOTTLE ENTRIES</h6>
+              <div className="d-flex align-items-center gap-2">
+                <label className="form-check-label small fw-bold text-muted mb-0" htmlFor="washingToggle">
+                  Washing
+                </label>
+                <div className="form-check form-switch mb-0">
+                  <input 
+                    className="form-check-input" 
+                    type="checkbox" 
+                    id="washingToggle"
+                    checked={isWashing}
+                    onChange={(e) => handleWashingToggle(e.target.checked)}
+                    style={{cursor: 'pointer'}}
+                  />
+                </div>
+              </div>
+            </div>
           </div>
 
           <div className="table-responsive mb-3 incoming-entry-table">
@@ -1101,6 +1136,11 @@ export default function EditIncoming() {
                           {item.bottleHint && (
                             <small className="text-warning-emphasis d-block mt-1">
                               Scanned bottle: {item.bottleHint}. Choose a plain bottle for the selected company.
+                            </small>
+                          )}
+                          {item.isWashing && (
+                            <small className="badge bg-info text-dark mt-1 d-inline-block">
+                              <i className="bi bi-droplet me-1"></i>Washing
                             </small>
                           )}
                         </div>

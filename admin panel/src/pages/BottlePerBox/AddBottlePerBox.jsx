@@ -27,6 +27,12 @@ export default function AddBottlePerBox() {
   }, [bottleSpecs]);
 
   const prefillName = location.state?.prefillName || '';
+  const returnTo = typeof location.state?.returnTo === 'string' &&
+    location.state.returnTo.startsWith('/') &&
+    !location.state.returnTo.startsWith('//')
+    ? location.state.returnTo
+    : '/bottle-per-box';
+  const returnState = location.state?.returnState;
 
   const [formData, setFormData] = useState({
     plainBottleName: prefillName ? derivePlainBottleName(prefillName) : '',
@@ -136,7 +142,7 @@ export default function AddBottlePerBox() {
     dispatch(createBottlePerBox(payload)).then((res) => {
       if (!res.error) {
         Swal.fire('Created!', 'Bottle per Box configuration added successfully!', 'success');
-        navigate('/bottle-per-box');
+        navigate(returnTo, { state: returnState });
       } else {
         Swal.fire('Error!', res.payload || 'Failed to create configuration.', 'error');
       }
@@ -146,7 +152,7 @@ export default function AddBottlePerBox() {
   return (
     <div className="page-content">
       <div className="page-header d-flex align-items-center gap-3 user-form-page-header">
-        <Link to="/bottle-per-box" className="btn-ghost" style={{ width: 40, height: 40, borderRadius: 10, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+        <Link to={returnTo} state={returnState} className="btn-ghost" style={{ width: 40, height: 40, borderRadius: 10, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
           <i className="bi bi-arrow-left" style={{ fontSize: 20 }} />
         </Link>
         <div>

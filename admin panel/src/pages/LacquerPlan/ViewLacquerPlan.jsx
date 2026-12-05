@@ -123,7 +123,9 @@ export default function ViewLacquerPlan() {
     );
   }
 
-  const getVariantName = (plan) => plan.variantId?.variantName || plan.variantName || '-';
+  const getVariantName = (plan) => (plan.isExcelViewOnly && plan.variantName)
+    ? plan.variantName
+    : plan.variantId?.variantName || plan.variantName || '-';
 
   // View only the particular selected plan entry that was clicked
   const planEntries = [currentPlan];

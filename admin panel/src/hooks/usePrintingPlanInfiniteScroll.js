@@ -98,15 +98,24 @@ export const usePrintingPlanInfiniteScroll = (filters, initialSavedState = null)
       params.cursor = pageC;
     }
 
-    const abortController = abortControllerRef.current;
+    const parentController = abortControllerRef.current;
+    const pageController = new AbortController();
+    if (parentController?.signal?.aborted) {
+      return null;
+    }
+    const onParentAbort = () => pageController.abort();
+    parentController?.signal?.addEventListener('abort', onParentAbort, { once: true });
+
+    let timedOut = false;
     const timeoutHandle = setTimeout(() => {
-      abortController?.abort();
-    }, 20000);
+      timedOut = true;
+      pageController.abort();
+    }, 60000);
 
     try {
       const res = await API.get('/printing-plan/paginated', {
         params,
-        signal: abortController?.signal
+        signal: pageController.signal
       });
 
       if (requestId !== requestIdRef.current) {
@@ -120,11 +129,15 @@ export const usePrintingPlanInfiniteScroll = (filters, initialSavedState = null)
       };
     } catch (err) {
       if (err.name === 'AbortError' || err.name === 'CanceledError' || err.code === 'ERR_CANCELED' || err.message === 'canceled') {
+        if (timedOut) {
+          throw new Error('Request timed out. Please retry.');
+        }
         return null;
       }
       throw err;
     } finally {
       clearTimeout(timeoutHandle);
+      parentController?.signal?.removeEventListener('abort', onParentAbort);
     }
   }, [selectedDate, fromDate, toDate, search, selectedCompanyId]);
 

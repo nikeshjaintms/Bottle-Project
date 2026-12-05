@@ -403,6 +403,7 @@ export default function EditPrintingPlan() {
     const initializeData = async () => {
       let groupPlans = [];
       if (location.state?.savedBlock) {
+        dispatch(fetchVariants({ pagination: 'false' }));
         setBlock(location.state.savedBlock);
         setExistingGroupPlans(location.state.editGroup || []);
 
@@ -439,7 +440,7 @@ export default function EditPrintingPlan() {
         setPlanDate(groupPlans[0].planDate ? new Date(groupPlans[0].planDate).toISOString().split('T')[0] : '');
 
         const companyId = groupPlans[0].companyId?._id || groupPlans[0].companyId || '';
-        const brandId = groupPlans[0].brandId?._id || groupPlans[0].brandId || '';
+        const brandId = groupPlans[0].brandId?._id || groupPlans[0].brandId || groupPlans[0].displayBrandId || '';
         const bottleName = groupPlans[0].bottleName || '';
 
         const existingHeaders = groupPlans.find(p => p.componentHeadersList && p.componentHeadersList.length > 0)?.componentHeadersList || [];
@@ -487,7 +488,13 @@ export default function EditPrintingPlan() {
             variantId: [], // will be populated dynamically if needed, or by user
             _id: plan._id,
             coatingShade: plan.coatingShade || '',
-            brandId: plan.brandId?._id || plan.brandId || '',
+            brandId: plan.brandId?._id || plan.brandId || plan.displayBrandId || '',
+            displayBrandName: plan.displayBrandName || '',
+            bottleNotInMaster: Boolean(plan.bottleNotInMaster),
+            bottleSpecNotInMaster: Boolean(plan.bottleSpecNotInMaster),
+            bottlePerBoxNotInMaster: Boolean(plan.bottlePerBoxNotInMaster),
+            variantNotInMaster: Boolean(plan.variantNotInMaster),
+            variantLinkedToDifferentBottle: Boolean(plan.variantLinkedToDifferentBottle),
             printingToBeDone: plan.printingToBeDone || '',
             textColor: plan.textColor || '',
             plainBottleStock: rowStock,
@@ -500,6 +507,8 @@ export default function EditPrintingPlan() {
             carriedProducedQty: Number(plan.carriedProducedQty || plan.carriedFromProducedQty || 0),
             importedFromId: plan.importedFromId || null,
             isEditedAfterImport: plan.isEditedAfterImport || false,
+            isExcelImported: Boolean(plan.originalImportedValues) && !plan.isExcelViewOnly,
+            importedStock: (plan.importedStock !== null && plan.importedStock !== undefined) ? plan.importedStock : '',
             coatedStockAvailable: rowStock,
             boxQty: plan.boxQty || '',
             orderQty: plan.orderQty || '',
@@ -1317,7 +1326,17 @@ export default function EditPrintingPlan() {
         ? Number(missingPlainBottleData.bottlePerBox)
         : null;
 
-      // Create the bottle spec without writing the row BPB into a master.
+      await API.post('/bottle-per-box', {
+        bottleName: bottleNameVal,
+        plainBottleName: bottleNameVal,
+        bottleNames: [bottleNameVal],
+        bottlePerBox: bpbValue,
+        brandId: missingPlainBottleData.brandId || undefined,
+        printingTypeId: missingPlainBottleData.printingTypeId || undefined,
+        printingColorId: missingPlainBottleData.printingColorId || undefined,
+        status: true
+      });
+
       if (missingPlainBottleData.brandId) {
         try {
           await API.post('/bottle-spec', {
@@ -1335,7 +1354,10 @@ export default function EditPrintingPlan() {
         }
       }
 
-      await dispatch(fetchBottleSpecs({ pagination: 'false', type: 'all' })).unwrap();
+      await Promise.all([
+        dispatch(fetchBottlePerBoxes({ pagination: 'false', status: true })).unwrap(),
+        dispatch(fetchBottleSpecs({ pagination: 'false', type: 'all' })).unwrap()
+      ]);
 
       Swal.fire({
         icon: 'success',
@@ -1678,6 +1700,11 @@ export default function EditPrintingPlan() {
             printingToBeDone: item.printingToBeDone || '',
             textColor: item.textColor || '',
             plainBottleStock: item.plainBottleStock || 0,
+            ...(item.isExcelImported ? {
+              importedStock: (item.importedStock === '' || item.importedStock === null || item.importedStock === undefined)
+                ? null
+                : Number(item.importedStock)
+            } : {}),
             stockSources: item.stockSources || (block.companyId ? [block.companyId] : []),
             stockAllocation: item.stockAllocation || [], 
             carriedStockAllocation: item.carriedStockAllocation || [],
@@ -2328,7 +2355,7 @@ export default function EditPrintingPlan() {
                                         setShowMissingPlainBottleModal(true);
                                       }}
                                       placeholder={block.brandId ? "Select or type new Plain Bottle..." : "Select brand first..."}
-                                      isDisabled={!block.brandId}
+                                      isDisabled={false}
                                       isClearable
                                       isSearchable
                                       closeMenuOnScroll={false}
@@ -2383,6 +2410,11 @@ export default function EditPrintingPlan() {
                                     />
                                   );
                                 })()}
+                                {item.bottleNotInMaster && (
+                                  <div className="small text-warning fw-semibold mt-1">
+                                    <span title="Not in master">{item.bottleName || item.plainBottle} <span className="text-danger fw-bold">*</span></span> - not in master
+                                  </div>
+                                )}
                               </td>
                               )}
                               <td>
@@ -2436,6 +2468,13 @@ export default function EditPrintingPlan() {
                                 </div>
                                 {connectedVariantErrors[variantSelectionKey] && (
                                   <div className="small text-danger mt-1">{connectedVariantErrors[variantSelectionKey]}</div>
+                                )}
+                                {(item.variantNotInMaster || item.variantLinkedToDifferentBottle) && item.printingToBeDone && (
+                                  <div className="small text-warning fw-semibold mt-1">
+                                    <span title={item.variantLinkedToDifferentBottle ? "Variant is in the master but not linked to this bottle" : "Not in master"}>
+                                      {item.printingToBeDone} <span className="text-danger fw-bold">*</span>
+                                    </span> - {item.variantLinkedToDifferentBottle ? "not linked to this bottle" : "not in master"}
+                                  </div>
                                 )}
                                 {item.bottleName && rowVariantOptions.length === 0 && (
                                   <div style={{ fontSize: '0.7rem' }} className="text-warning mt-1">
@@ -2522,6 +2561,31 @@ export default function EditPrintingPlan() {
                                     }
                                   } else if (!isPlain) {
                                     displayStock = item.coatedStockAvailable !== undefined ? item.coatedStockAvailable : 0;
+                                  }
+                                  if (item.isExcelImported) {
+                                    const impVal = (item.importedStock !== '' && item.importedStock !== null && item.importedStock !== undefined)
+                                      ? item.importedStock
+                                      : displayStock;
+                                    return (
+                                      <input
+                                        type="number"
+                                        className={`form-control form-control-sm shadow-none text-center ${item.isExceedingStock ? 'bg-warning text-dark fw-bold' : ''}`}
+                                        value={impVal}
+                                        onChange={(e) => {
+                                          const val = e.target.value;
+                                          const numVal = val === '' ? '' : Number(val);
+                                          const updated = [...companyBlocks];
+                                          const target = updated[blockIndex].items[itemIndex];
+                                          target.importedStock = numVal;
+                                          if (numVal !== '' && Number.isFinite(numVal) && numVal > 0) {
+                                            target.plainBottleStock = numVal;
+                                            target.coatedStockAvailable = numVal;
+                                          }
+                                          setCompanyBlocks(updated);
+                                        }}
+                                        title={item.plainStockWarning?.tooltip || 'Imported Stock (editable)'}
+                                      />
+                                    );
                                   }
                                   return <input type="number" className={`form-control form-control-sm shadow-none text-center ${item.isExceedingStock ? 'bg-warning text-dark fw-bold' : ''}`} value={displayStock} readOnly title={item.plainStockWarning?.tooltip || ''} />;
                                 })()}
@@ -2795,7 +2859,7 @@ export default function EditPrintingPlan() {
                                 )}
                               </td>
                               <td>
-                                <input type="number" className={`form-control form-control-sm shadow-none text-center fw-bold ${Number(item.balanceToMake) > 0 ? 'text-danger' : 'text-success'}`} value={-Number(item.balanceToMake ?? 0)} readOnly />
+                                <input type="number" className={`form-control form-control-sm shadow-none text-center fw-bold ${Number(item.balanceToMake) > 0 ? 'text-danger' : 'text-success'}`} value={Number(item.balanceToMake ?? 0)} readOnly />
                               </td>
                               {renderGroupCell && (
                               <td rowSpan={rowSpan} className="align-middle" style={{ backgroundColor: isGrouped ? '#f8f9fa' : 'inherit' }}>
@@ -3067,7 +3131,7 @@ export default function EditPrintingPlan() {
                   <div className="modal-body p-4 bg-white">
                     <div className="alert py-3 px-3 small mb-4 rounded-3 border-0 d-flex gap-2 align-items-start" style={{ background: 'rgba(0, 174, 239, 0.08)', border: '1px solid rgba(0, 174, 239, 0.25)', color: 'var(--text-primary, #1e293b)' }}>
                       <i className="bi bi-info-circle-fill mt-1 flex-shrink-0" style={{ color: 'var(--accent, #00aeef)', fontSize: '1.1rem' }}></i>
-                      <div>Plain Bottle <strong style={{ color: 'var(--accent, #00aeef)' }}>{missingPlainBottleData.bottleName}</strong> doesn't exist for <strong>{missingPlainBottleData.companyName}</strong>. Please create it to continue.</div>
+                      <div>Plain Bottle <strong style={{ color: 'var(--accent, #00aeef)' }}>{missingPlainBottleData.bottleName}</strong> is missing from the <strong>Bottle Per Box master</strong>. Please add it to continue.</div>
                     </div>
                     <div className="row g-3 mb-3">
                       <div className="col-md-6">
@@ -3076,7 +3140,30 @@ export default function EditPrintingPlan() {
                       </div>
                       <div className="col-md-6">
                         <label className="form-label text-uppercase small fw-bold mb-1" style={{ color: 'var(--text-secondary, #475569)', fontSize: '0.75rem', letterSpacing: '0.5px' }}>Brand</label>
-                        <input type="text" className="form-control shadow-none rounded-3 py-2 fw-semibold" style={{ backgroundColor: '#f8fafc', borderColor: '#e2e8f0', color: 'var(--accent, #00aeef)' }} value={missingPlainBottleData.brandName} disabled />
+                        {missingPlainBottleData.brandId && missingPlainBottleData.brandName ? (
+                          <input type="text" className="form-control shadow-none rounded-3 py-2 fw-semibold" style={{ backgroundColor: '#f8fafc', borderColor: '#e2e8f0', color: 'var(--accent, #00aeef)' }} value={missingPlainBottleData.brandName} disabled />
+                        ) : (
+                          <select
+                            className="form-select shadow-none rounded-3 py-2 fw-semibold"
+                            style={{ borderColor: '#e2e8f0', color: 'var(--text-primary, #1e293b)' }}
+                            value={missingPlainBottleData.brandId || ''}
+                            onChange={(e) => {
+                              const sel = brands.find(b => String(b._id) === String(e.target.value));
+                              setMissingPlainBottleData({
+                                ...missingPlainBottleData,
+                                brandId: e.target.value,
+                                brandName: sel?.name || '',
+                              });
+                            }}
+                          >
+                            <option value="">Select Brand...</option>
+                            {(brands || [])
+                              .filter(b => !missingPlainBottleData.companyId || !b.companyId || String(b.companyId?._id || b.companyId) === String(missingPlainBottleData.companyId))
+                              .map(b => (
+                                <option key={b._id} value={b._id}>{b.name}</option>
+                              ))}
+                          </select>
+                        )}
                       </div>
                     </div>
                     <div className="mb-3">

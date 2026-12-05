@@ -2,6 +2,7 @@ const BottleSpec = require("../models/Bottlespecs");
 const Variant = require("../models/Variant");
 const Brand = require("../models/Brand");
 const Company = require("../models/Company");
+const { invalidateMasterCache } = require("../utils/erpCache");
 
 // CREATE
 exports.createSpec = async (req, res) => {
@@ -50,7 +51,8 @@ exports.createSpec = async (req, res) => {
               .populate("companyId")
               .populate("printingTypeId")
               .populate("printingColorId");
-            return res.json(populated);
+            invalidateMasterCache("summary_bottle_master_v1");
+      return res.json(populated);
           }
           return res.status(409).json({
             success: false,
@@ -81,7 +83,8 @@ exports.createSpec = async (req, res) => {
               .populate("companyId")
               .populate("printingTypeId")
               .populate("printingColorId");
-            return res.json(populated);
+            invalidateMasterCache("summary_bottle_master_v1");
+      return res.json(populated);
           }
           return res.status(409).json({
             success: false,
@@ -164,6 +167,7 @@ exports.createSpec = async (req, res) => {
       .populate("companyId")
       .populate("printingTypeId")
       .populate("printingColorId");
+    invalidateMasterCache("summary_bottle_master_v1");
     res.json(populated);
   } catch (err) {
     res.status(500).json(err.message);
@@ -331,6 +335,7 @@ exports.updateSpec = async (req, res) => {
       .populate("companyId")
       .populate("printingTypeId")
       .populate("printingColorId");
+    invalidateMasterCache("summary_bottle_master_v1");
     res.json(spec);
   } catch (err) {
     res.status(500).json(err.message);
@@ -341,6 +346,7 @@ exports.updateSpec = async (req, res) => {
 exports.deleteSpec = async (req, res) => {
   try {
     await BottleSpec.findByIdAndUpdate(req.params.id, { isDeleted: true }, { returnDocument: 'after' });
+    invalidateMasterCache("summary_bottle_master_v1");
     res.json({ msg: "Deleted" });
   } catch (err) {
     res.status(500).json(err.message);

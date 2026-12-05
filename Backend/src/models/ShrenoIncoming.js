@@ -75,5 +75,6 @@ const shrenoIncomingSchema = new mongoose.Schema({
 shrenoIncomingSchema.index({ date: -1, isDeleted: 1, isImported: 1 });
 shrenoIncomingSchema.index({ challanNo: 1, isDeleted: 1 });
 shrenoIncomingSchema.index({ 'items.plainBottle': 1, isDeleted: 1, isImported: 1 });
+shrenoIncomingSchema.index({ isDeleted: 1, isStockSupplier: 1, date: 1, createdAt: 1, _id: 1 });
 
 module.exports = mongoose.model('ShrenoIncoming', shrenoIncomingSchema);

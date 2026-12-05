@@ -53,6 +53,12 @@ const getExpandedVariantSelectionKey = (companyId, brandId, bottleName) => [
   String(bottleName || '').trim().toUpperCase()
 ].join('::');
 
+const normalizePlanVariantName = value =>
+  String(value || '').trim().toUpperCase().replace(/[\s.]+/g, '');
+
+const normalizePlanBottleName = value =>
+  String(value || '').trim().toUpperCase().replace(/[\s\-+]+/g, '');
+
 const getActiveLineKeys = (pk, poolData, row, poolLinesMap, poolSourcesMap, companies) => {
   if (poolLinesMap && poolLinesMap[pk] && poolLinesMap[pk].length > 0) {
     return poolLinesMap[pk];
@@ -157,8 +163,8 @@ export default function EditLacquerPlan() {
 
   const { bottleSpecs } = useSelector((state) => state.bottleSpecs);
   const { brands } = useSelector((state) => state.brands);
-  const { variants } = useSelector((state) => state.variants);
-  const { items: bottlePerBoxes } = useSelector((state) => state.bottlePerBox);
+  const { variants, loading: variantsLoading } = useSelector((state) => state.variants);
+  const { items: bottlePerBoxes, loading: bottlePerBoxesLoading } = useSelector((state) => state.bottlePerBox);
   const { companies } = useSelector((state) => state.companies);
   const { items: printingTypes = [] } = useSelector((state) => state.printingType || {});
   const { items: printingColors = [] } = useSelector((state) => state.printingColor || {});
@@ -188,7 +194,7 @@ export default function EditLacquerPlan() {
     return () => document.removeEventListener('click', handleClickOutside);
   }, []);
 
-    const handleToggleLine = (pk, lineKey, checked) => {
+  const handleToggleLine = (pk, lineKey, checked) => {
     if (!pk) return;
     const [cid, bName] = pk.split('::');
     const poolData = openingStockMap[pk] || {};
@@ -334,7 +340,7 @@ export default function EditLacquerPlan() {
                   return next;
                 });
               }
-            }).catch(() => {});
+            }).catch(() => { });
           }
           return r;
         }));
@@ -593,12 +599,12 @@ export default function EditLacquerPlan() {
 
   const [showMissingSpecModal, setShowMissingSpecModal] = useState(false);
   const [missingSpecData, setMissingSpecData] = useState({
-     bottleName: '', brandId: '', companyName: '', brandName: '', bottlePerBox: '', code: '', printingTypeId: '', printingColorId: '', rowIndex: null
+    bottleName: '', brandId: '', companyName: '', brandName: '', bottlePerBox: '', code: '', printingTypeId: '', printingColorId: '', rowIndex: null
   });
 
   const [showMissingPlainBottleModal, setShowMissingPlainBottleModal] = useState(false);
   const [missingPlainBottleData, setMissingPlainBottleData] = useState({
-     bottleName: '', brandId: '', companyId: '', companyName: '', brandName: '', bottlePerBox: '', printingTypeId: '', printingColorId: '', status: true
+    bottleName: '', brandId: '', companyId: '', companyName: '', brandName: '', bottlePerBox: '', printingTypeId: '', printingColorId: '', status: true
   });
   const [creatingSpec, setCreatingSpec] = useState(false);
 
@@ -710,7 +716,7 @@ export default function EditLacquerPlan() {
     if (!planDate) return;
     const poolsToFetch = new Map();
     rows.forEach(r => {
-      if (r.companyId && r.bottleName) {
+      if (r.companyId && r.bottleName && !r.bottlePerBoxNotInMaster) {
         const pk = getPoolKey(r.companyId, r.bottleName, bottlePerBoxes);
         if (pk && !poolsToFetch.has(pk)) {
           poolsToFetch.set(pk, { companyId: r.companyId, bottleName: r.bottleName });
@@ -772,7 +778,7 @@ export default function EditLacquerPlan() {
 
     // Also fetch row-level stock with excludePlanIds: row._id for each row
     rows.forEach(async (r, rIdx) => {
-      if (r.companyId && r.bottleName) {
+      if (r.companyId && r.bottleName && !r.bottlePerBoxNotInMaster) {
         const pk = getPoolKey(r.companyId, r.bottleName, bottlePerBoxes);
         const pkSources = poolSourcesMap[pk] || r.stockSources || [r.companyId];
         try {
@@ -803,7 +809,7 @@ export default function EditLacquerPlan() {
               return next;
             });
           }
-        } catch (e) {}
+        } catch (e) { }
       }
     });
   }, [planDate, poolsKeyString, bottlePerBoxes, id, groupPlanIds]);
@@ -847,12 +853,21 @@ export default function EditLacquerPlan() {
           let secCounter = 0;
 
           const initialRows = sortedPlans.map((plan, pIdx) => {
-            const brandKey = (plan.brandId?._id || plan.brandId || `brand_${pIdx}`).toString();
+            const brandKey = (plan.brandId?._id || plan.brandId || plan.displayBrandId || `brand_${pIdx}`).toString();
             if (!brandSectionMap.has(brandKey)) {
               brandSectionMap.set(brandKey, `section_${secCounter++}`);
             }
             const sectionId = brandSectionMap.get(brandKey);
             const cleanProcess = (plan.process === 'C' || plan.process === 'C+P' || plan.process === 'C+F') ? plan.process : 'C';
+            const persistedVariantName = String(plan.variantName || '').trim();
+            const populatedVariantName = String(plan.variantId?.variantName || '').trim();
+            const storedVariantId = plan.variantId?._id || plan.variantId || '';
+            const variantName = populatedVariantName || persistedVariantName;
+            const variantIdNeedsResolution = Boolean(
+              storedVariantId &&
+              !populatedVariantName &&
+              persistedVariantName
+            );
 
             const rawBottleName = plan.bottleName || '';
             const bp = (bottlePerBoxes || []).find(b => {
@@ -871,11 +886,20 @@ export default function EditLacquerPlan() {
               groupKey: plan.groupKey,
               rowSeq: plan.rowSeq || (pIdx + 1),
               companyId: plan.canonicalCompanyId || plan.companyId?._id || plan.companyId || '',
-              brandId: plan.brandId?._id || plan.brandId || '',
+              brandId: plan.brandId?._id || plan.brandId || plan.displayBrandId || '',
+              displayBrandName: plan.displayBrandName || '',
               bottleName: canonicalPlain,
               plainBottle: canonicalPlain,
               plainBottleId: plainBottleId,
-              variantId: plan.variantId?._id ? [plan.variantId._id] : (plan.variantId ? [plan.variantId] : []),
+              bottleNotInMaster: Boolean(plan.bottleNotInMaster),
+              bottleSpecNotInMaster: Boolean(plan.bottleSpecNotInMaster),
+              bottlePerBoxNotInMaster: Boolean(plan.bottlePerBoxNotInMaster),
+              variantNotInMaster: Boolean(plan.variantNotInMaster),
+              variantLinkedToDifferentBottle: Boolean(plan.variantLinkedToDifferentBottle),
+              variantId: storedVariantId && !variantIdNeedsResolution ? [String(storedVariantId)] : [],
+              variantName,
+              importedVariantName: plan.variantId ? '' : (plan.variantName || ''),
+              _variantIdToVerify: variantIdNeedsResolution ? String(storedVariantId) : '',
               colour: plan.coatingShade || plan.colour || '',
               process: cleanProcess,
               plainStock: res.data.plainStock !== undefined ? res.data.plainStock : (plan.plainStock !== undefined ? plan.plainStock : 0),
@@ -980,6 +1004,103 @@ export default function EditLacquerPlan() {
   }, [id]);
 
   useEffect(() => {
+    if (isPlanLoading || variantsLoading || bottlePerBoxesLoading || variants.length === 0) return;
+
+    setRows(currentRows => {
+      let changed = false;
+      const nextRows = currentRows.map(row => {
+        const variantIdToVerify = String(row._variantIdToVerify || '');
+        if (!variantIdToVerify) return row;
+
+        const persistedName = String(row.variantName || '').trim();
+        const persistedNameKey = normalizePlanVariantName(persistedName);
+        const originallySelectedVariant = variants.find(v => String(v._id) === variantIdToVerify);
+        if (originallySelectedVariant && normalizePlanVariantName(originallySelectedVariant.variantName) === persistedNameKey) {
+          changed = true;
+          return {
+            ...row,
+            variantId: [String(originallySelectedVariant._id)],
+            _variantIdToVerify: ''
+          };
+        }
+
+        const rowCompanyId = String(row.companyId?._id || row.companyId || '');
+        const rowBrandId = String(row.brandId?._id || row.brandId || '');
+        const rowBottleName = row.bottleName || row.plainBottle || '';
+        const bottleNameKeys = new Set([rowBottleName].filter(Boolean).map(normalizePlanBottleName));
+        const matchingBottle = bottlePerBoxes.find(bottle => [
+          bottle.plainBottleName,
+          bottle.bottleName,
+          ...(Array.isArray(bottle.bottleNames) ? bottle.bottleNames : [])
+        ].some(name => bottleNameKeys.has(normalizePlanBottleName(name))));
+        if (matchingBottle) {
+          [
+            matchingBottle.plainBottleName,
+            matchingBottle.bottleName,
+            ...(Array.isArray(matchingBottle.bottleNames) ? matchingBottle.bottleNames : [])
+          ].filter(Boolean).forEach(name => bottleNameKeys.add(normalizePlanBottleName(name)));
+        }
+
+        const matchingVariants = variants.filter(variant => {
+          const spec = variant.bottleSpecId;
+          if (!spec || typeof spec !== 'object') return false;
+          if (normalizePlanVariantName(variant.variantName) !== persistedNameKey) return false;
+          if (!bottleNameKeys.has(normalizePlanBottleName(spec.bottleName))) return false;
+
+          const specBrand = spec.brandId && typeof spec.brandId === 'object' ? spec.brandId : null;
+          const specBrandId = String(specBrand?._id || spec.brandId || '');
+          const brandFromList = brands.find(brand => String(brand._id) === specBrandId);
+          const specCompanyId = String(
+            specBrand?.companyId?._id ||
+            specBrand?.companyId ||
+            brandFromList?.companyId?._id ||
+            brandFromList?.companyId ||
+            ''
+          );
+          if (rowBrandId && specBrandId && rowBrandId !== specBrandId) return false;
+          if (!rowBrandId && rowCompanyId && specCompanyId && rowCompanyId !== specCompanyId) return false;
+          return true;
+        });
+
+        const exactBottleMatches = matchingVariants.filter(variant =>
+          normalizePlanBottleName(variant.bottleSpecId.bottleName) === normalizePlanBottleName(rowBottleName)
+        );
+        const candidates = exactBottleMatches.length > 0 ? exactBottleMatches : matchingVariants;
+        const resolvedVariant = candidates.length === 1 ? candidates[0] : null;
+        changed = true;
+        return {
+          ...row,
+          variantId: resolvedVariant ? [String(resolvedVariant._id)] : [],
+          variantName: resolvedVariant?.variantName || persistedName,
+          _variantIdToVerify: ''
+        };
+      });
+
+      return changed ? nextRows : currentRows;
+    });
+  }, [isPlanLoading, variantsLoading, bottlePerBoxesLoading, variants, bottlePerBoxes, brands, rows]);
+
+  useEffect(() => {
+    if (location.state?.autoOpenMissingBottle && !loading && rows.length > 0) {
+      const firstRow = rows[0] || {};
+      const compId = location.state.missingCompanyId || firstRow.companyId?._id || firstRow.companyId || '';
+      const compObj = companies.find(c => String(c._id) === String(compId));
+      const bId = firstRow.brandId?._id || firstRow.brandId || '';
+      const brandObj = brands.find(b => String(b._id) === String(bId));
+      setMissingPlainBottleData({
+        companyId: compId,
+        companyName: location.state.missingCompanyName || compObj?.name || firstRow.companyName || '',
+        brandId: bId,
+        brandName: brandObj?.name || firstRow.brandName || '',
+        bottleName: location.state.missingBottleName || firstRow.plainBottle || firstRow.bottleName || '',
+        bottlePerBox: location.state.missingBottlePerBox || firstRow.bottlePerBox || '',
+        rowIndex: 0,
+      });
+      setShowMissingPlainBottleModal(true);
+    }
+  }, [location.state?.autoOpenMissingBottle, loading, rows.length]);
+
+  useEffect(() => {
     if (location.state?.savedRows) {
       const { savedRows, rowIndex, companyId: sCompanyId, brandId: sBrandId, planDate: sPlanDate } = location.state;
       const newVariantId = location.state.newVariantId;
@@ -987,7 +1108,22 @@ export default function EditLacquerPlan() {
 
       if (savedRows && newVariantId && rowIndex !== undefined && savedRows[rowIndex]) {
         dispatch(fetchVariants({ pagination: 'false' }));
-        const updatedRows = [...savedRows];
+        const targetRow = savedRows[rowIndex];
+        const targetSectionId = targetRow.sectionId || targetRow.sharedGroupId;
+        const restoredCompanyId = sCompanyId?._id || sCompanyId || targetRow.companyId?._id || targetRow.companyId || '';
+        const restoredBrandId = sBrandId?._id || sBrandId || targetRow.brandId?._id || targetRow.brandId || '';
+        const updatedRows = savedRows.map((row, index) => {
+          const sameSection = targetSectionId
+            ? (row.sectionId || row.sharedGroupId) === targetSectionId
+            : index === rowIndex;
+          return sameSection
+            ? {
+                ...row,
+                companyId: restoredCompanyId,
+                brandId: restoredBrandId
+              }
+            : { ...row };
+        });
         updatedRows[rowIndex].variantId = [newVariantId];
         if (shade) {
           updatedRows[rowIndex].colour = shade;
@@ -1081,7 +1217,7 @@ export default function EditLacquerPlan() {
     if (sectionIdsToDelete.length > 0) {
       setDeletedIds(prev => [...prev, ...sectionIdsToDelete]);
     }
-    
+
     setRows(prevRows => {
       const newRows = prevRows.filter(r => (r.sectionId || 'edit_sec_0') !== groupId);
       if (newRows.length === 0) {
@@ -1142,103 +1278,103 @@ export default function EditLacquerPlan() {
     currentRow[field] = value;
 
     const syncAndSetRows = (rowsArray) => {
-       setRows([...rowsArray]);
+      setRows([...rowsArray]);
     };
 
     if (field === 'bottleName' || field === 'plainBottle' || field === 'plainBottleId') {
-       // Handle both old string-based selection and new ID-based selection
-       let valStr = '';
-       let plainBottleId = '';
-       
-       if (field === 'plainBottleId') {
-         if (!value) {
-           currentRow.plainBottleId = '';
-           currentRow.bottleName = '';
-           currentRow.plainBottle = '';
-           currentRow.printingTypeId = '';
-           currentRow.printingColorId = '';
-           currentRow.boxQty = '';
-           currentRow.plainStock = 0;
-           currentRow.variantId = [];
-           currentRow.colour = '';
-           syncAndSetRows(newRows);
-           return;
-         }
+      // Handle both old string-based selection and new ID-based selection
+      let valStr = '';
+      let plainBottleId = '';
 
-         plainBottleId = value;
-         let selectedOption = plainBottleOptions.find(opt => opt.value === value);
-         if (!selectedOption && typeof value === 'string' && value) {
-           selectedOption = plainBottleOptions.find(opt =>
-             (opt.label || '').trim().toLowerCase() === value.trim().toLowerCase() ||
-             (opt.plainBottleName || '').trim().toLowerCase() === value.trim().toLowerCase()
-           );
-         }
-
-         if (selectedOption) {
-           valStr = selectedOption.plainBottleName || selectedOption.label;
-           plainBottleId = selectedOption.value;
-           currentRow.plainBottleId = plainBottleId;
-           currentRow.bottleName = valStr;
-           currentRow.plainBottle = valStr;
-         } else {
-           valStr = (currentRow.bottleName || value).trim();
-           currentRow.plainBottleId = value;
-           currentRow.bottleName = valStr;
-           currentRow.plainBottle = valStr;
-         }
-
-         // Fetch printing type and color from BottleSpec
-         try {
-           const bottleSpecRes = await API.get('/bottle-spec', {
-             params: { 
-               bottleName: valStr,
-               brandId: currentRow.brandId,
-               fields: 'printingTypeId,printingColorId'
-             }
-           });
-           if (bottleSpecRes.data?.success && bottleSpecRes.data.data && bottleSpecRes.data.data.length > 0) {
-             const spec = bottleSpecRes.data.data[0];
-             if (spec.printingTypeId) {
-               currentRow.printingTypeId = spec.printingTypeId._id || spec.printingTypeId;
-             }
-             if (spec.printingColorId) {
-               currentRow.printingColorId = spec.printingColorId._id || spec.printingColorId;
-             }
-           }
-         } catch (err) {
-           console.error('Failed to fetch printing info from BottleSpec', err);
-         }
-       } else {
-         // Old flow: bottleName/plainBottle string selected
-         valStr = (value || '').trim();
-         currentRow.bottleName = valStr;
-         currentRow.plainBottle = valStr;
-       }
-
-       if (!valStr) {
+      if (field === 'plainBottleId') {
+        if (!value) {
+          currentRow.plainBottleId = '';
+          currentRow.bottleName = '';
+          currentRow.plainBottle = '';
+          currentRow.printingTypeId = '';
+          currentRow.printingColorId = '';
           currentRow.boxQty = '';
           currentRow.plainStock = 0;
           currentRow.variantId = [];
           currentRow.colour = '';
-          currentRow.printingTypeId = '';
-          currentRow.printingColorId = '';
           syncAndSetRows(newRows);
           return;
-       }
+        }
 
-       const selectedBottle = (bottlePerBoxes || []).find(b => 
-         (b.plainBottleName || b.bottleName || '').trim().toLowerCase() === valStr.toLowerCase() ||
-         String(b._id) === String(plainBottleId)
-       );
-       const groupedNames = new Set([valStr.toUpperCase()]);
-       if (selectedBottle) {
-         const names = (Array.isArray(selectedBottle.bottleNames) && selectedBottle.bottleNames.length > 0)
-           ? selectedBottle.bottleNames
-           : [selectedBottle.bottleName || selectedBottle.plainBottleName].filter(Boolean);
-         names.forEach(n => groupedNames.add(n.trim().toUpperCase()));
-       }
+        plainBottleId = value;
+        let selectedOption = plainBottleOptions.find(opt => opt.value === value);
+        if (!selectedOption && typeof value === 'string' && value) {
+          selectedOption = plainBottleOptions.find(opt =>
+            (opt.label || '').trim().toLowerCase() === value.trim().toLowerCase() ||
+            (opt.plainBottleName || '').trim().toLowerCase() === value.trim().toLowerCase()
+          );
+        }
 
-       // Check if currently selected variant is still valid under the new bottleName
+        if (selectedOption) {
+          valStr = selectedOption.plainBottleName || selectedOption.label;
+          plainBottleId = selectedOption.value;
+          currentRow.plainBottleId = plainBottleId;
+          currentRow.bottleName = valStr;
+          currentRow.plainBottle = valStr;
+        } else {
+          valStr = (currentRow.bottleName || value).trim();
+          currentRow.plainBottleId = value;
+          currentRow.bottleName = valStr;
+          currentRow.plainBottle = valStr;
+        }
+
+        // Fetch printing type and color from BottleSpec
+        try {
+          const bottleSpecRes = await API.get('/bottle-spec', {
+            params: {
+              bottleName: valStr,
+              brandId: currentRow.brandId,
+              fields: 'printingTypeId,printingColorId'
+            }
+          });
+          if (bottleSpecRes.data?.success && bottleSpecRes.data.data && bottleSpecRes.data.data.length > 0) {
+            const spec = bottleSpecRes.data.data[0];
+            if (spec.printingTypeId) {
+              currentRow.printingTypeId = spec.printingTypeId._id || spec.printingTypeId;
+            }
+            if (spec.printingColorId) {
+              currentRow.printingColorId = spec.printingColorId._id || spec.printingColorId;
+            }
+          }
+        } catch (err) {
+          console.error('Failed to fetch printing info from BottleSpec', err);
+        }
+      } else {
+        // Old flow: bottleName/plainBottle string selected
+        valStr = (value || '').trim();
+        currentRow.bottleName = valStr;
+        currentRow.plainBottle = valStr;
+      }
+
+      if (!valStr) {
+        currentRow.boxQty = '';
+        currentRow.plainStock = 0;
+        currentRow.variantId = [];
+        currentRow.colour = '';
+        currentRow.printingTypeId = '';
+        currentRow.printingColorId = '';
+        syncAndSetRows(newRows);
+        return;
+      }
+
+      const selectedBottle = (bottlePerBoxes || []).find(b =>
+        (b.plainBottleName || b.bottleName || '').trim().toLowerCase() === valStr.toLowerCase() ||
+        String(b._id) === String(plainBottleId)
+      );
+      const groupedNames = new Set([valStr.toUpperCase()]);
+      if (selectedBottle) {
+        const names = (Array.isArray(selectedBottle.bottleNames) && selectedBottle.bottleNames.length > 0)
+          ? selectedBottle.bottleNames
+          : [selectedBottle.bottleName || selectedBottle.plainBottleName].filter(Boolean);
+        names.forEach(n => groupedNames.add(n.trim().toUpperCase()));
+      }
+
+      // Check if currently selected variant is still valid under the new bottleName
       let variantStillValid = false;
       let currentVariantName = '';
       if (currentRow.variantId && currentRow.variantId.length > 0) {
@@ -1270,7 +1406,7 @@ export default function EditLacquerPlan() {
         currentRow.variantId = [];
         currentRow.colour = '';
       }
-      
+
       currentRow.boxQty = selectedBottle && selectedBottle.bottlePerBox ? selectedBottle.bottlePerBox : '';
       const bQty = parseFloat(currentRow.boxQty);
       if (!isNaN(bQty) && bQty > 0) {
@@ -1480,7 +1616,7 @@ export default function EditLacquerPlan() {
         currentRow.balanceToMake = '';
       } else if (value.length > 1) {
         currentRow.variantId = [value[0]];
-        
+
         let firstBottleName = currentRow.bottleName;
         const firstVariant = (variants || []).find(v => v._id === value[0]);
         if (firstVariant) {
@@ -1506,7 +1642,7 @@ export default function EditLacquerPlan() {
               if (foundBox && foundBox._id) {
                 currentRow.plainBottleId = foundBox._id;
               }
-              const selectedBottle = foundBox || (bottlePerBoxes || []).find(b => 
+              const selectedBottle = foundBox || (bottlePerBoxes || []).find(b =>
                 (b.plainBottleName || b.bottleName || '').trim().toUpperCase() === derivedPlain
               );
               if (selectedBottle && selectedBottle.bottlePerBox) {
@@ -1542,7 +1678,7 @@ export default function EditLacquerPlan() {
           delete clonedRow._id;
           rowsToAdd.push(clonedRow);
         }
-        
+
         newRows.splice(index + 1, 0, ...rowsToAdd);
       } else {
         const firstVal = value[0];
@@ -1570,7 +1706,7 @@ export default function EditLacquerPlan() {
               if (foundBox && foundBox._id) {
                 currentRow.plainBottleId = foundBox._id;
               }
-              const selectedBottle = foundBox || (bottlePerBoxes || []).find(b => 
+              const selectedBottle = foundBox || (bottlePerBoxes || []).find(b =>
                 (b.plainBottleName || b.bottleName || '').trim().toUpperCase() === derivedPlain
               );
               if (selectedBottle && selectedBottle.bottlePerBox) {
@@ -1670,58 +1806,58 @@ export default function EditLacquerPlan() {
   };
 
   const handleSaveMissingSpec = async () => {
-     if (!missingSpecData.bottleName) return;
-     setCreatingSpec(true);
-     try {
-        await API.post('/bottle-spec', {
-           brandId: missingSpecData.brandId,
-           bottleName: missingSpecData.bottleName,
-           code: missingSpecData.code,
-           printingTypeId: missingSpecData.printingTypeId,
-           printingColorId: missingSpecData.printingColorId,
-           isCoating: true,
-           status: true
+    if (!missingSpecData.bottleName) return;
+    setCreatingSpec(true);
+    try {
+      await API.post('/bottle-spec', {
+        brandId: missingSpecData.brandId,
+        bottleName: missingSpecData.bottleName,
+        code: missingSpecData.code,
+        printingTypeId: missingSpecData.printingTypeId,
+        printingColorId: missingSpecData.printingColorId,
+        isCoating: true,
+        status: true
+      });
+
+      if (missingSpecData.bottlePerBox) {
+        await API.post('/bottle-per-box', {
+          bottleName: missingSpecData.bottleName,
+          bottlePerBox: missingSpecData.bottlePerBox,
+          status: true
         });
-        
-        if (missingSpecData.bottlePerBox) {
-           await API.post('/bottle-per-box', {
-              bottleName: missingSpecData.bottleName,
-              bottlePerBox: missingSpecData.bottlePerBox,
-              status: true
-           });
-        }
-        
-        await dispatch(fetchBottleSpecs({ pagination: 'false', type: 'all' })).unwrap();
-        await dispatch(fetchBottlePerBoxes({ pagination: 'false' })).unwrap();
-        
-        Swal.fire({
-           icon: 'success',
-           title: 'Specs Created',
-           text: `"${missingSpecData.bottleName}" spec created for ${missingSpecData.brandName}!`,
-           toast: true,
-           position: 'top-end',
-           showConfirmButton: false,
-           timer: 3000
-        });
-        
-        setShowMissingSpecModal(false);
-        
-        if (missingSpecData.rowIndex !== null) {
-            const newRows = [...rows];
-            const currentRow = newRows[missingSpecData.rowIndex];
-            currentRow.bottleName = missingSpecData.bottleName.toUpperCase();
-            currentRow.variantId = [];
-            currentRow.colour = '';
-            currentRow.plainStock = 0;
-            currentRow.boxQty = missingSpecData.bottlePerBox || '';
-            setRows(newRows);
-        }
-        
-     } catch (err) {
-        Swal.fire('Error', err.response?.data?.message || err.message || 'Failed to create specs', 'error');
-     } finally {
-        setCreatingSpec(false);
-     }
+      }
+
+      await dispatch(fetchBottleSpecs({ pagination: 'false', type: 'all' })).unwrap();
+      await dispatch(fetchBottlePerBoxes({ pagination: 'false' })).unwrap();
+
+      Swal.fire({
+        icon: 'success',
+        title: 'Specs Created',
+        text: `"${missingSpecData.bottleName}" spec created for ${missingSpecData.brandName}!`,
+        toast: true,
+        position: 'top-end',
+        showConfirmButton: false,
+        timer: 3000
+      });
+
+      setShowMissingSpecModal(false);
+
+      if (missingSpecData.rowIndex !== null) {
+        const newRows = [...rows];
+        const currentRow = newRows[missingSpecData.rowIndex];
+        currentRow.bottleName = missingSpecData.bottleName.toUpperCase();
+        currentRow.variantId = [];
+        currentRow.colour = '';
+        currentRow.plainStock = 0;
+        currentRow.boxQty = missingSpecData.bottlePerBox || '';
+        setRows(newRows);
+      }
+
+    } catch (err) {
+      Swal.fire('Error', err.response?.data?.message || err.message || 'Failed to create specs', 'error');
+    } finally {
+      setCreatingSpec(false);
+    }
   };
 
   const handleSaveMissingPlainBottle = async () => {
@@ -1785,6 +1921,37 @@ export default function EditLacquerPlan() {
 
       setShowMissingPlainBottleModal(false);
 
+      const missingVarRows = rows.filter(r => !r.variantId);
+      if (missingVarRows.length > 0) {
+        const missingNames = missingVarRows.map(r => r.variantName || r.importedVariantName || 'Variant').join(', ');
+        const vRes = await Swal.fire({
+          icon: 'warning',
+          title: missingVarRows.length > 1 ? 'Variants Not Found!' : 'Variant Not Found!',
+          text: `Variant(s) ${missingNames} not found for "${bottleNameVal}". Please add them to continue.`,
+          showCancelButton: true,
+          confirmButtonText: '+ Add Variant',
+          cancelButtonText: 'Cancel',
+        });
+        if (vRes.isConfirmed) {
+          const firstMissingIdx = rows.findIndex(r => !r.variantId && r.variantName);
+          const targetR = rows[firstMissingIdx] || rows[0];
+          navigate('/variants/add', {
+            state: {
+              returnTo: window.location.pathname,
+              savedRows: rows,
+              rowIndex: firstMissingIdx >= 0 ? firstMissingIdx : 0,
+              companyId: targetR?.companyId || missingPlainBottleData.companyId,
+              brandId: targetR?.brandId || missingPlainBottleData.brandId,
+              bottleName: bottleNameVal,
+              variantName: targetR?.variantName || '',
+              coatingShade: targetR?.colour || targetR?.coatingShade || '',
+              planDate,
+            },
+          });
+          return;
+        }
+      }
+
       if (missingPlainBottleData.rowIndex !== undefined && missingPlainBottleData.rowIndex !== null) {
         const targetBottleId = bpbRes.data?.data?._id || bottleNameVal;
         const targetRowIndex = missingPlainBottleData.rowIndex;
@@ -1825,6 +1992,8 @@ export default function EditLacquerPlan() {
             if (isTargetRow || isSibling) {
               const updated = {
                 ...r,
+                brandId: missingPlainBottleData.brandId || r.brandId,
+                brandName: missingPlainBottleData.brandName || r.brandName,
                 plainBottleId: targetBottleId,
                 bottleName: bottleNameVal,
                 plainBottle: bottleNameVal,
@@ -1945,43 +2114,45 @@ export default function EditLacquerPlan() {
   };
 
   const handleAddVariantClick = (bottleName, brandId, rowIndex, colour) => {
-      let existingSpec = (bottleSpecs || []).find(bs => bs.bottleName === bottleName && (bs.brandId?._id || bs.brandId)?.toString() === brandId?.toString());
-      
-      if (!existingSpec && bottleName) {
-        const selectedBottle = (bottlePerBoxes || []).find(b => 
-          (b.plainBottleName || b.bottleName || '').trim().toLowerCase() === bottleName.toLowerCase()
-        );
-        const groupedNames = new Set([bottleName.toUpperCase()]);
-        if (selectedBottle) {
-          const names = (Array.isArray(selectedBottle.bottleNames) && selectedBottle.bottleNames.length > 0)
-            ? selectedBottle.bottleNames
-            : [selectedBottle.bottleName || selectedBottle.plainBottleName].filter(Boolean);
-          names.forEach(n => groupedNames.add(n.trim().toUpperCase()));
-        }
-        existingSpec = (bottleSpecs || []).find(bs => 
-          (bs.brandId?._id || bs.brandId)?.toString() === brandId?.toString() && 
-          groupedNames.has((bs.bottleName || '').trim().toUpperCase())
-        );
-      }
-      
-      let specId = existingSpec ? existingSpec._id : null;
-      
-      if (!existingSpec) {
-          return Swal.fire('Error', 'Please save the bottle spec first.', 'error');
-      }
+    let existingSpec = (bottleSpecs || []).find(bs => bs.bottleName === bottleName && (bs.brandId?._id || bs.brandId)?.toString() === brandId?.toString());
 
-      navigate('/variants/add', {
-        state: {
-          autoSelectSpecId: specId,
-          autoSelectCoatingShade: colour || '',
-          returnTo: `/lacquer-plan/edit/${id}`,
-          savedRows: rows,
-          rowIndex: rowIndex,
-          companyId: rows[rowIndex]?.companyId,
-          brandId: rows[rowIndex]?.brandId,
-          planDate
-        }
-      });
+    if (!existingSpec && bottleName) {
+      const selectedBottle = (bottlePerBoxes || []).find(b =>
+        (b.plainBottleName || b.bottleName || '').trim().toLowerCase() === bottleName.toLowerCase()
+      );
+      const groupedNames = new Set([bottleName.toUpperCase()]);
+      if (selectedBottle) {
+        const names = (Array.isArray(selectedBottle.bottleNames) && selectedBottle.bottleNames.length > 0)
+          ? selectedBottle.bottleNames
+          : [selectedBottle.bottleName || selectedBottle.plainBottleName].filter(Boolean);
+        names.forEach(n => groupedNames.add(n.trim().toUpperCase()));
+      }
+      existingSpec = (bottleSpecs || []).find(bs =>
+        (bs.brandId?._id || bs.brandId)?.toString() === brandId?.toString() &&
+        groupedNames.has((bs.bottleName || '').trim().toUpperCase())
+      );
+    }
+
+    let specId = existingSpec ? existingSpec._id : null;
+
+    if (!existingSpec) {
+      return Swal.fire('Error', 'Please save the bottle spec first.', 'error');
+    }
+
+    navigate('/variants/add', {
+      state: {
+        autoSelectSpecId: specId,
+        autoSelectCoatingShade: colour || '',
+        coatingShade: colour || '',
+        variantName: rows[rowIndex]?.variantName || '',
+        returnTo: `/lacquer-plan/edit/${id}`,
+        savedRows: rows,
+        rowIndex: rowIndex,
+        companyId: rows[rowIndex]?.companyId,
+        brandId: rows[rowIndex]?.brandId,
+        planDate
+      }
+    });
   };
 
   const handleSubmit = async (e) => {
@@ -2053,7 +2224,7 @@ export default function EditLacquerPlan() {
             (a.companyId?._id || a.companyId)?.toString() === line.companyId &&
             (!line.bottleId || (a.bottleId?._id || a.bottleId)?.toString() === line.bottleId || (a.bottleName && line.bottleName && a.bottleName.trim().toLowerCase() === line.bottleName.trim().toLowerCase()))
           )) || (alloc.length === checkedLines.length && !alloc[0]?.bottleId && !alloc[0]?.bottleName ? alloc[lIdx] : null)
-             || (splits.find(s => (s.bottleId?._id || s.bottleId)?.toString() === line.bottleId || (s.bottleName && line.bottleName && s.bottleName.trim().toLowerCase() === line.bottleName.trim().toLowerCase())));
+            || (splits.find(s => (s.bottleId?._id || s.bottleId)?.toString() === line.bottleId || (s.bottleName && line.bottleName && s.bottleName.trim().toLowerCase() === line.bottleName.trim().toLowerCase())));
           const carriedPartObj = carriedAlloc.find(ca => (
             (ca.companyId?._id || ca.companyId)?.toString() === line.companyId &&
             (!line.bottleId || (ca.bottleId?._id || ca.bottleId)?.toString() === line.bottleId || (ca.bottleName && line.bottleName && ca.bottleName.trim().toLowerCase() === line.bottleName.trim().toLowerCase()))
@@ -2109,129 +2280,130 @@ export default function EditLacquerPlan() {
 
     rows.forEach((row) => {
       if (row.bottleName) {
-         const companyName = companyOptions.find(o => o.value === row.companyId)?.label || (companies || []).find(c => c._id === row.companyId)?.name || '';
-         const isShreno = companyName.toLowerCase().includes('shreno');
+        const companyName = companyOptions.find(o => o.value === row.companyId)?.label || (companies || []).find(c => c._id === row.companyId)?.name || '';
+        const isShreno = companyName.toLowerCase().includes('shreno');
 
-         if (!isShreno && (!row.variantId || row.variantId.length === 0)) {
-            hasError = true;
-         }
-         if (!row.colour || !row.orderQty || !row.process) {
-            hasError = true;
-         }
-         
-         const effectiveExclude = groupPlanIds.length > 0 ? groupPlanIds.join(',') : id;
+        if (!isShreno && (!row.variantId || row.variantId.length === 0) && !row.variantName) {
+          hasError = true;
+        }
+        if (!row.colour || !row.orderQty || !row.process) {
+          hasError = true;
+        }
 
-         if (row.variantId && row.variantId.length > 0) {
-           row.variantId.forEach(vid => {
-             const comboKey = `${row.companyId.toString()}-${row.brandId.toString()}-${row.bottleName.trim().toLowerCase()}-${vid.toString()}`;
-             if (comboSet.has(comboKey)) {
-               hasDuplicate = true;
-             }
-             comboSet.add(comboKey);
+        const effectiveExclude = groupPlanIds.length > 0 ? groupPlanIds.join(',') : id;
 
-             const rowPoolKey = getPoolKey(row.companyId, row.bottleName, bottlePerBoxes);
-             const rowShownStock = rowPoolKey && poolDerivedStats[rowPoolKey]
-               ? poolDerivedStats[rowPoolKey].shownStock
-               : (parseFloat(row.plainStock) || 0);
+        if (row.variantId && row.variantId.length > 0) {
+          row.variantId.forEach(vid => {
+            const comboKey = `${row.companyId.toString()}-${row.brandId.toString()}-${row.bottleName.trim().toLowerCase()}-${vid.toString()}`;
+            if (comboSet.has(comboKey)) {
+              hasDuplicate = true;
+            }
+            comboSet.add(comboKey);
 
-             const payloadData = {
-               planDate: planDate,
-               companyId: row.companyId,
-               bottleName: row.bottleName,
-               status: true,
-               boxQty: row.boxQty || null,
-               variantId: vid,
-               colour: row.colour || '',
-               coatingShade: row.colour || '',
-               brandId: row.brandId,
-               process: row.process,
-               orderQty: row.orderQty,
-               coatedQty: row.coatedQty || 0,
-               coatingCompletedQty: row.coatedQty || 0,
-               balanceToMake: row.balanceToMake || 0,
-               dispatchBalance: row.dispatchBalance || 0,
-               dispatchPendingQty: row.dispatchBalance || 0,
-               soldQty: row.soldQty || 0,
-               noOfBoxes: row.noOfBoxes || null,
-               remarks: row.remarks || '',
-               plainStock: rowShownStock,
-               stockSources: (row.stockSources || (poolSourcesMap[rowPoolKey] || [row.companyId])).map(s => (s?._id || s)?.toString()).filter(Boolean),
-               stockAllocation: (row.stockAllocation || []).map(a => ({
-                 companyId: (a.companyId?._id || a.companyId)?.toString(),
-                 bottleId: (a.bottleId?._id || a.bottleId)?.toString(),
-                 bottleName: a.bottleName,
-                 bottlePerBox: Number(a.bottlePerBox) || null,
-                 qty: Number(a.qty) || 0
-               })),
-               carriedStockAllocation: row.carriedStockAllocation || [],
-               bottleSplits: row.bottleSplits || [],
-               carriedFromCoatedQty: Number(row.carriedFromCoatedQty || 0),
-               isEditedAfterImport: Boolean(row.isEditedAfterImport),
-               importedFromId: row.importedFromId || undefined,
-               stockWarningAcknowledged: true,
-               excludePlanIds: effectiveExclude,
-               allFormRows: rows
-             };
-             
-             if (row._id) {
-                 promises.push(API.put(`/lacquer-plan/${row._id}`, payloadData));
-             } else {
-                 newPayloads.push(payloadData);
-             }
-           });
-         } else if (isShreno) {
-           const comboKey = `${row.companyId.toString()}-${row.brandId.toString()}-${row.bottleName.trim().toLowerCase()}-${(row.colour || '').trim().toLowerCase()}`;
-           if (comboSet.has(comboKey)) {
-             hasDuplicate = true;
-           }
-           comboSet.add(comboKey);
+            const rowPoolKey = getPoolKey(row.companyId, row.bottleName, bottlePerBoxes);
+            const rowShownStock = rowPoolKey && poolDerivedStats[rowPoolKey]
+              ? poolDerivedStats[rowPoolKey].shownStock
+              : (parseFloat(row.plainStock) || 0);
 
-           const rowPoolKey = getPoolKey(row.companyId, row.bottleName, bottlePerBoxes);
-           const rowShownStock = rowPoolKey && poolDerivedStats[rowPoolKey]
-             ? poolDerivedStats[rowPoolKey].shownStock
-             : (parseFloat(row.plainStock) || 0);
+            const payloadData = {
+              planDate: planDate,
+              companyId: row.companyId,
+              bottleName: row.bottleName,
+              status: true,
+              boxQty: row.boxQty || null,
+              variantId: vid,
+              colour: row.colour || '',
+              coatingShade: row.colour || '',
+              brandId: row.brandId,
+              process: row.process,
+              orderQty: row.orderQty,
+              coatedQty: row.coatedQty || 0,
+              coatingCompletedQty: row.coatedQty || 0,
+              balanceToMake: row.balanceToMake || 0,
+              dispatchBalance: row.dispatchBalance || 0,
+              dispatchPendingQty: row.dispatchBalance || 0,
+              soldQty: row.soldQty || 0,
+              noOfBoxes: row.noOfBoxes || null,
+              remarks: row.remarks || '',
+              plainStock: rowShownStock,
+              stockSources: (row.stockSources || (poolSourcesMap[rowPoolKey] || [row.companyId])).map(s => (s?._id || s)?.toString()).filter(Boolean),
+              stockAllocation: (row.stockAllocation || []).map(a => ({
+                companyId: (a.companyId?._id || a.companyId)?.toString(),
+                bottleId: (a.bottleId?._id || a.bottleId)?.toString(),
+                bottleName: a.bottleName,
+                bottlePerBox: Number(a.bottlePerBox) || null,
+                qty: Number(a.qty) || 0
+              })),
+              carriedStockAllocation: row.carriedStockAllocation || [],
+              bottleSplits: row.bottleSplits || [],
+              carriedFromCoatedQty: Number(row.carriedFromCoatedQty || 0),
+              isEditedAfterImport: Boolean(row.isEditedAfterImport),
+              importedFromId: row.importedFromId || undefined,
+              stockWarningAcknowledged: true,
+              excludePlanIds: effectiveExclude,
+              allFormRows: rows
+            };
 
-           const payloadData = {
-             planDate: planDate,
-             companyId: row.companyId,
-             bottleName: row.bottleName,
-             status: true,
-             boxQty: row.boxQty || null,
-             variantId: null,
-             colour: row.colour || '',
-             coatingShade: row.colour || '',
-             brandId: row.brandId,
-             process: row.process,
-             orderQty: row.orderQty,
-             coatedQty: row.coatedQty || 0,
-             coatingCompletedQty: row.coatedQty || 0,
-             balanceToMake: row.balanceToMake || 0,
-             dispatchBalance: row.dispatchBalance || 0,
-             dispatchPendingQty: row.dispatchBalance || 0,
-             soldQty: row.soldQty || 0,
-             noOfBoxes: row.noOfBoxes || null,
-             remarks: row.remarks || '',
-             plainStock: rowShownStock,
-             stockWarningAcknowledged: true,
-             excludePlanIds: effectiveExclude,
-             allFormRows: rows
-           };
-           
-           if (row._id) {
-               promises.push(API.put(`/lacquer-plan/${row._id}`, payloadData));
-           } else {
-               newPayloads.push(payloadData);
-           }
-         }
+            if (row._id) {
+              promises.push(API.put(`/lacquer-plan/${row._id}`, payloadData));
+            } else {
+              newPayloads.push(payloadData);
+            }
+          });
+        } else if (isShreno || row.variantName) {
+          const comboKey = `${row.companyId.toString()}-${row.brandId.toString()}-${row.bottleName.trim().toLowerCase()}-${(row.colour || '').trim().toLowerCase()}`;
+          if (comboSet.has(comboKey)) {
+            hasDuplicate = true;
+          }
+          comboSet.add(comboKey);
+
+          const rowPoolKey = getPoolKey(row.companyId, row.bottleName, bottlePerBoxes);
+          const rowShownStock = rowPoolKey && poolDerivedStats[rowPoolKey]
+            ? poolDerivedStats[rowPoolKey].shownStock
+            : (parseFloat(row.plainStock) || 0);
+
+          const payloadData = {
+            planDate: planDate,
+            companyId: row.companyId,
+            bottleName: row.bottleName,
+            status: true,
+            boxQty: row.boxQty || null,
+            variantId: null,
+            variantName: row.variantName || '',
+            colour: row.colour || '',
+            coatingShade: row.colour || '',
+            brandId: row.brandId,
+            process: row.process,
+            orderQty: row.orderQty,
+            coatedQty: row.coatedQty || 0,
+            coatingCompletedQty: row.coatedQty || 0,
+            balanceToMake: row.balanceToMake || 0,
+            dispatchBalance: row.dispatchBalance || 0,
+            dispatchPendingQty: row.dispatchBalance || 0,
+            soldQty: row.soldQty || 0,
+            noOfBoxes: row.noOfBoxes || null,
+            remarks: row.remarks || '',
+            plainStock: rowShownStock,
+            stockWarningAcknowledged: true,
+            excludePlanIds: effectiveExclude,
+            allFormRows: rows
+          };
+
+          if (row._id) {
+            promises.push(API.put(`/lacquer-plan/${row._id}`, payloadData));
+          } else {
+            newPayloads.push(payloadData);
+          }
+        }
       }
     });
 
     if (newPayloads.length > 0) {
-        promises.push(API.post('/lacquer-plan', newPayloads));
+      promises.push(API.post('/lacquer-plan', newPayloads));
     }
-    
+
     deletedIds.forEach(delId => {
-        promises.push(API.delete(`/lacquer-plan/${delId}`));
+      promises.push(API.delete(`/lacquer-plan/${delId}`));
     });
 
     if (hasError) return Swal.fire('Error', 'Please fill in all required fields (Bottle Name, Coating Shade, Process, Order Qty, and Variant where applicable) for each entered row.', 'error');
@@ -2241,10 +2413,10 @@ export default function EditLacquerPlan() {
     Swal.fire({ title: 'Saving...', allowOutsideClick: false, didOpen: () => Swal.showLoading() });
 
     Promise.all(promises).then(() => {
-        Swal.fire('Success', 'Plan group updated successfully', 'success');
-        navigate('/lacquer-plan');
+      Swal.fire('Success', 'Plan group updated successfully', 'success');
+      navigate('/lacquer-plan');
     }).catch(err => {
-        Swal.fire('Error', err.response?.data?.message || 'Failed to update plan group', 'error');
+      Swal.fire('Error', err.response?.data?.message || 'Failed to update plan group', 'error');
     });
   };
 
@@ -2295,7 +2467,7 @@ export default function EditLacquerPlan() {
       const id = b._id?.toString() || name;
       const normKey = normalizeRollOn(name);
       if (name && !unique.has(normKey)) {
-        unique.set(normKey, { 
+        unique.set(normKey, {
           value: id,  // Store the BottlePerBox ID
           label: b.plainBottleName || name,
           plainBottleName: b.plainBottleName || name,
@@ -2468,7 +2640,7 @@ export default function EditLacquerPlan() {
                       filteredBottleOptions = plainBottleOptions.filter(opt => {
                         const optName = normalizeRollOn(opt.label || opt.plainBottleName);
                         if (matchingBottleNames.has(optName)) return true;
-                        const matchedBox = (bottlePerBoxes || []).find(b => 
+                        const matchedBox = (bottlePerBoxes || []).find(b =>
                           normalizeRollOn(b.plainBottleName || b.bottleName) === optName
                         );
                         if (matchedBox) {
@@ -2483,13 +2655,13 @@ export default function EditLacquerPlan() {
 
                     return (
                       <div key={group.id} className="mb-4 bg-white rounded-3 shadow-sm border p-4">
-                        
+
                         <div className="row g-4 mb-4 bg-light p-3 rounded mx-0">
                           <div className="col-md-4">
                             <label className="form-label fw-bold small text-primary">{labels.company} <span className="text-danger">*</span></label>
                             <Select
                               options={companyOptions}
-                              value={companyOptions.find(o => o.value === gCompanyId) || null}
+                              value={companyOptions.find(o => String(o.value) === String(gCompanyId)) || null}
                               onChange={(selected) => handleRowChange(group.items[0].originalIndex, 'companyId', selected ? selected.value : '')}
                               placeholder="Select company..."
                               isClearable
@@ -2500,7 +2672,7 @@ export default function EditLacquerPlan() {
                             <label className="form-label fw-bold small text-primary">{labels.brand} <span className="text-danger">*</span></label>
                             <Select
                               options={brandOptions}
-                              value={brandOptions.find(o => o.value === gBrandId) || null}
+                              value={brandOptions.find(o => String(o.value) === String(gBrandId)) || null}
                               onChange={(selected) => handleRowChange(group.items[0].originalIndex, 'brandId', selected ? selected.value : '')}
                               placeholder={gCompanyId ? "Select brand..." : "Select company first..."}
                               isDisabled={!gCompanyId}
@@ -2513,11 +2685,11 @@ export default function EditLacquerPlan() {
                         <div className="d-flex justify-content-between align-items-center mb-3 pb-2 border-bottom lacquer-plan-group-toolbar">
                           {(() => {
                             const companyName = gCompanyName || `Company ${groupIndex}`;
-                            const brandName = (brandOptions.find(o => o.value === gBrandId)?.label) || `Brand ${groupIndex}`;
+                            const brandName = (brandOptions.find(o => String(o.value) === String(gBrandId))?.label) || '';
                             return (
                               <h5 className="mb-0 text-primary fw-bold">
                                 <i className="bi bi-box-seam me-2"></i>
-                                {`${companyName} - ${brandName}`}
+                                {brandName ? `${companyName} - ${brandName}` : companyName}
                               </h5>
                             );
                           })()}
@@ -2532,22 +2704,22 @@ export default function EditLacquerPlan() {
                           <table className="table table-bordered align-middle table-sm" style={{ minWidth: '2400px' }}>
                             <thead className="table-light">
                               <tr>
-                                <th className="small text-muted text-center align-middle" style={{width: '3%'}}>#</th>
-                                <th className="small text-muted text-center align-middle" style={{width: '12%', minWidth: '200px'}}>Plain Bottle <span className="text-danger">*</span></th>
-                                <th className="small text-muted text-center align-middle" style={{width: '12%', minWidth: '200px'}}>{labels.variant} {!isShrenoSection && <span className="text-danger">*</span>}</th>
-                                <th className="small text-muted text-center align-middle" style={{width: '12%', minWidth: '200px'}}>{labels.coatingShade} <span className="text-danger">*</span></th>
-                                <th className="small text-muted text-center align-middle" style={{width: '6%'}}>{labels.process} <span className="text-danger">*</span></th>
-                                <th className="small text-muted text-center align-middle" style={{width: '6%'}}>{labels.plainStock}</th>
-                                <th className="small text-muted text-center align-middle" style={{width: '7%'}}>{labels.orderQty} <span className="text-danger">*</span></th>
-                                <th className="small text-muted text-center align-middle" style={{width: '9%'}}>{labels.coatingCompletedQty}</th>
-                                <th className="small text-muted text-center align-middle" style={{width: '9%'}}>{labels.balanceToMake}</th>
-                                <th className="small text-muted text-center align-middle" style={{width: '6%'}}>{labels.bottlePerBox}</th>
-                                <th className="small text-muted text-center align-middle" style={{width: '6%'}}>{labels.noOfOrderBoxes}</th>
-                                <th className="small text-muted text-center align-middle" style={{width: '6%'}}>{labels.readyBoxes || 'Ready Boxes'}</th>
-                                <th className="small text-muted text-center align-middle" style={{width: '9%'}}>{labels.dispatchPendingQty}</th>
-                                <th className="small text-muted text-center align-middle" style={{width: '5%'}}>{labels.soldQty}</th>
-                                <th className="small text-muted text-center align-middle" style={{width: '15%', minWidth: '250px'}}>{labels.remarks}</th>
-                                <th className="small text-muted text-center align-middle" style={{width: '3%'}}></th>
+                                <th className="small text-muted text-center align-middle" style={{ width: '3%' }}>#</th>
+                                <th className="small text-muted text-center align-middle" style={{ width: '12%', minWidth: '200px' }}>Plain Bottle <span className="text-danger">*</span></th>
+                                <th className="small text-muted text-center align-middle" style={{ width: '12%', minWidth: '200px' }}>{labels.variant} {!isShrenoSection && <span className="text-danger">*</span>}</th>
+                                <th className="small text-muted text-center align-middle" style={{ width: '12%', minWidth: '200px' }}>{labels.coatingShade} <span className="text-danger">*</span></th>
+                                <th className="small text-muted text-center align-middle" style={{ width: '6%' }}>{labels.process} <span className="text-danger">*</span></th>
+                                <th className="small text-muted text-center align-middle" style={{ width: '6%' }}>{labels.plainStock}</th>
+                                <th className="small text-muted text-center align-middle" style={{ width: '7%' }}>{labels.orderQty} <span className="text-danger">*</span></th>
+                                <th className="small text-muted text-center align-middle" style={{ width: '9%' }}>{labels.coatingCompletedQty}</th>
+                                <th className="small text-muted text-center align-middle" style={{ width: '9%' }}>{labels.balanceToMake}</th>
+                                <th className="small text-muted text-center align-middle" style={{ width: '6%' }}>{labels.bottlePerBox}</th>
+                                <th className="small text-muted text-center align-middle" style={{ width: '6%' }}>{labels.noOfOrderBoxes}</th>
+                                <th className="small text-muted text-center align-middle" style={{ width: '6%' }}>{labels.readyBoxes || 'Ready Boxes'}</th>
+                                <th className="small text-muted text-center align-middle" style={{ width: '9%' }}>{labels.dispatchPendingQty}</th>
+                                <th className="small text-muted text-center align-middle" style={{ width: '5%' }}>{labels.soldQty}</th>
+                                <th className="small text-muted text-center align-middle" style={{ width: '15%', minWidth: '250px' }}>{labels.remarks}</th>
+                                <th className="small text-muted text-center align-middle" style={{ width: '3%' }}></th>
                               </tr>
                             </thead>
                             <tbody className="border-top-0">
@@ -2583,7 +2755,7 @@ export default function EditLacquerPlan() {
                                   const rowPoolKey = getPoolKey(row.companyId, row.bottleName, bottlePerBoxes);
                                   const poolInfo = rowPoolKey ? poolDerivedStats[rowPoolKey] : null;
                                   const currentShownStock = poolInfo !== undefined && poolInfo !== null ? poolInfo.shownStock : (parseFloat(row.plainStock) || 0);
-                                  
+
                                   const warningDetails = stockWarnings[index];
                                   const rowIsExceeding = Boolean(warningDetails?.stockWarning);
                                   const rowTooltip = warningDetails?.warningMessage || '';
@@ -2591,393 +2763,412 @@ export default function EditLacquerPlan() {
                                   const renderShadeGroupCell = true;
                                   const renderProcessCell = true;
 
-                                // Determine available plain bottle options for this row/section
-                                const currentPlainVal = row.plainBottle || row.bottleName;
-                                let availablePlainBottleOptions = filteredBottleOptions;
-                                
-                                // Add ALL plain bottles as options (not just brand-specific ones)
-                                const allPlainBottleOptions = (plainBottleOptions || [])
-                                  .filter(pb => !filteredBottleOptions.some(opt => opt.value === pb.value || normalizeRollOn(opt.label || opt.plainBottleName) === normalizeRollOn(pb.label || pb.plainBottleName)))
-                                  .map(pb => ({ value: pb.value, label: pb.label, plainBottleName: pb.plainBottleName }));
-                                
-                                // Combine: brand bottles first, then all other bottles
-                                availablePlainBottleOptions = [...filteredBottleOptions, ...allPlainBottleOptions].sort((a, b) => (a.label || '').localeCompare(b.label || '', undefined, { numeric: true, sensitivity: 'base' }));
-                                
-                                // Build variant-related bottles set (for use in filterOption)
-                                let bottleNamesForCurrentVariant = null;
-                                const currentVarId = (row.variantId && row.variantId.length > 0) ? row.variantId[0] : null;
-                                if (currentVarId) {
-                                  const currentVar = (variants || []).find(v => v._id === currentVarId);
-                                  if (currentVar && currentVar.variantName) {
-                                    const selectedVariantName = currentVar.variantName.trim().toUpperCase();
-                                    
-                                    // Find ALL variants with this same variantName across all specs
-                                    const allVariantsWithSameName = (variants || []).filter(v => 
-                                      v.variantName && v.variantName.trim().toUpperCase() === selectedVariantName
-                                    );
-                                    
-                                    // Get all unique bottle spec IDs from all these variants
-                                    const bottleSpecIds = new Set(allVariantsWithSameName.map(v => (v.bottleSpecId?._id || v.bottleSpecId)?.toString()).filter(Boolean));
-                                    
-                                    // Get all bottle names from these specs
-                                    bottleNamesForCurrentVariant = new Set((bottleSpecs || [])
-                                      .filter(bs => bottleSpecIds.has(bs._id?.toString()))
-                                      .map(bs => bs.bottleName?.trim().toUpperCase())
-                                      .filter(Boolean)
-                                    );
-                                  }
-                                }
+                                  // Determine available plain bottle options for this row/section
+                                  const currentPlainVal = row.plainBottle || row.bottleName;
+                                  let availablePlainBottleOptions = filteredBottleOptions;
 
-                                if (currentPlainVal && !availablePlainBottleOptions.some(o => o.value === currentPlainVal)) {
-                                  availablePlainBottleOptions = [{ value: currentPlainVal, label: currentPlainVal }, ...availablePlainBottleOptions].sort((a, b) => (a.label || '').localeCompare(b.label || '', undefined, { numeric: true, sensitivity: 'base' }));
-                                }
-                                
-                                const selectedPlain = (currentPlainVal || '').trim();
-                                let groupedBottleNames = new Set();
-                                if (selectedPlain) {
-                                  groupedBottleNames.add(selectedPlain.toUpperCase());
-                                  const matchedBox = (bottlePerBoxes || []).find(b => 
-                                    (b.plainBottleName || b.bottleName || '').trim().toLowerCase() === selectedPlain.toLowerCase()
-                                  );
-                                  if (matchedBox) {
-                                    const names = (Array.isArray(matchedBox.bottleNames) && matchedBox.bottleNames.length > 0)
-                                      ? matchedBox.bottleNames
-                                      : [matchedBox.bottleName || matchedBox.plainBottleName].filter(Boolean);
-                                    names.forEach(n => groupedBottleNames.add(n.trim().toUpperCase()));
-                                  }
-                                }
+                                  // Add ALL plain bottles as options (not just brand-specific ones)
+                                  const allPlainBottleOptions = (plainBottleOptions || [])
+                                    .filter(pb => !filteredBottleOptions.some(opt => opt.value === pb.value || normalizeRollOn(opt.label || opt.plainBottleName) === normalizeRollOn(pb.label || pb.plainBottleName)))
+                                    .map(pb => ({ value: pb.value, label: pb.label, plainBottleName: pb.plainBottleName }));
 
-                                const matchingSpecs = (bottleSpecs || []).filter(bs => {
-                                  const specBrandId = (bs.brandId?._id || bs.brandId)?.toString();
-                                  if (gBrandId && specBrandId !== gBrandId.toString()) return false;
-                                  if (!gBrandId && gCompanyId && (!specBrandId || !companyBrandIds.has(specBrandId))) return false;
+                                  // Combine: brand bottles first, then all other bottles
+                                  availablePlainBottleOptions = [...filteredBottleOptions, ...allPlainBottleOptions].sort((a, b) => (a.label || '').localeCompare(b.label || '', undefined, { numeric: true, sensitivity: 'base' }));
+
+                                  // Build variant-related bottles set (for use in filterOption)
+                                  let bottleNamesForCurrentVariant = null;
+                                  const currentVarId = (row.variantId && row.variantId.length > 0) ? row.variantId[0] : null;
+                                  if (currentVarId) {
+                                    const currentVar = (variants || []).find(v => v._id === currentVarId);
+                                    if (currentVar && currentVar.variantName) {
+                                      const selectedVariantName = currentVar.variantName.trim().toUpperCase();
+
+                                      // Find ALL variants with this same variantName across all specs
+                                      const allVariantsWithSameName = (variants || []).filter(v =>
+                                        v.variantName && v.variantName.trim().toUpperCase() === selectedVariantName
+                                      );
+
+                                      // Get all unique bottle spec IDs from all these variants
+                                      const bottleSpecIds = new Set(allVariantsWithSameName.map(v => (v.bottleSpecId?._id || v.bottleSpecId)?.toString()).filter(Boolean));
+
+                                      // Get all bottle names from these specs
+                                      bottleNamesForCurrentVariant = new Set((bottleSpecs || [])
+                                        .filter(bs => bottleSpecIds.has(bs._id?.toString()))
+                                        .map(bs => bs.bottleName?.trim().toUpperCase())
+                                        .filter(Boolean)
+                                      );
+                                    }
+                                  }
+
+                                  if (currentPlainVal && !availablePlainBottleOptions.some(o => o.value === currentPlainVal)) {
+                                    availablePlainBottleOptions = [{ value: currentPlainVal, label: currentPlainVal }, ...availablePlainBottleOptions].sort((a, b) => (a.label || '').localeCompare(b.label || '', undefined, { numeric: true, sensitivity: 'base' }));
+                                  }
+
+                                  const selectedPlain = (currentPlainVal || '').trim();
+                                  let groupedBottleNames = new Set();
                                   if (selectedPlain) {
-                                    const specBName = (bs.bottleName || '').trim().toUpperCase();
-                                    return groupedBottleNames.has(specBName);
+                                    groupedBottleNames.add(selectedPlain.toUpperCase());
+                                    const matchedBox = (bottlePerBoxes || []).find(b =>
+                                      (b.plainBottleName || b.bottleName || '').trim().toLowerCase() === selectedPlain.toLowerCase()
+                                    );
+                                    if (matchedBox) {
+                                      const names = (Array.isArray(matchedBox.bottleNames) && matchedBox.bottleNames.length > 0)
+                                        ? matchedBox.bottleNames
+                                        : [matchedBox.bottleName || matchedBox.plainBottleName].filter(Boolean);
+                                      names.forEach(n => groupedBottleNames.add(n.trim().toUpperCase()));
+                                    }
                                   }
-                                  return true;
-                                });
-                                const matchingSpecIdSet = new Set(
-                                  matchingSpecs.map(bs => (bs._id?._id || bs._id)?.toString()).filter(Boolean)
-                                );
-                                const variantSelectionKey = getExpandedVariantSelectionKey(gCompanyId, gBrandId, selectedPlain);
-                                const expandedVariants = connectedVariantsBySelection[variantSelectionKey];
-                                const variantSource = Array.isArray(expandedVariants) ? expandedVariants : (variants || []);
-                                (expandedVariants || []).forEach(v => {
-                                  const variantSpecId = (v.bottleSpecId?._id || v.bottleSpecId)?.toString();
-                                  if (variantSpecId) matchingSpecIdSet.add(variantSpecId);
-                                });
 
-                                const selectedSiblingVariantNames = new Set(
-                                  group.items
-                                    .filter((r, i) => i !== localIndex && (r.plainBottle || r.bottleName) && (r.plainBottle || r.bottleName).trim().toUpperCase() === (row.plainBottle || row.bottleName || '').trim().toUpperCase())
-                                    .flatMap(r => r.variantId || [])
-                                    .map(vid => (variants || []).find(v => v._id === vid)?.variantName?.trim().toUpperCase())
-                                    .filter(Boolean)
-                                );
-
-                                const seenVariantNames = new Set();
-                                const variantOptions = [];
-                                variantSource
-                                  .filter(v => {
-                                    const vSpec = v.bottleSpecId;
-                                    const vSpecId = (vSpec?._id || vSpec)?.toString();
-                                    if (vSpecId && matchingSpecIdSet.has(vSpecId)) return true;
-                                    if (vSpec && typeof vSpec === 'object' && vSpec.bottleName) {
-                                      const vBrandId = (vSpec.brandId?._id || vSpec.brandId)?.toString();
-                                      if (gBrandId && vBrandId && vBrandId !== gBrandId.toString()) return false;
-                                      const vBName = (vSpec.bottleName || '').trim().toUpperCase();
-                                      if (selectedPlain && !groupedBottleNames.has(vBName)) return false;
-                                      return true;
+                                  const matchingSpecs = (bottleSpecs || []).filter(bs => {
+                                    const specBrandId = (bs.brandId?._id || bs.brandId)?.toString();
+                                    if (gBrandId && specBrandId !== gBrandId.toString()) return false;
+                                    if (!gBrandId && gCompanyId && (!specBrandId || !companyBrandIds.has(specBrandId))) return false;
+                                    if (selectedPlain) {
+                                      const specBName = (bs.bottleName || '').trim().toUpperCase();
+                                      return groupedBottleNames.has(specBName);
                                     }
-                                    return false;
-                                  })
-                                  .filter(v => v.variantName)
-                                  .forEach(v => {
-                                    const vNameUpper = v.variantName.trim().toUpperCase();
-                                    if (!seenVariantNames.has(vNameUpper) && !selectedSiblingVariantNames.has(vNameUpper)) {
-                                      seenVariantNames.add(vNameUpper);
-                                      const groupOrder = Number(v.bottleGroupOrder) || 0;
-                                      variantOptions.push({
-                                        value: v._id,
-                                        label: v.variantName.trim(),
-                                        bottleName: String(v.connectedBottleName || v.bottleSpecId?.bottleName || '').trim(),
-                                        isConnectedBottle: Array.isArray(expandedVariants) && groupOrder > 0,
-                                        groupOrder
-                                      });
-                                    }
+                                    return true;
                                   });
-                                variantOptions.sort((a, b) => a.groupOrder - b.groupOrder || a.label.localeCompare(b.label));
+                                  const matchingSpecIdSet = new Set(
+                                    matchingSpecs.map(bs => (bs._id?._id || bs._id)?.toString()).filter(Boolean)
+                                  );
+                                  const variantSelectionKey = getExpandedVariantSelectionKey(gCompanyId, gBrandId, selectedPlain);
+                                  const expandedVariants = connectedVariantsBySelection[variantSelectionKey];
+                                  const variantSource = Array.isArray(expandedVariants) ? expandedVariants : (variants || []);
+                                  (expandedVariants || []).forEach(v => {
+                                    const variantSpecId = (v.bottleSpecId?._id || v.bottleSpecId)?.toString();
+                                    if (variantSpecId) matchingSpecIdSet.add(variantSpecId);
+                                  });
 
-                                const uniqueVariantIds = Array.from(new Set(row.variantId || []));
-                                const selectedVariantObjects = uniqueVariantIds.map(vid => {
-                                  const found = variantOptions.find(o => o.value === vid);
-                                  if (found) return found;
-                                  const vObj = variantSource.find(v => v._id === vid);
-                                  return vObj ? { value: vid, label: vObj.variantName } : null;
-                                }).filter(Boolean);
+                                  const selectedSiblingVariantNames = new Set(
+                                    group.items
+                                      .filter((r, i) => i !== localIndex && (r.plainBottle || r.bottleName) && (r.plainBottle || r.bottleName).trim().toUpperCase() === (row.plainBottle || row.bottleName || '').trim().toUpperCase())
+                                      .flatMap(r => r.variantId || [])
+                                      .map(vid => (variants || []).find(v => v._id === vid)?.variantName?.trim().toUpperCase())
+                                      .filter(Boolean)
+                                  );
 
-                                return (
-                                  <tr key={index}>
-                                    <td className="text-center text-muted">{localIndex + 1}</td>
-                                    {renderGroupCell && (
-                                      <td rowSpan={rowSpan} className="align-middle" style={{ backgroundColor: isGrouped ? '#f8f9fa' : 'inherit' }}>
-                                        <CreatableSelect
-                                          options={availablePlainBottleOptions}
-                                          value={availablePlainBottleOptions.find(opt => opt.value === (row.plainBottleId || currentPlainVal)) || (currentPlainVal ? { value: currentPlainVal, label: currentPlainVal } : null)}
-                                          onChange={(selected) => {
-                                            if (!selected) {
-                                              handleRowChange(index, 'plainBottleId', '');
-                                            } else {
-                                              // Get the bottle name from the selected option
-                                              const selectedBottleName = selected.plainBottleName || selected.label;
-                                              
-                                              // Look up the actual BottlePerBox data
-                                              const bottlePerBoxData = (bottlePerBoxes || []).find(b =>
-                                                String(b._id) === String(selected.value) ||
-                                                normalizeRollOn(b.plainBottleName || b.bottleName || '').trim() === normalizeRollOn(selectedBottleName || '').trim()
-                                              );
-                                              
-                                              const bottleNameSet = new Set([
-                                                selectedBottleName,
-                                                ...(bottlePerBoxData?.bottleNames || [])
-                                              ].map(normalizeRollOn).filter(Boolean));
-                                              const hasBrandSpec = (bottleSpecs || []).some(spec =>
-                                                (spec.brandId?._id || spec.brandId)?.toString() === gBrandId?.toString() &&
-                                                bottleNameSet.has(normalizeRollOn(spec.bottleName))
-                                              );
+                                  const seenVariantNames = new Set();
+                                  const variantOptions = [];
+                                  variantSource
+                                    .filter(v => {
+                                      const vSpec = v.bottleSpecId;
+                                      const vSpecId = (vSpec?._id || vSpec)?.toString();
+                                      if (vSpecId && matchingSpecIdSet.has(vSpecId)) return true;
+                                      if (vSpec && typeof vSpec === 'object' && vSpec.bottleName) {
+                                        const vBrandId = (vSpec.brandId?._id || vSpec.brandId)?.toString();
+                                        if (gBrandId && vBrandId && vBrandId !== gBrandId.toString()) return false;
+                                        const vBName = (vSpec.bottleName || '').trim().toUpperCase();
+                                        if (selectedPlain && !groupedBottleNames.has(vBName)) return false;
+                                        return true;
+                                      }
+                                      return false;
+                                    })
+                                    .filter(v => v.variantName)
+                                    .forEach(v => {
+                                      const vNameUpper = v.variantName.trim().toUpperCase();
+                                      if (!seenVariantNames.has(vNameUpper) && !selectedSiblingVariantNames.has(vNameUpper)) {
+                                        seenVariantNames.add(vNameUpper);
+                                        const groupOrder = Number(v.bottleGroupOrder) || 0;
+                                        variantOptions.push({
+                                          value: v._id,
+                                          label: v.variantName.trim(),
+                                          bottleName: String(v.connectedBottleName || v.bottleSpecId?.bottleName || '').trim(),
+                                          isConnectedBottle: Array.isArray(expandedVariants) && groupOrder > 0,
+                                          groupOrder
+                                        });
+                                      }
+                                    });
+                                  variantOptions.sort((a, b) => a.groupOrder - b.groupOrder || a.label.localeCompare(b.label));
 
-                                              if (bottlePerBoxData && hasBrandSpec) {
-                                                // Bottle exists in master - proceed normally
-                                                handleRowChange(index, 'plainBottleId', selected.value);
-                                                
-                                                // Auto-populate boxQty if bottle has bottlePerBox value
-                                                if (bottlePerBoxData && bottlePerBoxData.bottlePerBox) {
-                                                  handleRowChange(index, 'boxQty', bottlePerBoxData.bottlePerBox);
-                                                }
-                                              } else {
-                                                // Bottle does NOT exist in master - show modal to create it
-                                                setMissingPlainBottleData({
-                                                  bottleName: selectedBottleName,
-                                                  companyId: gCompanyId || '',
-                                                  brandId: gBrandId || '',
-                                                  companyName: companies.find(c => c._id === gCompanyId)?.name || '',
-                                                  brandName: brands.find(b => b._id === gBrandId)?.name || '',
-                                                  bottlePerBox: bottlePerBoxData?.bottlePerBox ?? '',
-                                                  printingTypeId: '',
-                                                  printingColorId: '',
-                                                  rowIndex: index,
-                                                  status: true
-                                                });
-                                                setShowMissingPlainBottleModal(true);
-                                              }
-                                            }
-                                          }}
-                                          onCreateOption={(inputValue) => {
-                                             // Open modal to create new plain bottle
-                                             setMissingPlainBottleData({
-                                               bottleName: inputValue.trim(),
-                                               companyId: gCompanyId || '',
-                                               brandId: gBrandId || '',
-                                               companyName: companies.find(c => c._id === gCompanyId)?.name || '',
-                                               brandName: brands.find(b => b._id === gBrandId)?.name || '',
-                                               bottlePerBox: '',
-                                               printingTypeId: '',
-                                               printingColorId: '',
-                                               rowIndex: index,
-                                               status: true
-                                             });
-                                             setShowMissingPlainBottleModal(true);
-                                           }}
-                                          filterOption={(option, rawInput) => {
-                                            if (!rawInput) {
-                                              // No search input - show ONLY brand-specific bottles
-                                              return filteredBottleOptions.some(opt => opt.value === option.value);
-                                            }
-                                            
-                                            // User is searching
-                                            const searchUpper = rawInput.trim().toUpperCase();
-                                            const optionUpper = option.label.toUpperCase();
-                                            
-                                            // Must match the search text
-                                            if (!optionUpper.includes(searchUpper)) {
-                                              return false;
-                                            }
-                                            
-                                            // If a variant is selected, only show bottles related to that variant
-                                            if (bottleNamesForCurrentVariant && bottleNamesForCurrentVariant.size > 0) {
-                                              return bottleNamesForCurrentVariant.has(optionUpper);
-                                            }
-                                            
-                                            // Otherwise show all matching bottles
-                                            return true;
-                                          }}
-                                          placeholder={gBrandId ? "Select or type new Plain Bottle..." : "Select brand first..."}
-                                          isDisabled={!gBrandId}
-                                          isClearable
-                                          menuPortalTarget={document.body}
-                                          styles={{ menuPortal: base => ({ ...base, zIndex: 9999 }) }}
-                                          isSearchable
-                                          allowCreateWhileLoading={true}
-                                        />
-                                      </td>
-                                    )}
-                                    <td>
-                                       <div className="d-flex align-items-start gap-1">
-                                         <div className="flex-grow-1" style={{ minWidth: 0 }}>
-                                           <Select
-                                             isMulti
-                                             options={variantOptions}
-                                             value={selectedVariantObjects}
-                                             onChange={(selected) => handleRowChange(index, 'variantId', selected ? selected.map(s => s.value) : [])}
-                                             placeholder={isShrenoSection ? "Variant (optional)..." : "Variant..."}
-                                             isClearable
-                                             required={!isShrenoSection}
-                                             menuPortalTarget={document.body}
-                                             formatOptionLabel={(option, { context }) => context === 'menu' ? (
-                                               <span>
-                                                 {option.label}
-                                                 {option.isConnectedBottle && <small className="text-muted ms-1">{option.bottleName}</small>}
-                                               </span>
-                                             ) : option.label}
-                                             styles={{ 
-                                               menuPortal: base => ({ ...base, zIndex: 9999 }),
-                                               valueContainer: base => ({ ...base, flexWrap: 'nowrap' }),
-                                               multiValue: base => ({ ...base, minWidth: 0 }),
-                                               multiValueLabel: base => ({ ...base, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' })
-                                             }}
-                                           />
-                                         </div>
-                                         {(!row.variantId || row.variantId.length === 0) && (
-                                           <button
-                                             type="button"
-                                             onClick={() => handleAddVariantClick(row.bottleName || row.plainBottle, gBrandId, index, row.colour)}
-                                             className="btn btn-outline-primary px-2 shadow-none d-flex align-items-center justify-content-center gap-1"
-                                             style={{ height: '38px', fontSize: '0.875rem' }}
-                                             title="Add New Variant"
-                                             disabled={!(row.bottleName || row.plainBottle) || !gBrandId}
-                                           >
-                                             <i className="bi bi-plus-lg" style={{ fontSize: '0.8rem' }}></i> Add
-                                           </button>
-                                         )}
-                                       </div>
-                                       {connectedVariantErrors[variantSelectionKey] && (
-                                         <div className="small text-danger mt-1">{connectedVariantErrors[variantSelectionKey]}</div>
-                                       )}
-                                       {(row.bottleName || row.plainBottle) && variantOptions.length === 0 && !isShrenoSection && (
-                                         <div style={{ fontSize: '0.7rem' }} className="text-warning mt-1">
-                                           <i className="bi bi-exclamation-triangle-fill me-1"></i>
-                                           No variants. <button type="button" onClick={() => handleAddVariantClick(row.bottleName || row.plainBottle, gBrandId, index, row.colour)} className="text-decoration-underline text-warning fw-bold btn btn-link p-0 border-0 align-baseline" style={{ fontSize: 'inherit' }}>Add Variant</button>
-                                         </div>
-                                       )}
-                                     </td>
-                                    <td className="align-middle">
-                                      {(() => {
-                                        const companyName = (companies || []).find(c => (c._id || c)?.toString() === (row.companyId?._id || row.companyId)?.toString())?.name || '';
-                                        const isShrenoShadeRow = companyName.toLowerCase().includes('shreno');
-                                        const shadeValue = isShrenoShadeRow
-                                          ? (Array.isArray(row.colourSelection) ? row.colourSelection : (row.colour ? [row.colour] : [])).map(s => ({ value: s, label: s }))
-                                          : (row.colour ? [{ value: row.colour, label: row.colour }] : []);
+                                  const uniqueVariantIds = Array.from(new Set(row.variantId || []));
+                                  const selectedVariantObjects = uniqueVariantIds.map(vid => {
+                                    const found = variantOptions.find(o => o.value === vid);
+                                    if (found) return found;
+                                    const vObj = variantSource.find(v => v._id === vid);
+                                    return vObj ? { value: vid, label: vObj.variantName } : null;
+                                  }).filter(Boolean);
+                                  if (selectedVariantObjects.length === 0 && row.variantName) {
+                                    selectedVariantObjects.push({
+                                      value: '__temporary_variant__',
+                                      label: row.variantName,
+                                      isTemporaryVariant: true
+                                    });
+                                  }
 
-                                        return (
+                                  return (
+                                    <tr key={index}>
+                                      <td className="text-center text-muted">{localIndex + 1}</td>
+                                      {renderGroupCell && (
+                                        <td rowSpan={rowSpan} className="align-middle" style={{ backgroundColor: isGrouped ? '#f8f9fa' : 'inherit' }}>
                                           <CreatableSelect
-                                            isMulti={isShrenoShadeRow}
-                                            options={uniqueCoatingShades}
-                                            value={isShrenoShadeRow ? shadeValue : (shadeValue[0] || null)}
+                                            options={availablePlainBottleOptions}
+                                            value={availablePlainBottleOptions.find(opt => opt.value === (row.plainBottleId || currentPlainVal)) || (currentPlainVal ? { value: currentPlainVal, label: currentPlainVal } : null)}
                                             onChange={(selected) => {
-                                              if (isShrenoShadeRow) {
-                                                handleRowChange(index, 'colour', selected ? selected.map(s => s.value) : []);
-                                                return;
+                                              if (!selected) {
+                                                handleRowChange(index, 'plainBottleId', '');
+                                              } else {
+                                                // Get the bottle name from the selected option
+                                                const selectedBottleName = selected.plainBottleName || selected.label;
+
+                                                // Look up the actual BottlePerBox data
+                                                const bottlePerBoxData = (bottlePerBoxes || []).find(b =>
+                                                  String(b._id) === String(selected.value) ||
+                                                  normalizeRollOn(b.plainBottleName || b.bottleName || '').trim() === normalizeRollOn(selectedBottleName || '').trim()
+                                                );
+
+                                                const bottleNameSet = new Set([
+                                                  selectedBottleName,
+                                                  ...(bottlePerBoxData?.bottleNames || [])
+                                                ].map(normalizeRollOn).filter(Boolean));
+                                                const hasBrandSpec = (bottleSpecs || []).some(spec =>
+                                                  (spec.brandId?._id || spec.brandId)?.toString() === gBrandId?.toString() &&
+                                                  bottleNameSet.has(normalizeRollOn(spec.bottleName))
+                                                );
+
+                                                if (bottlePerBoxData && hasBrandSpec) {
+                                                  // Bottle exists in master - proceed normally
+                                                  handleRowChange(index, 'plainBottleId', selected.value);
+
+                                                  // Auto-populate boxQty if bottle has bottlePerBox value
+                                                  if (bottlePerBoxData && bottlePerBoxData.bottlePerBox) {
+                                                    handleRowChange(index, 'boxQty', bottlePerBoxData.bottlePerBox);
+                                                  }
+                                                } else {
+                                                  // Bottle does NOT exist in master - show modal to create it
+                                                  setMissingPlainBottleData({
+                                                    bottleName: selectedBottleName,
+                                                    companyId: gCompanyId || '',
+                                                    brandId: gBrandId || '',
+                                                    companyName: companies.find(c => c._id === gCompanyId)?.name || '',
+                                                    brandName: brands.find(b => b._id === gBrandId)?.name || '',
+                                                    bottlePerBox: bottlePerBoxData?.bottlePerBox ?? '',
+                                                    printingTypeId: '',
+                                                    printingColorId: '',
+                                                    rowIndex: index,
+                                                    status: true
+                                                  });
+                                                  setShowMissingPlainBottleModal(true);
+                                                }
                                               }
-                                              handleRowChange(index, 'colour', selected ? selected.value : '');
                                             }}
-                                            placeholder={isShrenoShadeRow ? 'Shades...' : 'Shade...'}
+                                            onCreateOption={(inputValue) => {
+                                              // Open modal to create new plain bottle
+                                              setMissingPlainBottleData({
+                                                bottleName: inputValue.trim(),
+                                                companyId: gCompanyId || '',
+                                                brandId: gBrandId || '',
+                                                companyName: companies.find(c => c._id === gCompanyId)?.name || '',
+                                                brandName: brands.find(b => b._id === gBrandId)?.name || '',
+                                                bottlePerBox: '',
+                                                printingTypeId: '',
+                                                printingColorId: '',
+                                                rowIndex: index,
+                                                status: true
+                                              });
+                                              setShowMissingPlainBottleModal(true);
+                                            }}
+                                            filterOption={(option, rawInput) => {
+                                              if (!rawInput) {
+                                                // No search input - show ONLY brand-specific bottles
+                                                return filteredBottleOptions.some(opt => opt.value === option.value);
+                                              }
+
+                                              // User is searching
+                                              const searchUpper = rawInput.trim().toUpperCase();
+                                              const optionUpper = option.label.toUpperCase();
+
+                                              // Must match the search text
+                                              if (!optionUpper.includes(searchUpper)) {
+                                                return false;
+                                              }
+
+                                              // If a variant is selected, only show bottles related to that variant
+                                              if (bottleNamesForCurrentVariant && bottleNamesForCurrentVariant.size > 0) {
+                                                return bottleNamesForCurrentVariant.has(optionUpper);
+                                              }
+
+                                              // Otherwise show all matching bottles
+                                              return true;
+                                            }}
+                                            placeholder={gBrandId ? "Select or type new Plain Bottle..." : "Select brand first..."}
+                                            isDisabled={false}
                                             isClearable
-                                            required
                                             menuPortalTarget={document.body}
                                             styles={{ menuPortal: base => ({ ...base, zIndex: 9999 }) }}
-                                            isValidNewOption={(inputValue, selectValue, selectOptions) => {
-                                              if (!inputValue) return false;
-                                              const lowerInput = inputValue.trim().toLowerCase();
-                                              return !selectOptions.some(opt => opt.label.toLowerCase().includes(lowerInput));
-                                            }}
-                                            formatCreateLabel={(inputValue) => `Create "${inputValue}"`}
+                                            isSearchable
+                                            allowCreateWhileLoading={true}
                                           />
-                                        );
-                                      })()}
-                                    </td>
-                                    <td className="align-middle">
-                                      <select className="form-select form-select-sm shadow-none" value={row.process} onChange={(e) => handleRowChange(index, 'process', e.target.value)} required>
-                                        <option value="C">C</option>
-                                        <option value="C+P">C+P</option>
-                                        <option value="C+F">C+F</option>
-                                        {!["C", "C+P", "C+F"].includes(row.process) && row.process && (
-                                          <option value={row.process}>{row.process}</option>
+                                          {row.bottleNotInMaster && (
+                                            <div className="small text-warning fw-semibold mt-1">
+                                              <span title="Not in master">{row.bottleName || row.plainBottle} <span className="text-danger fw-bold">*</span></span> - not in master
+                                            </div>
+                                          )}
+                                        </td>
+                                      )}
+                                      <td>
+                                        <div className="d-flex align-items-start gap-1">
+                                          <div className="flex-grow-1" style={{ minWidth: 0 }}>
+                                            <Select
+                                              isMulti
+                                              options={variantOptions}
+                                              value={selectedVariantObjects}
+                                              onChange={(selected) => handleRowChange(index, 'variantId', selected ? selected.map(s => s.value) : [])}
+                                              placeholder={isShrenoSection ? "Variant (optional)..." : "Variant..."}
+                                              isClearable
+                                              required={!isShrenoSection && !row.variantName}
+                                              menuPortalTarget={document.body}
+                                              formatOptionLabel={(option, { context }) => context === 'menu' ? (
+                                                <span>
+                                                  {option.label}
+                                                  {option.isConnectedBottle && <small className="text-muted ms-1">{option.bottleName}</small>}
+                                                </span>
+                                              ) : option.label}
+                                              styles={{
+                                                menuPortal: base => ({ ...base, zIndex: 9999 }),
+                                                valueContainer: base => ({ ...base, flexWrap: 'nowrap' }),
+                                                multiValue: base => ({ ...base, minWidth: 0 }),
+                                                multiValueLabel: base => ({ ...base, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' })
+                                              }}
+                                            />
+                                          </div>
+                                          {(!row.variantId || row.variantId.length === 0) && (
+                                            <button
+                                              type="button"
+                                              onClick={() => handleAddVariantClick(row.bottleName || row.plainBottle, gBrandId, index, row.colour)}
+                                              className="btn btn-outline-primary px-2 shadow-none d-flex align-items-center justify-content-center gap-1"
+                                              style={{ height: '38px', fontSize: '0.875rem' }}
+                                              title="Add New Variant"
+                                              disabled={!(row.bottleName || row.plainBottle) || !gBrandId}
+                                            >
+                                              <i className="bi bi-plus-lg" style={{ fontSize: '0.8rem' }}></i> Add
+                                            </button>
+                                          )}
+                                        </div>
+                                        {connectedVariantErrors[variantSelectionKey] && (
+                                          <div className="small text-danger mt-1">{connectedVariantErrors[variantSelectionKey]}</div>
                                         )}
-                                      </select>
-                                    </td>
-                                    {renderGroupCell && (
-                                      <td rowSpan={rowSpan} className={`align-middle text-center ${rowIsExceeding ? 'bg-warning text-dark' : ''}`} style={{ backgroundColor: isGrouped && !rowIsExceeding ? '#f8f9fa' : undefined }} title={rowTooltip}>
+                                        {(row.variantNotInMaster || row.variantLinkedToDifferentBottle) && row.variantName && (
+                                            <div className="small text-warning fw-semibold mt-1">
+                                              <span title={row.variantLinkedToDifferentBottle ? "Variant is in the master but not linked to this bottle" : "Not in master"}>
+                                                {row.variantName} <span className="text-danger fw-bold">*</span>
+                                              </span> - {row.variantLinkedToDifferentBottle ? "not linked to this bottle" : "not in master"}
+                                            </div>
+                                          )}
+                                        {(row.bottleName || row.plainBottle) && variantOptions.length === 0 && !isShrenoSection && (
+                                          <div style={{ fontSize: '0.7rem' }} className="text-warning mt-1">
+                                            <i className="bi bi-exclamation-triangle-fill me-1"></i>
+                                            No variants. <button type="button" onClick={() => handleAddVariantClick(row.bottleName || row.plainBottle, gBrandId, index, row.colour)} className="text-decoration-underline text-warning fw-bold btn btn-link p-0 border-0 align-baseline" style={{ fontSize: 'inherit' }}>Add Variant</button>
+                                          </div>
+                                        )}
+                                      </td>
+                                      <td className="align-middle">
                                         {(() => {
-                                          const pk = getPoolKey(row.companyId, row.bottleName || row.plainBottle, bottlePerBoxes);
-                                          const preview = stockWarnings[index];
-                                          const poolData = openingStockMap[pk] || {};
-                                          if (poolData?.error || (stockWarningPreviewError && !preview && poolData?.plainStock === undefined)) {
-                                            return <div className="text-danger small fw-semibold text-center" title={poolData?.errorMessage || 'Stock unavailable'}>Stock unavailable</div>;
-                                          }
-                                          const activeLineKeys = getActiveLineKeys(pk, poolData, row, poolLinesMap, poolSourcesMap, companies);
-                                          let cellStock;
-                                          if (preview && preview.plainStock !== undefined && preview.plainStock !== null) {
-                                            cellStock = preview.plainStock;
-                                          } else if (poolData?.lines && poolData.lines.length > 0) {
-                                            const checkedLines = poolData.lines.filter(l => activeLineKeys.includes(l.key));
-                                            cellStock = checkedLines.reduce((sum, l) => sum + (Number(l.available) || 0), 0);
-                                          } else if (poolData?.sources && poolData.sources.length > 0) {
-                                            const selectedSources = (poolSourcesMap[pk] || row.stockSources || [row.companyId])
-                                              .map(id => (id?._id || id)?.toString())
-                                              .filter(id => (companies || []).some(c => (c._id || c)?.toString() === id));
-                                            const checkedSources = poolData.sources.filter(s => selectedSources.includes((s.companyId?._id || s.companyId)?.toString()));
-                                            cellStock = checkedSources.length > 0
-                                              ? checkedSources.reduce((sum, s) => sum + (Number(s.available) || 0), 0)
-                                              : Number(poolData.selectedPlainStock ?? poolData.plainStock ?? currentShownStock) || 0;
-                                          } else {
-                                            cellStock = Number(poolData.selectedPlainStock ?? poolData.plainStock ?? currentShownStock) || 0;
-                                          }
-                                          return <input type="number" className={`form-control form-control-sm shadow-none text-center ${rowIsExceeding ? 'bg-warning text-dark fw-bold' : ''}`} value={cellStock} readOnly title={rowTooltip} />;
+                                          const companyName = (companies || []).find(c => (c._id || c)?.toString() === (row.companyId?._id || row.companyId)?.toString())?.name || '';
+                                          const isShrenoShadeRow = companyName.toLowerCase().includes('shreno');
+                                          const shadeValue = isShrenoShadeRow
+                                            ? (Array.isArray(row.colourSelection) ? row.colourSelection : (row.colour ? [row.colour] : [])).map(s => ({ value: s, label: s }))
+                                            : (row.colour ? [{ value: row.colour, label: row.colour }] : []);
+
+                                          return (
+                                            <CreatableSelect
+                                              isMulti={isShrenoShadeRow}
+                                              options={uniqueCoatingShades}
+                                              value={isShrenoShadeRow ? shadeValue : (shadeValue[0] || null)}
+                                              onChange={(selected) => {
+                                                if (isShrenoShadeRow) {
+                                                  handleRowChange(index, 'colour', selected ? selected.map(s => s.value) : []);
+                                                  return;
+                                                }
+                                                handleRowChange(index, 'colour', selected ? selected.value : '');
+                                              }}
+                                              placeholder={isShrenoShadeRow ? 'Shades...' : 'Shade...'}
+                                              isClearable
+                                              required
+                                              menuPortalTarget={document.body}
+                                              styles={{ menuPortal: base => ({ ...base, zIndex: 9999 }) }}
+                                              isValidNewOption={(inputValue, selectValue, selectOptions) => {
+                                                if (!inputValue) return false;
+                                                const lowerInput = inputValue.trim().toLowerCase();
+                                                return !selectOptions.some(opt => opt.label.toLowerCase().includes(lowerInput));
+                                              }}
+                                              formatCreateLabel={(inputValue) => `Create "${inputValue}"`}
+                                            />
+                                          );
                                         })()}
-                                        {(() => {
-                                          const hasBottle = Boolean(row.bottleName || row.plainBottle);
-                                          if (!hasBottle) return null;
-                                          const pk = getPoolKey(row.companyId, row.bottleName || row.plainBottle, bottlePerBoxes);
-                                          const selectedSources = (poolSourcesMap[pk] || row.stockSources || [row.companyId]).map(id => (id?._id || id)?.toString()).filter(id => (companies || []).some(c => (c._id || c)?.toString() === id));
-                                          const ownComp = (companies || []).find(c => (c._id?.toString() || c.toString()) === (row.companyId?._id || row.companyId)?.toString());
-                                          const stockSuppliers = (companies || []).filter(c => c.isStockSupplier);
-                                          const poolData = openingStockMap[pk] || {};
-                                          const preview = stockWarnings[index];
-                                          const linesToRender = (preview?.lines && preview.lines.length > 0) ? preview.lines : (poolData?.lines || []);
-                                          if (linesToRender.length < 2) return null;
+                                      </td>
+                                      <td className="align-middle">
+                                        <select className="form-select form-select-sm shadow-none" value={row.process} onChange={(e) => handleRowChange(index, 'process', e.target.value)} required>
+                                          <option value="C">C</option>
+                                          <option value="C+P">C+P</option>
+                                          <option value="C+F">C+F</option>
+                                          {!["C", "C+P", "C+F"].includes(row.process) && row.process && (
+                                            <option value={row.process}>{row.process}</option>
+                                          )}
+                                        </select>
+                                      </td>
+                                      {renderGroupCell && (
+                                        <td rowSpan={rowSpan} className={`align-middle text-center ${rowIsExceeding ? 'bg-warning text-dark' : ''}`} style={{ backgroundColor: isGrouped && !rowIsExceeding ? '#f8f9fa' : undefined }} title={rowTooltip}>
+                                          {(() => {
+                                            const pk = getPoolKey(row.companyId, row.bottleName || row.plainBottle, bottlePerBoxes);
+                                            const preview = stockWarnings[index];
+                                            const poolData = openingStockMap[pk] || {};
+                                            if (poolData?.error || (stockWarningPreviewError && !preview && poolData?.plainStock === undefined)) {
+                                              return <div className="text-danger small fw-semibold text-center" title={poolData?.errorMessage || 'Stock unavailable'}>Stock unavailable</div>;
+                                            }
+                                            const activeLineKeys = getActiveLineKeys(pk, poolData, row, poolLinesMap, poolSourcesMap, companies);
+                                            let cellStock;
+                                            if (preview && preview.plainStock !== undefined && preview.plainStock !== null) {
+                                              cellStock = preview.plainStock;
+                                            } else if (poolData?.lines && poolData.lines.length > 0) {
+                                              const checkedLines = poolData.lines.filter(l => activeLineKeys.includes(l.key));
+                                              cellStock = checkedLines.reduce((sum, l) => sum + (Number(l.available) || 0), 0);
+                                            } else if (poolData?.sources && poolData.sources.length > 0) {
+                                              const selectedSources = (poolSourcesMap[pk] || row.stockSources || [row.companyId])
+                                                .map(id => (id?._id || id)?.toString())
+                                                .filter(id => (companies || []).some(c => (c._id || c)?.toString() === id));
+                                              const checkedSources = poolData.sources.filter(s => selectedSources.includes((s.companyId?._id || s.companyId)?.toString()));
+                                              cellStock = checkedSources.length > 0
+                                                ? checkedSources.reduce((sum, s) => sum + (Number(s.available) || 0), 0)
+                                                : Number(poolData.selectedPlainStock ?? poolData.plainStock ?? currentShownStock) || 0;
+                                            } else {
+                                              cellStock = Number(poolData.selectedPlainStock ?? poolData.plainStock ?? currentShownStock) || 0;
+                                            }
+                                            return <input type="number" className={`form-control form-control-sm shadow-none text-center ${rowIsExceeding ? 'bg-warning text-dark fw-bold' : ''}`} value={cellStock} readOnly title={rowTooltip} />;
+                                          })()}
+                                          {(() => {
+                                            const hasBottle = Boolean(row.bottleName || row.plainBottle);
+                                            if (!hasBottle) return null;
+                                            const pk = getPoolKey(row.companyId, row.bottleName || row.plainBottle, bottlePerBoxes);
+                                            const selectedSources = (poolSourcesMap[pk] || row.stockSources || [row.companyId]).map(id => (id?._id || id)?.toString()).filter(id => (companies || []).some(c => (c._id || c)?.toString() === id));
+                                            const ownComp = (companies || []).find(c => (c._id?.toString() || c.toString()) === (row.companyId?._id || row.companyId)?.toString());
+                                            const stockSuppliers = (companies || []).filter(c => c.isStockSupplier);
+                                            const poolData = openingStockMap[pk] || {};
+                                            const preview = stockWarnings[index];
+                                            const linesToRender = (preview?.lines && preview.lines.length > 0) ? preview.lines : (poolData?.lines || []);
+                                            if (linesToRender.length < 2) return null;
 
-                                          const incomingSources = [
-                                            ...(poolData.eligibleSuppliers || []),
-                                            ...(poolData.eligibleIncomingCompanies || [])
-                                          ].map(source => {
-                                            const sourceId = (source.companyId?._id || source.companyId)?.toString();
-                                            return (companies || []).find(c => (c._id || c).toString() === sourceId) || {
-                                              _id: sourceId,
-                                              name: source.companyName
-                                            };
-                                          });
+                                            const incomingSources = [
+                                              ...(poolData.eligibleSuppliers || []),
+                                              ...(poolData.eligibleIncomingCompanies || [])
+                                            ].map(source => {
+                                              const sourceId = (source.companyId?._id || source.companyId)?.toString();
+                                              return (companies || []).find(c => (c._id || c).toString() === sourceId) || {
+                                                _id: sourceId,
+                                                name: source.companyName
+                                              };
+                                            });
 
-                                          const activeLineKeys = getActiveLineKeys(pk, poolData, row, poolLinesMap, poolSourcesMap, companies);
+                                            const activeLineKeys = getActiveLineKeys(pk, poolData, row, poolLinesMap, poolSourcesMap, companies);
                                             const checkedCount = poolData?.lines && poolData.lines.length > 0
                                               ? poolData.lines.filter(l => activeLineKeys.includes(l.key)).length
                                               : selectedSources.length;
                                             const availableSources = Array.from(new Map(
-                                            [ownComp, ...stockSuppliers, ...incomingSources]
-                                              .filter(Boolean)
-                                              .map(source => [(source._id || source).toString(), source])
-                                          ).values());
-                                          return (
+                                              [ownComp, ...stockSuppliers, ...incomingSources]
+                                                .filter(Boolean)
+                                                .map(source => [(source._id || source).toString(), source])
+                                            ).values());
+                                            return (
                                               <div className="dropdown mt-1 position-relative stock-from-dropdown">
                                                 <button
                                                   className="btn btn-sm btn-outline-secondary py-0 px-1 w-100 dropdown-toggle"
@@ -2990,15 +3181,15 @@ export default function EditLacquerPlan() {
                                                     } else {
                                                       const rect = e.currentTarget.getBoundingClientRect();
                                                       const spaceBelow = window.innerHeight - rect.bottom;
-                                                       const spaceAbove = rect.top;
-                                                       const openUp = spaceBelow < 280 && spaceAbove > spaceBelow;
-                                                       const maxH = Math.min(260, Math.max(100, Math.floor((openUp ? spaceAbove : spaceBelow) - 10)));
-                                                       setDropdownPos({
-                                                         top: openUp ? (rect.top - 4) : (rect.bottom + 4),
-                                                         left: Math.max(10, Math.min(window.innerWidth - 250, rect.left + (rect.width / 2) - 110)),
-                                                         transform: openUp ? 'translateY(-100%)' : 'none',
-                                                         maxHeight: `${maxH}px`
-                                                       });
+                                                      const spaceAbove = rect.top;
+                                                      const openUp = spaceBelow < 280 && spaceAbove > spaceBelow;
+                                                      const maxH = Math.min(260, Math.max(100, Math.floor((openUp ? spaceAbove : spaceBelow) - 10)));
+                                                      setDropdownPos({
+                                                        top: openUp ? (rect.top - 4) : (rect.bottom + 4),
+                                                        left: Math.max(10, Math.min(window.innerWidth - 250, rect.left + (rect.width / 2) - 110)),
+                                                        transform: openUp ? 'translateY(-100%)' : 'none',
+                                                        maxHeight: `${maxH}px`
+                                                      });
                                                       setOpenDropdownPk(pk);
                                                     }
                                                   }}
@@ -3028,7 +3219,7 @@ export default function EditLacquerPlan() {
                                                     }}
                                                     onClick={(e) => e.stopPropagation()}
                                                   >
-                                                  <div className="small fw-bold text-muted mb-1 text-uppercase" style={{ fontSize: '11px' }}>Available Plain Stock:</div>
+                                                    <div className="small fw-bold text-muted mb-1 text-uppercase" style={{ fontSize: '11px' }}>Available Plain Stock:</div>
                                                     {(() => {
                                                       const preview = stockWarnings[index];
                                                       const linesToRender = (preview?.lines && preview.lines.length > 0) ? preview.lines : (poolData?.lines || []);
@@ -3080,43 +3271,43 @@ export default function EditLacquerPlan() {
                                                   document.body
                                                 )}
                                               </div>
-                                          );
-                                        })()}
+                                            );
+                                          })()}
+                                        </td>
+                                      )}
+                                      <td className={rowIsExceeding ? 'bg-warning text-dark' : ''} title={rowTooltip}>
+                                        <input
+                                          type="number"
+                                          className={`form-control form-control-sm shadow-none text-center ${rowIsExceeding ? 'bg-warning text-dark fw-bold' : ''}`}
+                                          value={row.orderQty}
+                                          onChange={(e) => handleRowChange(index, 'orderQty', e.target.value)}
+                                          title={rowTooltip}
+                                          onBlur={() => {
+                                            if (rowIsExceeding && warningDetails?.openingStock !== null) {
+                                              Swal.fire({
+                                                toast: true,
+                                                position: 'top-end',
+                                                icon: 'warning',
+                                                title: labels.orderExceedsOpeningStock || 'Order Qty exceeds opening plain bottle stock',
+                                                text: `Opening Stock: ${warningDetails.openingStock}`,
+                                                showConfirmButton: false,
+                                                timer: 3000
+                                              });
+                                            }
+                                          }}
+                                          min="1"
+                                          required
+                                        />
                                       </td>
-                                    )}
-                                    <td className={rowIsExceeding ? 'bg-warning text-dark' : ''} title={rowTooltip}>
-                                      <input 
-                                        type="number" 
-                                        className={`form-control form-control-sm shadow-none text-center ${rowIsExceeding ? 'bg-warning text-dark fw-bold' : ''}`} 
-                                        value={row.orderQty} 
-                                        onChange={(e) => handleRowChange(index, 'orderQty', e.target.value)}
-                                        title={rowTooltip}
-                                        onBlur={() => {
-                                          if (rowIsExceeding && warningDetails?.openingStock !== null) {
-                                            Swal.fire({
-                                              toast: true,
-                                              position: 'top-end',
-                                              icon: 'warning',
-                                              title: labels.orderExceedsOpeningStock || 'Order Qty exceeds opening plain bottle stock',
-                                              text: `Opening Stock: ${warningDetails.openingStock}`,
-                                              showConfirmButton: false,
-                                              timer: 3000
-                                            });
-                                          }
-                                        }}
-                                        min="1" 
-                                        required 
-                                      />
-                                    </td>
-                                    <td>
-                                      <input
-                                        type="number"
-                                        className={`form-control form-control-sm shadow-none text-center ${poolInfo && poolInfo.isCoatedExceeded ? 'border-danger bg-danger bg-opacity-10 text-danger fw-bold' : ''}`}
-                                        value={row.coatedQty}
-                                        onChange={(e) => handleRowChange(index, 'coatedQty', e.target.value)}
-                                        title={poolInfo && poolInfo.isCoatedExceeded ? `Only ${poolInfo.baseStock} bottles available for ${poolInfo.plainBottleName}` : ''}
-                                      />
-                                      {(() => {
+                                      <td>
+                                        <input
+                                          type="number"
+                                          className={`form-control form-control-sm shadow-none text-center ${poolInfo && poolInfo.isCoatedExceeded ? 'border-danger bg-danger bg-opacity-10 text-danger fw-bold' : ''}`}
+                                          value={row.coatedQty}
+                                          onChange={(e) => handleRowChange(index, 'coatedQty', e.target.value)}
+                                          title={poolInfo && poolInfo.isCoatedExceeded ? `Only ${poolInfo.baseStock} bottles available for ${poolInfo.plainBottleName}` : ''}
+                                        />
+                                        {(() => {
                                           const pk = getPoolKey(row.companyId, row.bottleName || row.plainBottle, bottlePerBoxes);
                                           const poolData = openingStockMap[pk] || {};
                                           const activeKeys = getActiveLineKeys(pk, poolData, row, poolLinesMap, poolSourcesMap, companies);
@@ -3163,7 +3354,7 @@ export default function EditLacquerPlan() {
                                               (a.companyId?._id || a.companyId)?.toString() === line.companyId &&
                                               (!line.bottleId || (a.bottleId?._id || a.bottleId)?.toString() === line.bottleId || (a.bottleName && line.bottleName && a.bottleName.trim().toLowerCase() === line.bottleName.trim().toLowerCase()))
                                             )) || (alloc.length === checkedLines.length && !alloc[0]?.bottleId && !alloc[0]?.bottleName ? alloc[lIdx] : null)
-                                               || (splits.find(s => (s.bottleId?._id || s.bottleId)?.toString() === line.bottleId || (s.bottleName && line.bottleName && s.bottleName.trim().toLowerCase() === line.bottleName.trim().toLowerCase())));
+                                              || (splits.find(s => (s.bottleId?._id || s.bottleId)?.toString() === line.bottleId || (s.bottleName && line.bottleName && s.bottleName.trim().toLowerCase() === line.bottleName.trim().toLowerCase())));
                                             const carriedPartObj = carriedAlloc.find(ca => (
                                               (ca.companyId?._id || ca.companyId)?.toString() === line.companyId &&
                                               (!line.bottleId || (ca.bottleId?._id || ca.bottleId)?.toString() === line.bottleId || (ca.bottleName && line.bottleName && ca.bottleName.trim().toLowerCase() === line.bottleName.trim().toLowerCase()))
@@ -3194,7 +3385,7 @@ export default function EditLacquerPlan() {
                                                     (a.companyId?._id || a.companyId)?.toString() === line.companyId &&
                                                     (!line.bottleId || (a.bottleId?._id || a.bottleId)?.toString() === line.bottleId || (a.bottleName && line.bottleName && a.bottleName.trim().toLowerCase() === line.bottleName.trim().toLowerCase()))
                                                   )) || (alloc.length === checkedLines.length && !alloc[0]?.bottleId && !alloc[0]?.bottleName ? alloc[lIdx] : null)
-                                                     || (splits.find(s => (s.bottleId?._id || s.bottleId)?.toString() === line.bottleId || (s.bottleName && line.bottleName && s.bottleName.trim().toLowerCase() === line.bottleName.trim().toLowerCase())));
+                                                    || (splits.find(s => (s.bottleId?._id || s.bottleId)?.toString() === line.bottleId || (s.bottleName && line.bottleName && s.bottleName.trim().toLowerCase() === line.bottleName.trim().toLowerCase())));
                                                   const carriedPartObjInput = carriedAlloc.find(ca => (
                                                     (ca.companyId?._id || ca.companyId)?.toString() === line.companyId &&
                                                     (!line.bottleId || (ca.bottleId?._id || ca.bottleId)?.toString() === line.bottleId || (ca.bottleName && line.bottleName && ca.bottleName.trim().toLowerCase() === line.bottleName.trim().toLowerCase()))
@@ -3237,162 +3428,162 @@ export default function EditLacquerPlan() {
                                             </div>
                                           );
                                         })()}
-                                      {poolInfo && poolInfo.isCoatedExceeded && (
-                                        <div className="text-danger fw-bold text-center mt-1" style={{ fontSize: '0.72rem', lineHeight: '1.2' }}>
-                                          <i className="bi bi-exclamation-circle-fill me-1"></i>
-                                          Only {poolInfo.baseStock} bottles available for {poolInfo.plainBottleName} (this entry adds up to {poolInfo.totalCoated}).
-                                        </div>
+                                        {poolInfo && poolInfo.isCoatedExceeded && (
+                                          <div className="text-danger fw-bold text-center mt-1" style={{ fontSize: '0.72rem', lineHeight: '1.2' }}>
+                                            <i className="bi bi-exclamation-circle-fill me-1"></i>
+                                            Only {poolInfo.baseStock} bottles available for {poolInfo.plainBottleName} (this entry adds up to {poolInfo.totalCoated}).
+                                          </div>
+                                        )}
+                                      </td>
+                                      <td>
+                                        <input type="number" className="form-control form-control-sm shadow-none text-center" value={row.balanceToMake} onChange={(e) => handleRowChange(index, 'balanceToMake', e.target.value)} />
+                                        {isPlanRowCompleted(row) && (
+                                          <span className="badge bg-success d-block mt-1" style={{ fontSize: 10 }}>COMPLETED</span>
+                                        )}
+                                      </td>
+                                      {renderGroupCell && (
+                                        <td rowSpan={rowSpan} className="align-middle text-center" style={{ backgroundColor: isGrouped ? '#f8f9fa' : 'inherit' }}>
+                                          {(() => {
+                                            const preview = stockWarnings[index] || {};
+                                            const lines = preview.bottlePerBoxLines || row.bottlePerBoxLines || [];
+                                            const breakdown = preview.bottleBreakdown || row.bottleBreakdown || [];
+                                            const isMultiBottle = breakdown.length > 1 || lines.length > 1;
+                                            if (isMultiBottle) {
+                                              return breakdown.length > 0
+                                                ? breakdown.map((line, lineIndex) => (
+                                                  <div key={lineIndex} className="mb-1">
+                                                    {line.bottlePerBox
+                                                      ? <>
+                                                        <div className="small fw-semibold">{line.bottlePerBox}</div>
+                                                        <div className="small text-muted text-nowrap" style={{ fontSize: '0.65rem', lineHeight: 1.1 }}>({line.bottleName})</div>
+                                                      </>
+                                                      : <div className="small text-danger">Missing Bottle Per Box master ({line.bottleName})</div>}
+                                                  </div>
+                                                ))
+                                                : lines.map((line, lineIndex) => (
+                                                  <div key={lineIndex} className="small text-nowrap fw-semibold">{line}</div>
+                                                ));
+                                            }
+                                            return (
+                                              <div>
+                                                <input
+                                                  type="number"
+                                                  className={`form-control form-control-sm shadow-none text-center ${!row.boxQty ? 'border-warning' : ''}`}
+                                                  value={row.boxQty ?? ''}
+                                                  onChange={(e) => handleRowChange(index, 'boxQty', e.target.value)}
+                                                  placeholder="Qty"
+                                                  min="1"
+                                                />
+                                                {!row.boxQty && (
+                                                  <div className="text-danger text-center mt-1" style={{ fontSize: '0.65rem', lineHeight: 1.1 }}>
+                                                    No Master (Enter Qty)
+                                                  </div>
+                                                )}
+                                              </div>
+                                            );
+                                          })()}
+                                        </td>
                                       )}
-                                    </td>
-                                    <td>
-                                      <input type="number" className="form-control form-control-sm shadow-none text-center" value={row.balanceToMake} onChange={(e) => handleRowChange(index, 'balanceToMake', e.target.value)} />
-                                      {isPlanRowCompleted(row) && (
-                                        <span className="badge bg-success d-block mt-1" style={{ fontSize: 10 }}>COMPLETED</span>
-                                      )}
-                                    </td>
-                                    {renderGroupCell && (
-                                      <td rowSpan={rowSpan} className="align-middle text-center" style={{ backgroundColor: isGrouped ? '#f8f9fa' : 'inherit' }}>
+                                      <td>
+                                        <input type="number" className="form-control form-control-sm shadow-none text-center" value={row.noOfBoxes} onChange={(e) => handleRowChange(index, 'noOfBoxes', e.target.value)} min="0" />
+                                      </td>
+                                      <td className="text-center">
                                         {(() => {
                                           const preview = stockWarnings[index] || {};
-                                          const lines = preview.bottlePerBoxLines || row.bottlePerBoxLines || [];
                                           const breakdown = preview.bottleBreakdown || row.bottleBreakdown || [];
-                                          const isMultiBottle = breakdown.length > 1 || lines.length > 1;
-                                          if (isMultiBottle) {
-                                            return breakdown.length > 0
-                                              ? breakdown.map((line, lineIndex) => (
-                                                <div key={lineIndex} className="mb-1">
-                                                  {line.bottlePerBox
-                                                    ? <>
-                                                      <div className="small fw-semibold">{line.bottlePerBox}</div>
-                                                      <div className="small text-muted text-nowrap" style={{ fontSize: '0.65rem', lineHeight: 1.1 }}>({line.bottleName})</div>
-                                                    </>
-                                                    : <div className="small text-danger">Missing Bottle Per Box master ({line.bottleName})</div>}
-                                                </div>
-                                              ))
-                                              : lines.map((line, lineIndex) => (
-                                                <div key={lineIndex} className="small text-nowrap fw-semibold">{line}</div>
-                                              ));
+                                          if (breakdown.length > 1 || breakdown.some(line => !line.bottlePerBox)) {
+                                            return breakdown.map((line, lineIndex) => (
+                                              <div key={lineIndex} className="mb-1">
+                                                {line.readyBoxes === null
+                                                  ? <div className="small text-danger">Missing Bottle Per Box master ({line.bottleName})</div>
+                                                  : <>
+                                                    <div className="small fw-semibold">{line.readyBoxes}</div>
+                                                    {hasPositiveLooseQty(line.looseQty) && (
+                                                      <div className="small text-muted text-nowrap">{formatLooseText(line.looseQty)}</div>
+                                                    )}
+                                                    <div className="small text-muted text-nowrap" style={{ fontSize: '0.65rem', lineHeight: 1.1 }}>({line.bottleName})</div>
+                                                  </>}
+                                              </div>
+                                            ));
                                           }
                                           return (
-                                            <div>
-                                              <input
-                                                type="number"
-                                                className={`form-control form-control-sm shadow-none text-center ${!row.boxQty ? 'border-warning' : ''}`}
-                                                value={row.boxQty ?? ''}
-                                                onChange={(e) => handleRowChange(index, 'boxQty', e.target.value)}
-                                                placeholder="Qty"
-                                                min="1"
-                                              />
-                                              {!row.boxQty && (
-                                                <div className="text-danger text-center mt-1" style={{ fontSize: '0.65rem', lineHeight: 1.1 }}>
-                                                  No Master (Enter Qty)
-                                                </div>
+                                            <>
+                                              {stockWarningPreviewError || preview.readyBoxes === null || preview.readyBoxes === undefined
+                                                ? '—'
+                                                : preview.readyBoxes}
+                                              {!stockWarningPreviewError && preview.showLooseQty && hasPositiveLooseQty(preview.looseQty) && (
+                                                <div className="small text-muted text-nowrap">{formatLooseText(preview.looseQty)}</div>
                                               )}
-                                            </div>
+                                            </>
                                           );
                                         })()}
                                       </td>
-                                    )}
-                                    <td>
-                                      <input type="number" className="form-control form-control-sm shadow-none text-center" value={row.noOfBoxes} onChange={(e) => handleRowChange(index, 'noOfBoxes', e.target.value)} min="0" />
-                                    </td>
-                                    <td className="text-center">
-                                      {(() => {
-                                        const preview = stockWarnings[index] || {};
-                                        const breakdown = preview.bottleBreakdown || row.bottleBreakdown || [];
-                                        if (breakdown.length > 1 || breakdown.some(line => !line.bottlePerBox)) {
-                                          return breakdown.map((line, lineIndex) => (
-                                            <div key={lineIndex} className="mb-1">
-                                              {line.readyBoxes === null
-                                                ? <div className="small text-danger">Missing Bottle Per Box master ({line.bottleName})</div>
-                                                : <>
-                                                <div className="small fw-semibold">{line.readyBoxes}</div>
-                                                  {hasPositiveLooseQty(line.looseQty) && (
-                                                    <div className="small text-muted text-nowrap">{formatLooseText(line.looseQty)}</div>
-                                                  )}
-                                                <div className="small text-muted text-nowrap" style={{ fontSize: '0.65rem', lineHeight: 1.1 }}>({line.bottleName})</div>
-                                                </>}
-                                            </div>
-                                          ));
-                                        }
-                                        return (
-                                          <>
-                                            {stockWarningPreviewError || preview.readyBoxes === null || preview.readyBoxes === undefined
-                                              ? '—'
-                                              : preview.readyBoxes}
-                                            {!stockWarningPreviewError && preview.showLooseQty && hasPositiveLooseQty(preview.looseQty) && (
-                                              <div className="small text-muted text-nowrap">{formatLooseText(preview.looseQty)}</div>
-                                            )}
-                                          </>
-                                        );
-                                      })()}
-                                    </td>
-                                    <td className="text-center align-middle">
-                                      {(() => {
-                                        const qty = Number(row.dispatchBalance) || 0;
-                                        const bpb = Number(row.boxQty) || 0;
-                                        const boxes = bpb > 0 ? Math.floor(qty / bpb) : qty;
-                                        const loose = bpb > 0 ? qty % bpb : 0;
-                                        return (
-                                          <>
-                                            <input
-                                              type="number"
-                                              className="form-control form-control-sm shadow-none text-center"
-                                              value={boxes}
-                                              onChange={(e) => {
-                                                const newBoxes = Math.max(0, Number(e.target.value) || 0);
-                                                handleRowChange(index, 'dispatchBalance', bpb > 0 ? newBoxes * bpb + loose : newBoxes);
-                                              }}
-                                              min="0"
-                                            />
-                                            {bpb > 0 && hasPositiveLooseQty(loose) && (
-                                              <div className="small text-muted text-nowrap mt-1">{formatLooseText(loose)}</div>
-                                            )}
-                                          </>
-                                        );
-                                      })()}
-                                    </td>
-                                    <td className="text-center align-middle">
-                                      {(() => {
-                                        const qty = Number(row.soldQty) || 0;
-                                        const bpb = Number(row.boxQty) || 0;
-                                        const boxes = bpb > 0 ? Math.floor(qty / bpb) : qty;
-                                        const loose = bpb > 0 ? qty % bpb : 0;
-                                        return (
-                                          <>
-                                            <input
-                                              type="number"
-                                              className="form-control form-control-sm shadow-none text-center"
-                                              value={boxes}
-                                              onChange={(e) => {
-                                                const newBoxes = Math.max(0, Number(e.target.value) || 0);
-                                                handleRowChange(index, 'soldQty', bpb > 0 ? newBoxes * bpb + loose : newBoxes);
-                                              }}
-                                              min="0"
-                                            />
-                                            {bpb > 0 && hasPositiveLooseQty(loose) && (
-                                              <div className="small text-muted text-nowrap mt-1">{formatLooseText(loose)}</div>
-                                            )}
-                                          </>
-                                        );
-                                      })()}
-                                    </td>
-                                    <td>
-                                      <input type="text" className="form-control form-control-sm shadow-none" value={row.remarks} onChange={(e) => handleRowChange(index, 'remarks', e.target.value)} />
-                                    </td>
-                                    <td className="text-center align-middle">
-                                      <button
-                                        type="button"
-                                        className="btn btn-sm btn-light text-danger rounded-circle shadow-sm"
-                                        onClick={() => removeRow(index)}
-                                        disabled={rows.length === 1}
-                                      >
-                                        <i className="bi bi-trash"></i>
-                                      </button>
-                                    </td>
-                                  </tr>
-                                );
-                              });
+                                      <td className="text-center align-middle">
+                                        {(() => {
+                                          const qty = Number(row.dispatchBalance) || 0;
+                                          const bpb = Number(row.boxQty) || 0;
+                                          const boxes = bpb > 0 ? Math.floor(qty / bpb) : qty;
+                                          const loose = bpb > 0 ? qty % bpb : 0;
+                                          return (
+                                            <>
+                                              <input
+                                                type="number"
+                                                className="form-control form-control-sm shadow-none text-center"
+                                                value={boxes}
+                                                onChange={(e) => {
+                                                  const newBoxes = Math.max(0, Number(e.target.value) || 0);
+                                                  handleRowChange(index, 'dispatchBalance', bpb > 0 ? newBoxes * bpb + loose : newBoxes);
+                                                }}
+                                                min="0"
+                                              />
+                                              {bpb > 0 && hasPositiveLooseQty(loose) && (
+                                                <div className="small text-muted text-nowrap mt-1">{formatLooseText(loose)}</div>
+                                              )}
+                                            </>
+                                          );
+                                        })()}
+                                      </td>
+                                      <td className="text-center align-middle">
+                                        {(() => {
+                                          const qty = Number(row.soldQty) || 0;
+                                          const bpb = Number(row.boxQty) || 0;
+                                          const boxes = bpb > 0 ? Math.floor(qty / bpb) : qty;
+                                          const loose = bpb > 0 ? qty % bpb : 0;
+                                          return (
+                                            <>
+                                              <input
+                                                type="number"
+                                                className="form-control form-control-sm shadow-none text-center"
+                                                value={boxes}
+                                                onChange={(e) => {
+                                                  const newBoxes = Math.max(0, Number(e.target.value) || 0);
+                                                  handleRowChange(index, 'soldQty', bpb > 0 ? newBoxes * bpb + loose : newBoxes);
+                                                }}
+                                                min="0"
+                                              />
+                                              {bpb > 0 && hasPositiveLooseQty(loose) && (
+                                                <div className="small text-muted text-nowrap mt-1">{formatLooseText(loose)}</div>
+                                              )}
+                                            </>
+                                          );
+                                        })()}
+                                      </td>
+                                      <td>
+                                        <input type="text" className="form-control form-control-sm shadow-none" value={row.remarks} onChange={(e) => handleRowChange(index, 'remarks', e.target.value)} />
+                                      </td>
+                                      <td className="text-center align-middle">
+                                        <button
+                                          type="button"
+                                          className="btn btn-sm btn-light text-danger rounded-circle shadow-sm"
+                                          onClick={() => removeRow(index)}
+                                          disabled={rows.length === 1}
+                                        >
+                                          <i className="bi bi-trash"></i>
+                                        </button>
+                                      </td>
+                                    </tr>
+                                  );
+                                });
                               })()}
                             </tbody>
                             <tfoot className="table-light fw-bold">
@@ -3488,38 +3679,38 @@ export default function EditLacquerPlan() {
               </div>
               <div className="modal-body p-4 bg-white">
                 <div className="alert py-3 px-3 small mb-4 rounded-3 border-0 d-flex gap-2 align-items-start" style={{ background: 'rgba(0, 174, 239, 0.08)', border: '1px solid rgba(0, 174, 239, 0.25)', color: 'var(--text-primary, #1e293b)' }}>
-                   <i className="bi bi-info-circle-fill mt-1 flex-shrink-0" style={{ color: 'var(--accent, #00aeef)', fontSize: '1.1rem' }}></i>
-                   <div>Bottle <strong style={{ color: 'var(--accent, #00aeef)' }}>{missingSpecData.bottleName}</strong> is missing specifications for this Brand. Please add it to continue.</div>
+                  <i className="bi bi-info-circle-fill mt-1 flex-shrink-0" style={{ color: 'var(--accent, #00aeef)', fontSize: '1.1rem' }}></i>
+                  <div>Bottle <strong style={{ color: 'var(--accent, #00aeef)' }}>{missingSpecData.bottleName}</strong> is missing specifications for this Brand. Please add it to continue.</div>
                 </div>
                 <div className="row g-3 mb-3">
-                   <div className="col-md-6">
-                      <label className="form-label text-uppercase small fw-bold mb-1" style={{ color: 'var(--text-secondary, #475569)', fontSize: '0.75rem', letterSpacing: '0.5px' }}>Company</label>
-                      <input type="text" className="form-control shadow-none rounded-3 py-2 fw-semibold" style={{ backgroundColor: '#f8fafc', borderColor: '#e2e8f0', color: 'var(--text-primary, #1e293b)' }} value={missingSpecData.companyName} disabled />
-                   </div>
-                   <div className="col-md-6">
-                      <label className="form-label text-uppercase small fw-bold mb-1" style={{ color: 'var(--text-secondary, #475569)', fontSize: '0.75rem', letterSpacing: '0.5px' }}>Brand</label>
-                      <input type="text" className="form-control shadow-none rounded-3 py-2 fw-semibold" style={{ backgroundColor: '#f8fafc', borderColor: '#e2e8f0', color: 'var(--accent, #00aeef)' }} value={missingSpecData.brandName} disabled />
-                   </div>
+                  <div className="col-md-6">
+                    <label className="form-label text-uppercase small fw-bold mb-1" style={{ color: 'var(--text-secondary, #475569)', fontSize: '0.75rem', letterSpacing: '0.5px' }}>Company</label>
+                    <input type="text" className="form-control shadow-none rounded-3 py-2 fw-semibold" style={{ backgroundColor: '#f8fafc', borderColor: '#e2e8f0', color: 'var(--text-primary, #1e293b)' }} value={missingSpecData.companyName} disabled />
+                  </div>
+                  <div className="col-md-6">
+                    <label className="form-label text-uppercase small fw-bold mb-1" style={{ color: 'var(--text-secondary, #475569)', fontSize: '0.75rem', letterSpacing: '0.5px' }}>Brand</label>
+                    <input type="text" className="form-control shadow-none rounded-3 py-2 fw-semibold" style={{ backgroundColor: '#f8fafc', borderColor: '#e2e8f0', color: 'var(--accent, #00aeef)' }} value={missingSpecData.brandName} disabled />
+                  </div>
                 </div>
                 <div className="mb-3">
                   <label className="form-label text-uppercase small fw-bold mb-1" style={{ color: 'var(--text-secondary, #475569)', fontSize: '0.75rem', letterSpacing: '0.5px' }}>Bottle Name</label>
-                  <input 
-                    type="text" 
-                    className="form-control shadow-none rounded-3 py-2 fw-bold" 
+                  <input
+                    type="text"
+                    className="form-control shadow-none rounded-3 py-2 fw-bold"
                     style={{ backgroundColor: '#f8fafc', borderColor: '#e2e8f0', color: 'var(--text-primary, #1e293b)' }}
-                    value={missingSpecData.bottleName} 
+                    value={missingSpecData.bottleName}
                     disabled
                   />
                 </div>
 
                 <div className="mb-3">
                   <label className="form-label text-uppercase small fw-bold mb-1" style={{ color: 'var(--text-secondary, #475569)', fontSize: '0.75rem', letterSpacing: '0.5px' }}>Bottle Code</label>
-                  <input 
-                    type="text" 
-                    className="form-control shadow-none bg-white rounded-3 py-2" 
+                  <input
+                    type="text"
+                    className="form-control shadow-none bg-white rounded-3 py-2"
                     style={{ borderColor: '#e2e8f0' }}
-                    value={missingSpecData.code} 
-                    onChange={(e) => setMissingSpecData({...missingSpecData, code: e.target.value})}
+                    value={missingSpecData.code}
+                    onChange={(e) => setMissingSpecData({ ...missingSpecData, code: e.target.value })}
                     placeholder="Optional code"
                   />
                 </div>
@@ -3589,12 +3780,12 @@ export default function EditLacquerPlan() {
 
                 <div>
                   <label className="form-label text-uppercase small fw-bold mb-1" style={{ color: 'var(--text-secondary, #475569)', fontSize: '0.75rem', letterSpacing: '0.5px' }}>Bottle Per Box</label>
-                  <input 
-                    type="number" 
-                    className="form-control shadow-none bg-white rounded-3 py-2" 
+                  <input
+                    type="number"
+                    className="form-control shadow-none bg-white rounded-3 py-2"
                     style={{ borderColor: '#e2e8f0' }}
-                    value={missingSpecData.bottlePerBox} 
-                    onChange={(e) => setMissingSpecData({...missingSpecData, bottlePerBox: e.target.value})}
+                    value={missingSpecData.bottlePerBox}
+                    onChange={(e) => setMissingSpecData({ ...missingSpecData, bottlePerBox: e.target.value })}
                     placeholder="Enter quantity per box"
                     min="1"
                   />
@@ -3604,9 +3795,9 @@ export default function EditLacquerPlan() {
                 <button type="button" className="btn-ghost px-4 py-2" onClick={() => setShowMissingSpecModal(false)}>Cancel</button>
                 <button type="button" className="btn-accent px-4 py-2 d-flex align-items-center gap-2" onClick={handleSaveMissingSpec} disabled={creatingSpec}>
                   {creatingSpec ? (
-                     <><span className="spinner-border spinner-border-sm" role="status" aria-hidden="true"></span> Saving...</>
+                    <><span className="spinner-border spinner-border-sm" role="status" aria-hidden="true"></span> Saving...</>
                   ) : (
-                     <><i className="bi bi-check2-circle"></i> Save Spec</>
+                    <><i className="bi bi-check2-circle"></i> Save Spec</>
                   )}
                 </button>
               </div>
@@ -3628,26 +3819,49 @@ export default function EditLacquerPlan() {
               </div>
               <div className="modal-body p-4 bg-white">
                 <div className="alert py-3 px-3 small mb-4 rounded-3 border-0 d-flex gap-2 align-items-start" style={{ background: 'rgba(0, 174, 239, 0.08)', border: '1px solid rgba(0, 174, 239, 0.25)', color: 'var(--text-primary, #1e293b)' }}>
-                   <i className="bi bi-info-circle-fill mt-1 flex-shrink-0" style={{ color: 'var(--accent, #00aeef)', fontSize: '1.1rem' }}></i>
-                   <div>Plain Bottle <strong style={{ color: 'var(--accent, #00aeef)' }}>{missingPlainBottleData.bottleName}</strong> doesn't exist for <strong>{missingPlainBottleData.companyName}</strong>. Please create it to continue.</div>
+                  <i className="bi bi-info-circle-fill mt-1 flex-shrink-0" style={{ color: 'var(--accent, #00aeef)', fontSize: '1.1rem' }}></i>
+                  <div>Plain Bottle <strong style={{ color: 'var(--accent, #00aeef)' }}>{missingPlainBottleData.bottleName}</strong> is missing from the <strong>Bottle Per Box master</strong>. Please add it to continue.</div>
                 </div>
                 <div className="row g-3 mb-3">
-                   <div className="col-md-6">
-                      <label className="form-label text-uppercase small fw-bold mb-1" style={{ color: 'var(--text-secondary, #475569)', fontSize: '0.75rem', letterSpacing: '0.5px' }}>Company</label>
-                      <input type="text" className="form-control shadow-none rounded-3 py-2 fw-semibold" style={{ backgroundColor: '#f8fafc', borderColor: '#e2e8f0', color: 'var(--text-primary, #1e293b)' }} value={missingPlainBottleData.companyName} disabled />
-                   </div>
-                   <div className="col-md-6">
-                      <label className="form-label text-uppercase small fw-bold mb-1" style={{ color: 'var(--text-secondary, #475569)', fontSize: '0.75rem', letterSpacing: '0.5px' }}>Brand</label>
+                  <div className="col-md-6">
+                    <label className="form-label text-uppercase small fw-bold mb-1" style={{ color: 'var(--text-secondary, #475569)', fontSize: '0.75rem', letterSpacing: '0.5px' }}>Company</label>
+                    <input type="text" className="form-control shadow-none rounded-3 py-2 fw-semibold" style={{ backgroundColor: '#f8fafc', borderColor: '#e2e8f0', color: 'var(--text-primary, #1e293b)' }} value={missingPlainBottleData.companyName} disabled />
+                  </div>
+                  <div className="col-md-6">
+                    <label className="form-label text-uppercase small fw-bold mb-1" style={{ color: 'var(--text-secondary, #475569)', fontSize: '0.75rem', letterSpacing: '0.5px' }}>Brand</label>
+                    {missingPlainBottleData.brandId && missingPlainBottleData.brandName ? (
                       <input type="text" className="form-control shadow-none rounded-3 py-2 fw-semibold" style={{ backgroundColor: '#f8fafc', borderColor: '#e2e8f0', color: 'var(--accent, #00aeef)' }} value={missingPlainBottleData.brandName} disabled />
-                   </div>
+                    ) : (
+                      <select
+                        className="form-select shadow-none rounded-3 py-2 fw-semibold"
+                        style={{ borderColor: '#e2e8f0', color: 'var(--text-primary, #1e293b)' }}
+                        value={missingPlainBottleData.brandId || ''}
+                        onChange={(e) => {
+                          const sel = brands.find(b => String(b._id) === String(e.target.value));
+                          setMissingPlainBottleData({
+                            ...missingPlainBottleData,
+                            brandId: e.target.value,
+                            brandName: sel?.name || '',
+                          });
+                        }}
+                      >
+                        <option value="">Select Brand...</option>
+                        {(brands || [])
+                          .filter(b => !missingPlainBottleData.companyId || !b.companyId || String(b.companyId?._id || b.companyId) === String(missingPlainBottleData.companyId))
+                          .map(b => (
+                            <option key={b._id} value={b._id}>{b.name}</option>
+                          ))}
+                      </select>
+                    )}
+                  </div>
                 </div>
                 <div className="mb-3">
                   <label className="form-label text-uppercase small fw-bold mb-1" style={{ color: 'var(--text-secondary, #475569)', fontSize: '0.75rem', letterSpacing: '0.5px' }}>Plain Bottle Name</label>
-                  <input 
-                    type="text" 
-                    className="form-control shadow-none bg-white rounded-3 py-2 fw-bold" 
+                  <input
+                    type="text"
+                    className="form-control shadow-none bg-white rounded-3 py-2 fw-bold"
                     style={{ borderColor: 'var(--accent, #00aeef)', borderWidth: '1.5px', color: 'var(--text-primary, #1e293b)' }}
-                    value={missingPlainBottleData.bottleName} 
+                    value={missingPlainBottleData.bottleName}
                     onChange={(e) => setMissingPlainBottleData({ ...missingPlainBottleData, bottleName: e.target.value })}
                     placeholder="Enter Plain Bottle Name"
                   />
@@ -3655,12 +3869,12 @@ export default function EditLacquerPlan() {
 
                 <div className="mb-3">
                   <label className="form-label text-uppercase small fw-bold mb-1" style={{ color: 'var(--text-secondary, #475569)', fontSize: '0.75rem', letterSpacing: '0.5px' }}>Bottle Per Box</label>
-                  <input 
-                    type="number" 
-                    className="form-control shadow-none bg-white rounded-3 py-2" 
+                  <input
+                    type="number"
+                    className="form-control shadow-none bg-white rounded-3 py-2"
                     style={{ borderColor: '#e2e8f0' }}
-                    value={missingPlainBottleData.bottlePerBox} 
-                    onChange={(e) => setMissingPlainBottleData({...missingPlainBottleData, bottlePerBox: e.target.value})}
+                    value={missingPlainBottleData.bottlePerBox}
+                    onChange={(e) => setMissingPlainBottleData({ ...missingPlainBottleData, bottlePerBox: e.target.value })}
                     placeholder="Enter quantity per box"
                     min="1"
                   />
@@ -3733,9 +3947,9 @@ export default function EditLacquerPlan() {
                 <button type="button" className="btn-ghost px-4 py-2" onClick={() => setShowMissingPlainBottleModal(false)}>Cancel</button>
                 <button type="button" className="btn-accent px-4 py-2 d-flex align-items-center gap-2" onClick={handleSaveMissingPlainBottle} disabled={creatingSpec}>
                   {creatingSpec ? (
-                     <><span className="spinner-border spinner-border-sm" role="status" aria-hidden="true"></span> Saving...</>
+                    <><span className="spinner-border spinner-border-sm" role="status" aria-hidden="true"></span> Saving...</>
                   ) : (
-                     <><i className="bi bi-plus-circle"></i> Create Plain Bottle</>
+                    <><i className="bi bi-plus-circle"></i> Create Plain Bottle</>
                   )}
                 </button>
               </div>

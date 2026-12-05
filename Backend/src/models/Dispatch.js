@@ -152,6 +152,7 @@ dispatchSchema.index({ companyId: 1, dispatchDate: -1, createdAt: -1 });
 dispatchSchema.index({ companyId: 1, isDeleted: 1, isImported: 1 });
 dispatchSchema.index({ gatePassNo: 1, isDeleted: 1 });
 dispatchSchema.index({ plainBottleKeys: 1, isDeleted: 1, isImported: 1 });
+dispatchSchema.index({ companyId: 1, isDeleted: 1, dispatchDate: 1, createdAt: 1, _id: 1 });
 // Automatically compute plainBottleKeys before saving
 dispatchSchema.pre("save", async function () {
   const { computePlainBottleKeys } = require("../utils/computePlainBottleKeys");

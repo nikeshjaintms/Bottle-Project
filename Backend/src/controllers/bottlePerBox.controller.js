@@ -3,6 +3,7 @@ const BottlePerBox = require("../models/BottlePerBox");
 const PlainBottleStock = require("../models/PlainBottleStock");
 const Incoming = require("../models/Incoming");
 const { derivePlainBottleName } = require("../utils/derivePlainBottleName");
+const { invalidateMasterCache } = require("../utils/erpCache");
 
 const escapeRegex = (string) => string.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
@@ -198,6 +199,7 @@ exports.createBottlePerBox = async (req, res) => {
 
     await syncPlansWithBottlePerBox(doc);
 
+    invalidateMasterCache("summary_bottle_master_v1");
     res.json({ success: true, data: doc, spec: specDoc });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
@@ -729,6 +731,7 @@ exports.updateBottlePerBox = async (req, res) => {
       message = `Configuration updated. Warning: Plain Bottle(s) [${emptiedPlainBottles.map(d => d.plainBottleName).join(', ')}] are now empty.`;
     }
 
+    invalidateMasterCache("summary_bottle_master_v1");
     res.json({
       success: true,
       data: oldRecord,
@@ -756,6 +759,7 @@ exports.updateBottlePerBox = async (req, res) => {
 exports.deleteBottlePerBox = async (req, res) => {
   try {
     const record = await BottlePerBox.findByIdAndUpdate(req.params.id, { isDeleted: true }, { returnDocument: 'after' });
+    invalidateMasterCache("summary_bottle_master_v1");
     res.json({ success: true, msg: "Deleted" });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
