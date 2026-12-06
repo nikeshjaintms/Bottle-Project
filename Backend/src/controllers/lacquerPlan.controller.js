@@ -38,6 +38,7 @@ const {
   checkPlanQuantityNotBelowSold,
   isPlanRowFullySold,
   isPreviousImportLacquerCarryable,
+  isPreviousImportLacquerCarryableWithPair,
   getSoldPieces,
   getActiveChallanItemsForPlans,
 } = require("../utils/planChallanSync");
@@ -3952,18 +3953,42 @@ exports.importPreviousDay = async (req, res) => {
       linkedPrintingPlansByLacquer.set(lacquerId, linked);
     }
 
-    const openCandidates = oldPlans.filter(p =>
-      isPreviousImportLacquerCarryable(
-        p,
-        linkedPrintingPlansByLacquer.get(p._id?.toString()) || []
-      )
-    );
-    const completedCandidates = oldPlans.filter(p =>
-      !isPreviousImportLacquerCarryable(
-        p,
-        linkedPrintingPlansByLacquer.get(p._id?.toString()) || []
-      )
-    );
+    // Import the new pair-aware function
+    const { 
+      evaluateCarryDecision, 
+      isPreviousImportLacquerCarryableWithPair 
+    } = require("../utils/planChallanSync");
+
+    const openCandidates = oldPlans.filter(p => {
+      const linkedPrinting = linkedPrintingPlansByLacquer.get(p._id?.toString()) || [];
+      // Use the first linked Printing if exists, otherwise null
+      const linkedPrintingRow = linkedPrinting.length > 0 ? linkedPrinting[0] : null;
+      return isPreviousImportLacquerCarryableWithPair(p, linkedPrintingRow);
+    });
+    
+    const completedCandidates = oldPlans.filter(p => {
+      const linkedPrinting = linkedPrintingPlansByLacquer.get(p._id?.toString()) || [];
+      const linkedPrintingRow = linkedPrinting.length > 0 ? linkedPrinting[0] : null;
+      return !isPreviousImportLacquerCarryableWithPair(p, linkedPrintingRow);
+    });
+
+    // Log carry decisions with new business rule
+    console.log(`[Import Lacquer] Carry decisions for ${oldPlans.length} source rows from ${prev.toISOString().split('T')[0]}:`);
+    for (const p of oldPlans) {
+      const linkedPrinting = linkedPrintingPlansByLacquer.get(p._id?.toString()) || [];
+      const linkedPrintingRow = linkedPrinting.length > 0 ? linkedPrinting[0] : null;
+      
+      const lacquerDecision = evaluateCarryDecision(p, 'LacquerPlan');
+      let decisionText = lacquerDecision.reason;
+      
+      if (linkedPrintingRow) {
+        const printingDecision = evaluateCarryDecision(linkedPrintingRow, 'PrintingPlan');
+        decisionText += ` | Linked Printing: ${printingDecision.reason}`;
+      }
+      
+      const shouldCarry = isPreviousImportLacquerCarryableWithPair(p, linkedPrintingRow);
+      console.log(`  ${p.variantId?.variantName || p.bottleName}: ${shouldCarry ? 'CARRY' : 'DROP'} - ${decisionText}`);
+    }
 
     let completedSentCount = 0;
     let notCarriedCount = 0;
@@ -3971,9 +3996,9 @@ exports.importPreviousDay = async (req, res) => {
     for (const p of oldPlans) {
       const originalOrder = Number(p.orderQty) || 0;
       const soldFromChallans = Number(p.soldQty || 0);
-      const linkedPrintingPlans =
-        linkedPrintingPlansByLacquer.get(p._id?.toString()) || [];
-      const shouldCarry = isPreviousImportLacquerCarryable(p, linkedPrintingPlans);
+      const linkedPrintingPlans = linkedPrintingPlansByLacquer.get(p._id?.toString()) || [];
+      const linkedPrintingRow = linkedPrintingPlans.length > 0 ? linkedPrintingPlans[0] : null;
+      const shouldCarry = isPreviousImportLacquerCarryableWithPair(p, linkedPrintingRow);
       const carryForwardOrder = shouldCarry ? originalOrder : 0;
 
       if (carryForwardOrder <= 0) {

@@ -1098,8 +1098,8 @@ export default function LacquerPlan() {
                     </>
                   )}
                 </td>
-                <td className="py-3 text-center">{plan.isExcelViewOnly ? '-' : renderBottleQtyCell(plan.pendingBreakdown, plan.dispatchPendingQty)}</td>
-                <td className="py-3 text-center">{plan.isExcelViewOnly ? '-' : renderBottleQtyCell(plan.soldBreakdown, plan.soldQty)}</td>
+                <td className="py-3 text-center">{renderBottleQtyCell(plan.pendingBreakdown, plan.dispatchPendingQty)}</td>
+                <td className="py-3 text-center">{renderBottleQtyCell(plan.soldBreakdown, plan.soldQty)}</td>
                 <td className="py-3 text-center small text-muted">{plan.remarks || '-'}</td>
                 <td className="py-3 text-center text-nowrap" style={{ minWidth: 220 }}>
                   <div className="d-flex align-items-center gap-2 justify-content-center">

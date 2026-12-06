@@ -592,7 +592,6 @@ async function getReadyPlanRowsForCompany(companyId, excludeChallanId = null) {
       isExcelViewOnly: { $ne: true },
     })
       .populate("brandId", "name")
-      .populate("variantId", "variantName")
       .sort({ planDate: -1, createdAt: -1 })
       .lean(),
   ]);
@@ -845,20 +844,196 @@ function isPlanRowFullySold(plan) {
 }
 
 /**
- * Shared carry decision for previous-plan imports.
- * A Printing row is carried only while its Sold column is below its Order Qty.
- * A Lacquer row is carried while at least one linked Printing row is pending.
- * With no linked Printing rows, preserve the existing Lacquer sold-column behavior.
+ * NEW BUSINESS RULE: Decide if a plan row should be carried to the next day.
+ * 
+ * A row is DROPPED only when both conditions are true:
+ * 1. Sold = Order (exactly)
+ * 2. Nothing produced is left unsold: ready - sold = 0
+ * 
+ * A row is CARRIED in all other cases:
+ * - Sold < Order (incomplete)
+ * - Sold > Order (over-satisfied)
+ * - Sold = Order but ready > sold (inventory remains)
+ * - Ready = Order but sold = 0 (not yet sold)
+ * 
+ * C+P / C+F PAIRING RULE: If Lacquer and Printing rows are linked, they travel together.
+ * Both are carried if either would be carried. Both are dropped only if both are closed.
+ * 
+ * @param {Object} plan - Plan row with orderQty, soldQty, producedQty (or coatingCompletedQty for Lacquer)
+ * @param {string} planType - 'PrintingPlan' or 'LacquerPlan'
+ * @returns {Object} { carry: boolean, reason: string, orderQty, readyQty, soldQty }
  */
-function isPreviousImportPrintingCarryable(plan) {
-  return Boolean(plan) && !isPlanRowFullySold(plan);
+function evaluateCarryDecision(plan, planType = 'PrintingPlan') {
+  if (!plan) return { carry: false, reason: 'No plan', orderQty: 0, readyQty: 0, soldQty: 0 };
+  
+  const orderQty = Number(plan.orderQty) || 0;
+  const soldQty = Number(plan.soldQty) || 0;
+  
+  // Determine ready quantity based on plan type
+  let readyQty = 0;
+  if (planType === 'LacquerPlan') {
+    // For Lacquer: ready = coating completed (no rejection subtraction in this rule)
+    readyQty = Number(plan.coatingCompletedQty !== undefined && plan.coatingCompletedQty !== null 
+      ? plan.coatingCompletedQty 
+      : plan.coatedQty) || 0;
+  } else {
+    // For Printing: ready = printed quantity
+    readyQty = Number(plan.producedQty !== undefined && plan.producedQty !== null 
+      ? plan.producedQty 
+      : plan.printedQty) || 0;
+  }
+  
+  // Drop condition: sold = order AND nothing left unsold
+  const isClosed = (soldQty === orderQty && (readyQty - soldQty) === 0);
+  
+  if (isClosed) {
+    return {
+      carry: false,
+      reason: `Closed: sold=${soldQty} = order=${orderQty}, ready=${readyQty}`,
+      orderQty,
+      readyQty,
+      soldQty
+    };
+  }
+  
+  // All other cases: carry
+  let reason = '';
+  if (soldQty < orderQty) {
+    reason = `Incomplete: sold=${soldQty} < order=${orderQty}`;
+  } else if (soldQty > orderQty) {
+    reason = `Over-sold: sold=${soldQty} > order=${orderQty}`;
+  } else if (readyQty > soldQty) {
+    reason = `Inventory remains: ready=${readyQty} > sold=${soldQty} (order=${orderQty})`;
+  } else if (readyQty > 0 && soldQty === 0) {
+    reason = `Not yet sold: ready=${readyQty}, sold=${soldQty}`;
+  } else {
+    reason = `Other: ready=${readyQty}, sold=${soldQty}, order=${orderQty}`;
+  }
+  
+  return {
+    carry: true,
+    reason,
+    orderQty,
+    readyQty,
+    soldQty
+  };
 }
 
+/**
+ * Shared carry decision for previous-plan imports.
+ * NEW RULE: A row is dropped only when both sold = order AND nothing left unsold.
+ * Connected rows (C+P, C+F) travel together: if either is carried, both are carried.
+ * 
+ * This version respects that if Lacquer is carried, its linked Printing must also be carried.
+ */
+function isPreviousImportPrintingCarryable(plan) {
+  if (!plan) return false;
+  const decision = evaluateCarryDecision(plan, 'PrintingPlan');
+  return decision.carry;
+}
+
+/**
+ * Legacy wrapper - kept for backward compatibility.
+ * Routes carry decision through the linked array.
+ */
 function isPreviousImportLacquerCarryable(lacquerPlan, linkedPrintingPlans = []) {
-  if (Array.isArray(linkedPrintingPlans) && linkedPrintingPlans.length > 0) {
-    return linkedPrintingPlans.some(plan => isPreviousImportPrintingCarryable(plan));
+  if (!lacquerPlan) return false;
+  // Use first linked Printing if exists
+  const linkedPrinting = Array.isArray(linkedPrintingPlans) && linkedPrintingPlans.length > 0 
+    ? linkedPrintingPlans[0] 
+    : null;
+  return isPreviousImportLacquerCarryableWithPair(lacquerPlan, linkedPrinting);
+}
+
+/**
+ * Legacy wrapper - kept for backward compatibility.
+ */
+function isPreviousImportPrintingCarryable(plan) {
+  if (!plan) return false;
+  return isPreviousImportPrintingCarryableWithPair(plan, null);
+}
+
+/**
+ * Decide if a Printing Plan row and its optional Lacquer pair should be carried together.
+ * When paired, sold is taken from the Printing row (challans attach there).
+ * Both are closed only when: Printing sold = Printing order AND printed - sold ≤ 0 AND Lacquer coated - sold ≤ 0
+ * Both are dropped together only if closed. Otherwise both are carried.
+ */
+function isPreviousImportPrintingCarryableWithPair(printingPlan, linkedLacquerPlan = null) {
+  if (!printingPlan) return false;
+  
+  const printingOrder = Number(printingPlan.orderQty) || 0;
+  const printingSold = Number(printingPlan.soldQty) || 0;
+  const printingReady = Number(printingPlan.producedQty !== undefined && printingPlan.producedQty !== null 
+    ? printingPlan.producedQty 
+    : printingPlan.printedQty) || 0;
+  
+  // If not paired, use Printing's own logic
+  if (!linkedLacquerPlan) {
+    const printingClosed = (printingSold === printingOrder) && ((printingReady - printingSold) <= 0);
+    return !printingClosed;
   }
-  return Boolean(lacquerPlan) && !isPlanRowFullySold(lacquerPlan);
+  
+  // For a pair: both closed only when ALL are true:
+  // 1. Printing sold = Printing order
+  // 2. Printing printed - sold ≤ 0
+  // 3. Lacquer coated - sold ≤ 0
+  // (using Printing's sold for both)
+  
+  const lacquerReady = Number(linkedLacquerPlan.coatingCompletedQty !== undefined && linkedLacquerPlan.coatingCompletedQty !== null 
+    ? linkedLacquerPlan.coatingCompletedQty 
+    : linkedLacquerPlan.coatedQty) || 0;
+  
+  const pairClosed = (printingSold === printingOrder) && 
+                     ((printingReady - printingSold) <= 0) && 
+                     ((lacquerReady - printingSold) <= 0);
+  
+  return !pairClosed;
+}
+
+/**
+ * Decide if a Lacquer Plan row and its optional Printing pair should be carried together.
+ * When paired, sold is taken from the Printing row (challans attach there).
+ * Both are closed only when: Printing sold = Printing order AND printed - sold ≤ 0 AND Lacquer coated - sold ≤ 0
+ * Both are dropped together only if closed. Otherwise both are carried.
+ * If Lacquer is C-only (no pair), dropped when: sold = order AND coated - sold ≤ 0
+ */
+function isPreviousImportLacquerCarryableWithPair(lacquerPlan, linkedPrintingPlan = null) {
+  if (!lacquerPlan) return false;
+  
+  // If not paired (C-only Lacquer), use Lacquer's own logic
+  if (!linkedPrintingPlan) {
+    const lacquerOrder = Number(lacquerPlan.orderQty) || 0;
+    const lacquerSold = Number(lacquerPlan.soldQty) || 0;
+    const lacquerReady = Number(lacquerPlan.coatingCompletedQty !== undefined && lacquerPlan.coatingCompletedQty !== null 
+      ? lacquerPlan.coatingCompletedQty 
+      : lacquerPlan.coatedQty) || 0;
+    
+    const lacquerClosed = (lacquerSold === lacquerOrder) && ((lacquerReady - lacquerSold) <= 0);
+    return !lacquerClosed;
+  }
+  
+  // For a pair: both closed only when ALL are true:
+  // 1. Printing sold = Printing order
+  // 2. Printing printed - sold ≤ 0
+  // 3. Lacquer coated - sold ≤ 0
+  // (using Printing's sold for both)
+  
+  const printingOrder = Number(linkedPrintingPlan.orderQty) || 0;
+  const printingSold = Number(linkedPrintingPlan.soldQty) || 0;
+  const printingReady = Number(linkedPrintingPlan.producedQty !== undefined && linkedPrintingPlan.producedQty !== null 
+    ? linkedPrintingPlan.producedQty 
+    : linkedPrintingPlan.printedQty) || 0;
+  
+  const lacquerReady = Number(lacquerPlan.coatingCompletedQty !== undefined && lacquerPlan.coatingCompletedQty !== null 
+    ? lacquerPlan.coatingCompletedQty 
+    : lacquerPlan.coatedQty) || 0;
+  
+  const pairClosed = (printingSold === printingOrder) && 
+                     ((printingReady - printingSold) <= 0) && 
+                     ((lacquerReady - printingSold) <= 0);
+  
+  return !pairClosed;
 }
 
 /**
@@ -879,6 +1054,8 @@ async function getAvailableQuantityForChallanLine({
   description,
   excludeChallanId = null,
   challanDate = null,
+  planId = null,
+  planType = null,
 }) {
   if (!companyId) return null;
 
@@ -959,31 +1136,81 @@ async function getAvailableQuantityForChallanLine({
     return false;
   };
 
-  // Condition b: Exact variant matching.
-  // A printing variant has print or text colour; it matches PrintingPlan ONLY.
-  // A lacquer coating variant has no print or text colour; it matches LacquerPlan process C ONLY.
-  const isPrintingVariant = Boolean(vNameNorm || textNorm);
+  // Determine whether this is a Printing or Lacquer variant by trying to match against both types
+  // This handles Excel-imported Printing rows that may have no variantId
 
   let matchedPrinting = [];
   let matchedLacquer = [];
 
-  if (isPrintingVariant) {
-    // Only PrintingPlan rows can match
-    matchedPrinting = activePrinting.filter((p) => {
-      if (!bottleMatches(p)) return false;
-      if (shadeNorm && normalizeShade(p.coatingShade) !== shadeNorm) return false;
-      if (vNameNorm && normalizeNameForMatching(p.printingToBeDone || p.printingVariant) !== vNameNorm) return false;
-      if (textNorm && normalizeNameForMatching(p.textColor) !== textNorm) return false;
+  // Try matching against Printing rows: bottle + shade + printing variant name + text color
+  matchedPrinting = activePrinting.filter((p) => {
+    if (!bottleMatches(p)) return false;
+    if (shadeNorm && normalizeShade(p.coatingShade) !== shadeNorm) return false;
+    // For Printing: match printingVariant or printingToBeDone (the variant name from form)
+    if (vNameNorm) {
+      const pVar = normalizeNameForMatching(p.printingToBeDone || p.printingVariant);
+      if (pVar !== vNameNorm) return false;
+    }
+    // For Printing: match text color if provided
+    if (textNorm) {
+      const pColor = normalizeNameForMatching(p.textColor);
+      if (pColor !== textNorm) return false;
+    }
+    return true;
+  });
+
+  // Try matching against Lacquer rows: bottle + shade + variant (by ID or name)
+  matchedLacquer = activeLacquer.filter((p) => {
+    if (!bottleMatches(p)) return false;
+    if (shadeNorm && normalizeShade(p.coatingShade) !== shadeNorm) return false;
+    // For Lacquer: match by variant ID first
+    if (variantId && variantDoc) {
+      const pVariantId = (p.variantId?._id || p.variantId)?.toString();
+      const reqVariantId = (variantId._id || variantId)?.toString();
+      if (pVariantId && reqVariantId) {
+        return pVariantId === reqVariantId;
+      }
+    }
+    // For Lacquer: also try by populated variant name if ID didn't match
+    if (vNameNorm && p.variantName) {
+      return normalizeNameForMatching(p.variantName) === vNameNorm;
+    }
+    // If no variant specified, Lacquer row still matches by bottle and shade
+    if (!variantId && !vNameNorm) {
       return true;
-    });
+    }
+    return false;
+  });
+
+  // Determine type: explicit planType/planId takes precedence, then data-driven matching
+  let isPrintingVariant = matchedPrinting.length > 0;
+  
+  if (planType) {
+    isPrintingVariant = planType === "PrintingPlan";
+    if (isPrintingVariant) {
+      matchedLacquer = [];
+    } else {
+      matchedPrinting = [];
+    }
+  } else if (planId && mongoose.Types.ObjectId.isValid(planId)) {
+    const pIdStr = planId.toString();
+    const printingPlan = activePrinting.find((p) => p._id.toString() === pIdStr);
+    const lacquerPlan = activeLacquer.find((p) => p._id.toString() === pIdStr);
+    if (printingPlan) {
+      isPrintingVariant = true;
+      matchedLacquer = [];
+    } else if (lacquerPlan) {
+      isPrintingVariant = false;
+      matchedPrinting = [];
+    }
   } else {
-    // Only LacquerPlan Process C rows can match
-    matchedLacquer = activeLacquer.filter((p) => {
-      if (!bottleMatches(p)) return false;
-      if (shadeNorm && normalizeShade(p.coatingShade) !== shadeNorm) return false;
-      if (p.variantName && normalizeNameForMatching(p.variantName) !== shadeNorm) return false;
-      return true;
-    });
+    // Data-driven: if only Lacquer matched, use it; otherwise prefer Printing
+    if (matchedLacquer.length > 0 && matchedPrinting.length === 0) {
+      isPrintingVariant = false;
+    } else if (matchedPrinting.length > 0) {
+      isPrintingVariant = true;
+      matchedLacquer = [];
+    }
   }
 
   await attachChallanSoldAndPending(matchedPrinting, "PrintingPlan", excludeChallanId);
@@ -1153,6 +1380,8 @@ async function linkChallanItemsToPlans(items, companyId, excludeChallanId = null
       description: item.description,
       excludeChallanId,
       challanDate: challanDate || item.challanDate,
+      planId: item.planId,
+      planType: item.planType,
     });
 
     if (!availInfo || availInfo.noVariant) {
@@ -1355,8 +1584,12 @@ module.exports = {
   checkPlanQuantityNotBelowSold,
   canDeletePlanRow,
   isPlanRowFullySold,
+  evaluateCarryDecision,
   isPreviousImportPrintingCarryable,
   isPreviousImportLacquerCarryable,
+  isPreviousImportPrintingCarryableWithPair,
+  isPreviousImportLacquerCarryableWithPair,
+  isPreviousImportPrintingCarryableWithPair,
   getAvailableQuantityForChallanLine,
   linkChallanItemsToPlans,
   updatePlanSoldAndPending,

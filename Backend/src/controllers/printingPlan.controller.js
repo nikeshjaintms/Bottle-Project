@@ -4241,11 +4241,67 @@ exports.importPreviousDay = async (req, res) => {
 
     // Enrich source plans with Delivery Challan sold and pending numbers
     await attachChallanSoldAndPending(oldPlans, "PrintingPlan", null, new Date(targetDate));
+    
+    // Build Lacquer-Printing pairs from source date
+    const sourceLacquerPlans = await LacquerPlan.find({
+      isDeleted: false,
+      planDate: { $gte: startOfPrevDay, $lte: endOfPrevDay }
+    }).lean();
+    await attachChallanSoldAndPending(sourceLacquerPlans, "LacquerPlan", null, new Date(targetDate));
 
-    // Skip completed rows: a row is completed when total sold >= orderQty (rejected bottles don't count)
-    const openCandidates = candidatePlans.filter(c =>
-      isPreviousImportPrintingCarryable(c.sourcePlan)
-    );
+    // Map source Printing to source Lacquer
+    const printingToLacquerMap = new Map();
+    for (const printing of oldPlans) {
+      let linkedLacquer = null;
+      
+      // Check if explicitly linked by ID
+      if (printing.lacquerPlanId) {
+        linkedLacquer = sourceLacquerPlans.find(l => l._id.toString() === printing.lacquerPlanId.toString());
+      }
+      
+      // Check if implicitly linked by identity (same company, shade, variant, bottle)
+      if (!linkedLacquer) {
+        const printingIdentity = await buildLacquerPrintingIdentity(printing);
+        if (printingIdentity) {
+          for (const lacquerPlan of sourceLacquerPlans) {
+            const lacquerIdentity = await buildLacquerPrintingIdentity(lacquerPlan);
+            if (lacquerIdentity === printingIdentity) {
+              linkedLacquer = lacquerPlan;
+              break;
+            }
+          }
+        }
+      }
+      
+      printingToLacquerMap.set(printing._id.toString(), linkedLacquer);
+    }
+
+    // Evaluate carry decision for each row using the new business rule, respecting C+P pairs
+    const { evaluateCarryDecision, isPreviousImportPrintingCarryableWithPair } = require("../utils/planChallanSync");
+    const carryDecisions = oldPlans.map(plan => ({
+      plan,
+      linkedLacquer: printingToLacquerMap.get(plan._id.toString()),
+      decision: isPreviousImportPrintingCarryableWithPair(plan, printingToLacquerMap.get(plan._id.toString()))
+    }));
+    
+    // Log carry decisions
+    console.log(`[Import Printing] Carry decisions for ${oldPlans.length} source rows from ${prev.toISOString().split('T')[0]}:`);
+    carryDecisions.forEach(({ plan, linkedLacquer, decision }) => {
+      const printDecision = evaluateCarryDecision(plan, 'PrintingPlan');
+      const lacDecision = linkedLacquer ? evaluateCarryDecision(linkedLacquer, 'LacquerPlan') : null;
+      let status = decision ? 'CARRY' : 'DROP';
+      let reasoning = printDecision.reason;
+      if (linkedLacquer) {
+        reasoning += ` | Lacquer: ${lacDecision.reason}`;
+      }
+      console.log(`  ${plan.printingToBeDone || plan.bottleName}: ${status} - ${reasoning}`);
+    });
+
+    // Filter to carryable rows using the new rule with pair awareness
+    const openCandidates = candidatePlans.filter(c => {
+      const linkedLacquer = printingToLacquerMap.get(c.sourcePlan._id.toString());
+      return isPreviousImportPrintingCarryableWithPair(c.sourcePlan, linkedLacquer);
+    });
 
     const newPlansData = await Promise.all(openCandidates.map(async (c) => {
       const finalValues = { ...c.values };
@@ -4429,7 +4485,7 @@ exports.importPreviousDay = async (req, res) => {
         isEditedAfterImport: false,
         lastEditedAt: null,
         originalImportedValues: snapshot,
-        importedStock: null,
+        importedStock: Number(c.sourcePlan.importedStock) > 0 ? Number(c.sourcePlan.importedStock) : (Number(c.sourcePlan.plainBottleStock) || 0),
         importedFromId: c.sourcePlan._id,
         importedFromDate: c.sourcePlan.planDate || prev,
         carriedProducedQty: prod,
@@ -4901,6 +4957,8 @@ exports.getPlansPaginated = async (req, res) => {
           remarks: 1,
           soldQty: 1,
           importedStock: 1,
+          importedFromId: 1,
+          importedFromDate: 1,
           companyId: {
             _id: '$company._id',
             name: '$company.name'
@@ -5138,6 +5196,14 @@ exports.getPlansPaginated = async (req, res) => {
         : await getLivePrintingStock(firstRow, stockCache, true));
     }
     const tDisplayValueMs = Date.now() - tDisplayValueStart;
+
+    // For carried rows, use importedStock as the displayed stock value
+    const carriedItemsWithSourceId = items.filter(item => item.importedFromId && item.importedStock !== undefined && item.importedStock !== null);
+    for (const item of carriedItemsWithSourceId) {
+      // Use importedStock as the display value for carried rows
+      // This preserves the stock that was shown on the source date
+      item.plainBottleStock = item.importedStock;
+    }
 
     // Augment items with group-identifying fields and computed values
     const tAugmentStart = Date.now();

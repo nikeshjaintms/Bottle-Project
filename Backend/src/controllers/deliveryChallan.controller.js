@@ -1147,7 +1147,7 @@ exports.getReadyPlanOptions = async (req, res) => {
 // ✅ GET AVAILABLE QUANTITY FOR A CHALLAN LINE
 exports.getLineAvailableQuantity = async (req, res) => {
   try {
-    let { companyId, plainBottleId, bottleName, variantId, description, excludeChallanId, challanDate, challanType } = req.query;
+    let { companyId, plainBottleId, bottleName, variantId, description, excludeChallanId, challanDate, challanType, planId, planType } = req.query;
     if (!companyId && challanType === 'mcnore') {
       const comp = await Company.findOne({ name: { $regex: /mcn/i }, isDeleted: { $ne: true } });
       if (comp) companyId = comp._id.toString();
@@ -1167,6 +1167,8 @@ exports.getLineAvailableQuantity = async (req, res) => {
       description,
       excludeChallanId,
       challanDate,
+      planId,
+      planType,
     });
     return res.status(200).json({ success: true, data: info });
   } catch (err) {
