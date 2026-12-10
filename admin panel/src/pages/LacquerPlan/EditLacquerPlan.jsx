@@ -53,12 +53,6 @@ const getExpandedVariantSelectionKey = (companyId, brandId, bottleName) => [
   String(bottleName || '').trim().toUpperCase()
 ].join('::');
 
-const normalizePlanVariantName = value =>
-  String(value || '').trim().toUpperCase().replace(/[\s.]+/g, '');
-
-const normalizePlanBottleName = value =>
-  String(value || '').trim().toUpperCase().replace(/[\s\-+]+/g, '');
-
 const getActiveLineKeys = (pk, poolData, row, poolLinesMap, poolSourcesMap, companies) => {
   if (poolLinesMap && poolLinesMap[pk] && poolLinesMap[pk].length > 0) {
     return poolLinesMap[pk];
@@ -163,8 +157,8 @@ export default function EditLacquerPlan() {
 
   const { bottleSpecs } = useSelector((state) => state.bottleSpecs);
   const { brands } = useSelector((state) => state.brands);
-  const { variants, loading: variantsLoading } = useSelector((state) => state.variants);
-  const { items: bottlePerBoxes, loading: bottlePerBoxesLoading } = useSelector((state) => state.bottlePerBox);
+  const { variants } = useSelector((state) => state.variants);
+  const { items: bottlePerBoxes } = useSelector((state) => state.bottlePerBox);
   const { companies } = useSelector((state) => state.companies);
   const { items: printingTypes = [] } = useSelector((state) => state.printingType || {});
   const { items: printingColors = [] } = useSelector((state) => state.printingColor || {});
@@ -176,6 +170,7 @@ export default function EditLacquerPlan() {
   const [deletedIds, setDeletedIds] = useState([]);
   const [groupPlanIds, setGroupPlanIds] = useState([]);
   const [isPlanLoading, setIsPlanLoading] = useState(true);
+  const [resolverError, setResolverError] = useState('');
 
   const [planDate, setPlanDate] = useState('');
   const [openingStockMap, setOpeningStockMap] = useState({});
@@ -484,6 +479,11 @@ export default function EditLacquerPlan() {
   const [stockWarningPreviewError, setStockWarningPreviewError] = useState(false);
   const [stockWarningRetryNonce, setStockWarningRetryNonce] = useState(0);
   const stockWarningRequestId = useRef(0);
+  const stockWarningContextKey = useMemo(() => rows.map(row => {
+    const pk = getPoolKey(row.companyId, row.bottleName || row.plainBottle, bottlePerBoxes);
+    const lineKeys = getActiveLineKeys(pk, openingStockMap[pk] || {}, row, poolLinesMap, poolSourcesMap, companies);
+    return `${pk || ''}:${lineKeys.join(',')}`;
+  }).join('|'), [rows, openingStockMap, poolLinesMap, poolSourcesMap, bottlePerBoxes, companies]);
   const [connectedVariantsBySelection, setConnectedVariantsBySelection] = useState({});
   const [connectedVariantErrors, setConnectedVariantErrors] = useState({});
   const connectedVariantRequestKeys = useRef(new Set());
@@ -595,7 +595,7 @@ export default function EditLacquerPlan() {
       clearTimeout(timeout);
       controller.abort();
     };
-  }, [isPlanLoading, planDate, rows, groupPlanIds, deletedIds, stockWarningRetryNonce]);
+  }, [isPlanLoading, planDate, rows, groupPlanIds, deletedIds, stockWarningContextKey, stockWarningRetryNonce]);
 
   const [showMissingSpecModal, setShowMissingSpecModal] = useState(false);
   const [missingSpecData, setMissingSpecData] = useState({
@@ -613,7 +613,7 @@ export default function EditLacquerPlan() {
   const poolDerivedStats = useMemo(() => {
     const stats = {};
 
-    rows.forEach(r => {
+    rows.forEach((r, index) => {
       const pk = getPoolKey(r.companyId, r.bottleName || r.plainBottle, bottlePerBoxes);
       if (!pk) return;
       if (!stats[pk]) {
@@ -628,12 +628,14 @@ export default function EditLacquerPlan() {
           baseStock: base,
           shownStock: base,
           totalCoated: 0,
+          rowCoatedByIndex: {},
           plainBottleName: getCanonicalPlainBottleName(r.bottleName || r.plainBottle, bottlePerBoxes)
         };
       }
       const carried = parseFloat(r.carriedFromCoatedQty) || 0;
       const rowCoated = Math.max(0, (parseFloat(r.coatedQty !== undefined && r.coatedQty !== '' ? r.coatedQty : r.coatingCompletedQty) || 0) - carried);
       stats[pk].totalCoated += rowCoated;
+      stats[pk].rowCoatedByIndex[index] = rowCoated;
     });
 
     Object.keys(stats).forEach(pk => {
@@ -842,12 +844,14 @@ export default function EditLacquerPlan() {
           setGroupPlanIds(loadedGroupIds);
 
           // Stable sort so rows of the same brand are contiguous
-          const sortedPlans = [...plansToLoad].sort((a, b) => {
-            const brandA = (a.brandId?._id || a.brandId || '').toString();
-            const brandB = (b.brandId?._id || b.brandId || '').toString();
-            if (brandA !== brandB) return brandA.localeCompare(brandB);
-            return (a.rowSeq || 0) - (b.rowSeq || 0);
-          });
+          const sortedPlans = plansToLoad.some(plan => plan.isExcelViewOnly)
+            ? [...plansToLoad]
+            : [...plansToLoad].sort((a, b) => {
+              const brandA = (a.brandId?._id || a.brandId || '').toString();
+              const brandB = (b.brandId?._id || b.brandId || '').toString();
+              if (brandA !== brandB) return brandA.localeCompare(brandB);
+              return (a.rowSeq || 0) - (b.rowSeq || 0);
+            });
 
           const brandSectionMap = new Map();
           let secCounter = 0;
@@ -861,13 +865,9 @@ export default function EditLacquerPlan() {
             const cleanProcess = (plan.process === 'C' || plan.process === 'C+P' || plan.process === 'C+F') ? plan.process : 'C';
             const persistedVariantName = String(plan.variantName || '').trim();
             const populatedVariantName = String(plan.variantId?.variantName || '').trim();
-            const storedVariantId = plan.variantId?._id || plan.variantId || '';
-            const variantName = populatedVariantName || persistedVariantName;
-            const variantIdNeedsResolution = Boolean(
-              storedVariantId &&
-              !populatedVariantName &&
-              persistedVariantName
-            );
+            const resolvedVariantId = plan.resolvedVariantId || '';
+            const variantName = String(plan.resolvedVariantName || populatedVariantName || persistedVariantName).trim();
+            const persistedVariantId = String(plan.variantId?._id || plan.variantId || '');
 
             const rawBottleName = plan.bottleName || '';
             const bp = (bottlePerBoxes || []).find(b => {
@@ -887,7 +887,9 @@ export default function EditLacquerPlan() {
               rowSeq: plan.rowSeq || (pIdx + 1),
               companyId: plan.canonicalCompanyId || plan.companyId?._id || plan.companyId || '',
               brandId: plan.brandId?._id || plan.brandId || plan.displayBrandId || '',
+              brandName: plan.brandName || '',
               displayBrandName: plan.displayBrandName || '',
+              brandNotInMaster: Boolean(plan.brandNotInMaster),
               bottleName: canonicalPlain,
               plainBottle: canonicalPlain,
               plainBottleId: plainBottleId,
@@ -896,10 +898,19 @@ export default function EditLacquerPlan() {
               bottlePerBoxNotInMaster: Boolean(plan.bottlePerBoxNotInMaster),
               variantNotInMaster: Boolean(plan.variantNotInMaster),
               variantLinkedToDifferentBottle: Boolean(plan.variantLinkedToDifferentBottle),
-              variantId: storedVariantId && !variantIdNeedsResolution ? [String(storedVariantId)] : [],
+              variantWrongCompanyOrBrand: Boolean(plan.variantWrongCompanyOrBrand),
+              variantAmbiguous: Boolean(plan.variantAmbiguous),
+              variantReason: plan.variantReason || '',
+              variantStoredIdRejectedReason: plan.variantStoredIdRejectedReason || null,
+              variantMatchedBy: plan.variantMatchedBy || '',
+              matchedVariantName: plan.matchedVariantName || '',
+              variantMatchedByShade: Boolean(plan.variantMatchedByShade),
+              variantId: resolvedVariantId ? [String(resolvedVariantId)] : [],
+              _originalVariantId: persistedVariantId,
               variantName,
-              importedVariantName: plan.variantId ? '' : (plan.variantName || ''),
-              _variantIdToVerify: variantIdNeedsResolution ? String(storedVariantId) : '',
+              importedVariantName: persistedVariantName || populatedVariantName,
+              isExcelViewOnly: Boolean(plan.isExcelViewOnly),
+              _changedFields: [],
               colour: plan.coatingShade || plan.colour || '',
               process: cleanProcess,
               plainStock: res.data.plainStock !== undefined ? res.data.plainStock : (plan.plainStock !== undefined ? plan.plainStock : 0),
@@ -1004,83 +1015,6 @@ export default function EditLacquerPlan() {
   }, [id]);
 
   useEffect(() => {
-    if (isPlanLoading || variantsLoading || bottlePerBoxesLoading || variants.length === 0) return;
-
-    setRows(currentRows => {
-      let changed = false;
-      const nextRows = currentRows.map(row => {
-        const variantIdToVerify = String(row._variantIdToVerify || '');
-        if (!variantIdToVerify) return row;
-
-        const persistedName = String(row.variantName || '').trim();
-        const persistedNameKey = normalizePlanVariantName(persistedName);
-        const originallySelectedVariant = variants.find(v => String(v._id) === variantIdToVerify);
-        if (originallySelectedVariant && normalizePlanVariantName(originallySelectedVariant.variantName) === persistedNameKey) {
-          changed = true;
-          return {
-            ...row,
-            variantId: [String(originallySelectedVariant._id)],
-            _variantIdToVerify: ''
-          };
-        }
-
-        const rowCompanyId = String(row.companyId?._id || row.companyId || '');
-        const rowBrandId = String(row.brandId?._id || row.brandId || '');
-        const rowBottleName = row.bottleName || row.plainBottle || '';
-        const bottleNameKeys = new Set([rowBottleName].filter(Boolean).map(normalizePlanBottleName));
-        const matchingBottle = bottlePerBoxes.find(bottle => [
-          bottle.plainBottleName,
-          bottle.bottleName,
-          ...(Array.isArray(bottle.bottleNames) ? bottle.bottleNames : [])
-        ].some(name => bottleNameKeys.has(normalizePlanBottleName(name))));
-        if (matchingBottle) {
-          [
-            matchingBottle.plainBottleName,
-            matchingBottle.bottleName,
-            ...(Array.isArray(matchingBottle.bottleNames) ? matchingBottle.bottleNames : [])
-          ].filter(Boolean).forEach(name => bottleNameKeys.add(normalizePlanBottleName(name)));
-        }
-
-        const matchingVariants = variants.filter(variant => {
-          const spec = variant.bottleSpecId;
-          if (!spec || typeof spec !== 'object') return false;
-          if (normalizePlanVariantName(variant.variantName) !== persistedNameKey) return false;
-          if (!bottleNameKeys.has(normalizePlanBottleName(spec.bottleName))) return false;
-
-          const specBrand = spec.brandId && typeof spec.brandId === 'object' ? spec.brandId : null;
-          const specBrandId = String(specBrand?._id || spec.brandId || '');
-          const brandFromList = brands.find(brand => String(brand._id) === specBrandId);
-          const specCompanyId = String(
-            specBrand?.companyId?._id ||
-            specBrand?.companyId ||
-            brandFromList?.companyId?._id ||
-            brandFromList?.companyId ||
-            ''
-          );
-          if (rowBrandId && specBrandId && rowBrandId !== specBrandId) return false;
-          if (!rowBrandId && rowCompanyId && specCompanyId && rowCompanyId !== specCompanyId) return false;
-          return true;
-        });
-
-        const exactBottleMatches = matchingVariants.filter(variant =>
-          normalizePlanBottleName(variant.bottleSpecId.bottleName) === normalizePlanBottleName(rowBottleName)
-        );
-        const candidates = exactBottleMatches.length > 0 ? exactBottleMatches : matchingVariants;
-        const resolvedVariant = candidates.length === 1 ? candidates[0] : null;
-        changed = true;
-        return {
-          ...row,
-          variantId: resolvedVariant ? [String(resolvedVariant._id)] : [],
-          variantName: resolvedVariant?.variantName || persistedName,
-          _variantIdToVerify: ''
-        };
-      });
-
-      return changed ? nextRows : currentRows;
-    });
-  }, [isPlanLoading, variantsLoading, bottlePerBoxesLoading, variants, bottlePerBoxes, brands, rows]);
-
-  useEffect(() => {
     if (location.state?.autoOpenMissingBottle && !loading && rows.length > 0) {
       const firstRow = rows[0] || {};
       const compId = location.state.missingCompanyId || firstRow.companyId?._id || firstRow.companyId || '';
@@ -1118,10 +1052,10 @@ export default function EditLacquerPlan() {
             : index === rowIndex;
           return sameSection
             ? {
-                ...row,
-                companyId: restoredCompanyId,
-                brandId: restoredBrandId
-              }
+              ...row,
+              companyId: restoredCompanyId,
+              brandId: restoredBrandId
+            }
             : { ...row };
         });
         updatedRows[rowIndex].variantId = [newVariantId];
@@ -1248,12 +1182,29 @@ export default function EditLacquerPlan() {
   const handleRowChange = async (index, field, value) => {
     const currentRowTarget = rows[index];
     if (!currentRowTarget) return;
+    const markChanged = row => ({
+      ...row,
+      _changedFields: [...new Set([...(row._changedFields || []), field])]
+    });
 
     if (field === 'companyId') {
       const secId = currentRowTarget.sectionId;
+      const sectionRows = rows.filter(row => row.sectionId === secId);
+      if (sectionRows.length && sectionRows.every(row => row.isExcelViewOnly)) {
+        await resolveImportedSectionChange(secId, value, '', 'companyId');
+        return;
+      }
       setRows(prevRows => prevRows.map(r => {
         if (secId && r.sectionId === secId) {
-          return { ...r, companyId: value, brandId: '', bottleName: '', plainBottle: '', plainBottleId: '', variantId: [] };
+          return {
+            ...markChanged(r),
+            companyId: value,
+            brandId: '',
+            bottleName: '',
+            plainBottle: '',
+            plainBottleId: '',
+            variantId: []
+          };
         }
         return r;
       }));
@@ -1262,9 +1213,14 @@ export default function EditLacquerPlan() {
 
     if (field === 'brandId') {
       const secId = currentRowTarget.sectionId;
+      const sectionRows = rows.filter(row => row.sectionId === secId);
+      if (sectionRows.length && sectionRows.every(row => row.isExcelViewOnly)) {
+        await resolveImportedSectionChange(secId, currentRowTarget.companyId, value, 'brandId');
+        return;
+      }
       setRows(prevRows => prevRows.map(r => {
         if (secId && r.sectionId === secId) {
-          return { ...r, brandId: value, variantId: [] };
+          return { ...markChanged(r), brandId: value, variantId: [] };
         }
         return r;
       }));
@@ -1273,6 +1229,7 @@ export default function EditLacquerPlan() {
 
     const newRows = rows.map((r, i) => i === index ? { ...r } : r);
     const currentRow = newRows[index];
+    currentRow._changedFields = [...new Set([...(currentRow._changedFields || []), field])];
 
     let prevValue = currentRow[field]; // Capture BEFORE updating
     currentRow[field] = value;
@@ -1390,7 +1347,15 @@ export default function EditLacquerPlan() {
           const spec = (bottleSpecs || []).find(bs => bs._id?.toString() === (v.bottleSpecId?._id || v.bottleSpecId)?.toString());
           if (!spec) return false;
           const specBName = (spec.bottleName || '').trim().toUpperCase();
-          return groupedNames.has(specBName);
+          const isShrenoCompany = (companies || []).some(company =>
+            (company._id || company.value || '').toString() ===
+            (currentRow.companyId?._id || currentRow.companyId || '').toString() &&
+            (company.name || company.label || '').toLowerCase().includes('shreno')
+          );
+          const variantBrandId = (spec.brandId?._id || spec.brandId || '').toString();
+          const selectedBrandId = (currentRow.brandId?._id || currentRow.brandId || '').toString();
+          return groupedNames.has(specBName) ||
+            (isShrenoCompany && variantBrandId === selectedBrandId);
         });
 
         if (matchingVar) {
@@ -1560,13 +1525,31 @@ export default function EditLacquerPlan() {
         const orderedShades = [...new Set(selectedShades)];
         const nextRows = [...rows];
         if (orderedShades.length === 0) {
-          nextRows[index] = { ...nextRows[index], colour: '', colourSelection: [] };
+          nextRows[index] = {
+            ...markChanged(nextRows[index]),
+            colour: '',
+            colourSelection: [],
+            variantId: [],
+            variantName: '',
+            importedVariantName: '',
+            _originalVariantId: '',
+            _changedFields: [...new Set([...(nextRows[index]._changedFields || []), 'colour', 'variantId'])]
+          };
           setRows(nextRows);
           return;
         }
 
         const firstShade = orderedShades[0];
-        nextRows[index] = { ...nextRows[index], colour: firstShade, colourSelection: [firstShade], variantId: [] };
+        nextRows[index] = {
+          ...markChanged(nextRows[index]),
+          colour: firstShade,
+          colourSelection: [firstShade],
+          variantId: [],
+          variantName: '',
+          importedVariantName: '',
+          _originalVariantId: '',
+          _changedFields: [...new Set([...(nextRows[index]._changedFields || []), 'colour', 'variantId'])]
+        };
 
         const extraRows = orderedShades.slice(1).map((shade) => ({
           ...nextRows[index],
@@ -1611,7 +1594,21 @@ export default function EditLacquerPlan() {
       const rowsToAdd = [];
       if (!value || value.length === 0) {
         currentRow.variantId = [];
-        currentRow.colour = '';
+        const companyName = (companies || []).find(c => (c._id || c)?.toString() === (currentRow.companyId?._id || currentRow.companyId)?.toString())?.name || '';
+        if (companyName.toLowerCase().includes('shreno')) {
+          currentRow.variantName = '';
+          currentRow.importedVariantName = '';
+          currentRow._originalVariantId = '';
+          const selectedShades = Array.isArray(currentRow.colourSelection)
+            ? currentRow.colourSelection.filter(Boolean)
+            : [];
+          currentRow.colourSelection = selectedShades.length
+            ? selectedShades
+            : (currentRow.colour ? [currentRow.colour] : []);
+          currentRow.colour = currentRow.colour || currentRow.colourSelection[0] || '';
+        } else {
+          currentRow.colour = '';
+        }
         currentRow.coatedQty = '';
         currentRow.balanceToMake = '';
       } else if (value.length > 1) {
@@ -1620,6 +1617,9 @@ export default function EditLacquerPlan() {
         let firstBottleName = currentRow.bottleName;
         const firstVariant = (variants || []).find(v => v._id === value[0]);
         if (firstVariant) {
+          currentRow.variantName = firstVariant.variantName;
+          currentRow.importedVariantName = '';
+          currentRow._originalVariantId = String(firstVariant._id);
           if (firstVariant.coatingShade) {
             currentRow.colour = firstVariant.coatingShade;
           }
@@ -1664,6 +1664,9 @@ export default function EditLacquerPlan() {
             plainBottle: firstBottleName || currentRow.plainBottle || currentRow.bottleName || '',
             plainBottleId: currentRow.plainBottleId || '',
             variantId: [vid],
+            variantName: selVar?.variantName || currentRow.variantName,
+            importedVariantName: '',
+            _originalVariantId: String(vid),
             colour: selVar?.coatingShade || '',
             boxQty: currentRow.boxQty,
             plainStock: currentRow.plainStock,
@@ -1685,6 +1688,9 @@ export default function EditLacquerPlan() {
         currentRow.variantId = [firstVal];
         const selectedVariant = (variants || []).find(v => v._id === firstVal);
         if (selectedVariant) {
+          currentRow.variantName = selectedVariant.variantName;
+          currentRow.importedVariantName = '';
+          currentRow._originalVariantId = String(selectedVariant._id);
           if (selectedVariant.coatingShade) {
             currentRow.colour = selectedVariant.coatingShade;
           }
@@ -1803,6 +1809,70 @@ export default function EditLacquerPlan() {
 
     // Commit rows for all other fields
     syncAndSetRows(newRows);
+  };
+
+  const resolveImportedSectionChange = async (sectionId, companyId, brandId, changedField) => {
+    const sectionRows = rows.filter(row => row.sectionId === sectionId);
+    const resolvedCompanyId = changedField === 'companyId'
+      ? companyId
+      : (companyId || sectionRows.find(row => row.companyId)?.companyId || '');
+    const changedRows = rows.map(row => {
+      if (row.sectionId !== sectionId) return row;
+      const changed = {
+        ...row,
+        companyId: resolvedCompanyId,
+        brandId,
+        _changedFields: [...new Set([...(row._changedFields || []), changedField])]
+      };
+      return changed;
+    });
+    const changedSectionRows = changedRows.filter(row => row.sectionId === sectionId);
+    try {
+      setResolverError('');
+      const response = await API.post('/lacquer-plan/resolve-variants', {
+        rows: changedSectionRows.map(row => ({
+          companyId: resolvedCompanyId,
+          brandId: row.brandId || null,
+          brandName: row.brandName,
+          plainBottleId: row.plainBottleId,
+          bottleName: row.bottleName || row.plainBottle || '',
+          variantId: row._originalVariantId || row.variantId?.[0] || null,
+          variantName: row.importedVariantName || row.variantName,
+          coatingShade: row.colour || row.coatingShade || ''
+        }))
+      });
+      if (!response.data?.success || !Array.isArray(response.data.data)) {
+        throw new Error(response.data?.message || 'Variant resolution returned an invalid response.');
+      }
+      let sectionIndex = 0;
+      const resolvedRows = changedRows.map(row => {
+        if (row.sectionId !== sectionId) return row;
+        const resolution = response.data.data[sectionIndex++];
+        const resolvedBrandId = row.brandId || resolution.resolvedBrandId || '';
+        const matchedBrand = (brands || []).find(item => String(item._id) === String(resolvedBrandId));
+        return {
+          ...row,
+          brandId: resolvedBrandId,
+          displayBrandName: matchedBrand?.name || resolution.resolvedBrandName || row.brandName || '',
+          brandNotInMaster: !resolvedBrandId,
+          variantId: resolution.resolvedVariantId ? [String(resolution.resolvedVariantId)] : [],
+          variantName: resolution.resolvedVariantName || row.importedVariantName || row.variantName,
+          variantNotInMaster: Boolean(resolution.variantNotInMaster),
+          variantLinkedToDifferentBottle: Boolean(resolution.variantLinkedToDifferentBottle),
+          variantWrongCompanyOrBrand: Boolean(resolution.variantWrongCompanyOrBrand),
+          variantAmbiguous: Boolean(resolution.variantAmbiguous),
+          variantReason: resolution.variantResolutionReason || '',
+          variantStoredIdRejectedReason: resolution.variantStoredIdRejectedReason || null,
+          variantMatchedBy: resolution.variantMatchedBy || '',
+          matchedVariantName: resolution.matchedVariantName || '',
+          variantMatchedByShade: Boolean(resolution.variantMatchedByShade)
+        };
+      });
+      setRows(resolvedRows);
+    } catch (error) {
+      console.error('Failed to resolve imported Lacquer variants after company/brand change:', error);
+      setResolverError(error.response?.data?.message || error.message || 'Failed to resolve variants after changing company or brand.');
+    }
   };
 
   const handleSaveMissingSpec = async () => {
@@ -2168,7 +2238,7 @@ export default function EditLacquerPlan() {
         Swal.fire({
           icon: 'error',
           title: 'Coating Completed Qty Exceeds Available Stock',
-          text: `Only ${pool.baseStock} bottles available for ${pool.plainBottleName} (this entry adds up to ${pool.totalCoated}).`,
+          text: `Only ${pool.baseStock} bottles available for ${pool.plainBottleName}.`,
           confirmButtonColor: '#d33'
         });
         return;
@@ -2279,6 +2349,7 @@ export default function EditLacquerPlan() {
     const comboSet = new Set();
 
     rows.forEach((row) => {
+      if (row.isExcelViewOnly && row._id && !(row._changedFields || []).length) return;
       if (row.bottleName) {
         const companyName = companyOptions.find(o => o.value === row.companyId)?.label || (companies || []).find(c => c._id === row.companyId)?.name || '';
         const isShreno = companyName.toLowerCase().includes('shreno');
@@ -2299,6 +2370,20 @@ export default function EditLacquerPlan() {
               hasDuplicate = true;
             }
             comboSet.add(comboKey);
+
+            const changedFields = row._changedFields || [];
+            if (
+              row.isExcelViewOnly &&
+              row._id &&
+              changedFields.length > 0 &&
+              changedFields.every(fieldName => fieldName === 'variantId')
+            ) {
+              promises.push(API.put(`/lacquer-plan/${row._id}`, {
+                variantOnlyEdit: true,
+                variantId: vid
+              }));
+              return;
+            }
 
             const rowPoolKey = getPoolKey(row.companyId, row.bottleName, bottlePerBoxes);
             const rowShownStock = rowPoolKey && poolDerivedStats[rowPoolKey]
@@ -2369,7 +2454,7 @@ export default function EditLacquerPlan() {
             status: true,
             boxQty: row.boxQty || null,
             variantId: null,
-            variantName: row.variantName || '',
+            variantName: row.importedVariantName || row.variantName || '',
             colour: row.colour || '',
             coatingShade: row.colour || '',
             brandId: row.brandId,
@@ -2408,7 +2493,14 @@ export default function EditLacquerPlan() {
 
     if (hasError) return Swal.fire('Error', 'Please fill in all required fields (Bottle Name, Coating Shade, Process, Order Qty, and Variant where applicable) for each entered row.', 'error');
     if (hasDuplicate) return Swal.fire('Error', 'This Bottle Name and Variant/Shade combination is repeated.', 'error');
-    if (promises.length === 0) return Swal.fire('Error', 'Please ensure at least one valid entry is provided.', 'error');
+    if (promises.length === 0) {
+      if (rows.some(row => row.isExcelViewOnly && row._id && !(row._changedFields || []).length)) {
+        Swal.fire('Success', 'Plan group is unchanged.', 'success');
+        navigate('/lacquer-plan');
+        return;
+      }
+      return Swal.fire('Error', 'Please ensure at least one valid entry is provided.', 'error');
+    }
 
     Swal.fire({ title: 'Saving...', allowOutsideClick: false, didOpen: () => Swal.showLoading() });
 
@@ -2506,6 +2598,7 @@ export default function EditLacquerPlan() {
         <div className="col-xl-12 col-lg-12">
           <div className="dash-card border-0 shadow-sm p-4 lacquer-plan-form-card">
             {error && <div className="alert alert-danger">{error}</div>}
+            {resolverError && <div className="alert alert-danger" role="alert">{resolverError}</div>}
 
             <form onSubmit={handleSubmit} className="lacquer-plan-form">
               <div className="row g-3 mb-4 pb-4 border-bottom align-items-center">
@@ -2679,6 +2772,11 @@ export default function EditLacquerPlan() {
                               isClearable
                               required
                             />
+                            {group.items[0]?.brandNotInMaster && (
+                              <div className="small text-danger mt-1">
+                                Brand not found: {group.items[0]?.brandName || group.items[0]?.displayBrandName || 'unknown'}
+                              </div>
+                            )}
                           </div>
                         </div>
 
@@ -3011,6 +3109,9 @@ export default function EditLacquerPlan() {
                                           <div className="flex-grow-1" style={{ minWidth: 0 }}>
                                             <Select
                                               isMulti
+                                              title={(row.variantMatchedBy === 'fuzzy' || row.variantMatchedByShade)
+                                                ? `Matched to ${row.matchedVariantName || row.variantName} (typed: ${row.importedVariantName || row.variantName})`
+                                                : undefined}
                                               options={variantOptions}
                                               value={selectedVariantObjects}
                                               onChange={(selected) => handleRowChange(index, 'variantId', selected ? selected.map(s => s.value) : [])}
@@ -3048,13 +3149,13 @@ export default function EditLacquerPlan() {
                                         {connectedVariantErrors[variantSelectionKey] && (
                                           <div className="small text-danger mt-1">{connectedVariantErrors[variantSelectionKey]}</div>
                                         )}
-                                        {(row.variantNotInMaster || row.variantLinkedToDifferentBottle) && row.variantName && (
-                                            <div className="small text-warning fw-semibold mt-1">
-                                              <span title={row.variantLinkedToDifferentBottle ? "Variant is in the master but not linked to this bottle" : "Not in master"}>
-                                                {row.variantName} <span className="text-danger fw-bold">*</span>
-                                              </span> - {row.variantLinkedToDifferentBottle ? "not linked to this bottle" : "not in master"}
-                                            </div>
-                                          )}
+                                        {(row.variantNotInMaster || row.variantLinkedToDifferentBottle || row.variantWrongCompanyOrBrand || row.variantAmbiguous) && row.variantName && (
+                                          <div className="small text-warning fw-semibold mt-1">
+                                            <span title={row.variantWrongCompanyOrBrand ? "Variant belongs to another company or brand" : row.variantReason || (row.variantLinkedToDifferentBottle ? "Variant is in the master but not linked to this bottle" : row.variantAmbiguous ? "Variant name matches multiple master variants" : "Not in master")}>
+                                              {row.variantName} <span className="text-danger fw-bold">*</span>
+                                            </span> - {row.variantWrongCompanyOrBrand ? "wrong company or brand" : row.variantLinkedToDifferentBottle ? "not linked to this bottle" : row.variantAmbiguous ? "ambiguous master match" : "not in master"}
+                                          </div>
+                                        )}
                                         {(row.bottleName || row.plainBottle) && variantOptions.length === 0 && !isShrenoSection && (
                                           <div style={{ fontSize: '0.7rem' }} className="text-warning mt-1">
                                             <i className="bi bi-exclamation-triangle-fill me-1"></i>
@@ -3428,12 +3529,21 @@ export default function EditLacquerPlan() {
                                             </div>
                                           );
                                         })()}
-                                        {poolInfo && poolInfo.isCoatedExceeded && (
-                                          <div className="text-danger fw-bold text-center mt-1" style={{ fontSize: '0.72rem', lineHeight: '1.2' }}>
-                                            <i className="bi bi-exclamation-circle-fill me-1"></i>
-                                            Only {poolInfo.baseStock} bottles available for {poolInfo.plainBottleName} (this entry adds up to {poolInfo.totalCoated}).
-                                          </div>
-                                        )}
+                                        {poolInfo && poolInfo.isCoatedExceeded && (() => {
+                                          const thisRowCoated = poolInfo.rowCoatedByIndex[index] || 0;
+                                          const otherRowsCoated = poolInfo.totalCoated - thisRowCoated;
+                                          const remainingForThisRow = poolInfo.baseStock - otherRowsCoated;
+                                          const thisRowExceeds = thisRowCoated > remainingForThisRow;
+                                          if (thisRowExceeds) {
+                                            return (
+                                              <div className="text-danger fw-bold text-center mt-1" style={{ fontSize: '0.72rem', lineHeight: '1.2' }}>
+                                                <i className="bi bi-exclamation-circle-fill me-1"></i>
+                                                Only {remainingForThisRow} bottles available for {poolInfo.plainBottleName} (after {otherRowsCoated} from other rows).
+                                              </div>
+                                            );
+                                          }
+                                          return null;
+                                        })()}
                                       </td>
                                       <td>
                                         <input type="number" className="form-control form-control-sm shadow-none text-center" value={row.balanceToMake} onChange={(e) => handleRowChange(index, 'balanceToMake', e.target.value)} />
