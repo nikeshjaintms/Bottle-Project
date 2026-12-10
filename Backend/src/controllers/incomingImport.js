@@ -8,6 +8,7 @@ const Dispatch = require('../models/Dispatch');
 const Brand = require('../models/Brand');
 const BottleSpec = require('../models/Bottlespecs');
 const OpeningStock = require('../models/OpeningStock');
+const BottleConnection = require('../models/BottleConnection');
 const { recomputePlainStock } = require('../utils/stockRecompute');
 const { matchBottleNameFromMaster, normalizeBottleForMatching, levenshteinDistance, getSimilarityScore, normalizeBottle } = require('../utils/bottleMatching');
 const { resolveCompanyFromFilename, resolveImportTargetCompany } = require('../utils/companyFromFilename');
@@ -171,11 +172,48 @@ const parseDate = (value) => {
  * A row is skippable if:
  * - It's completely empty, OR
  * - It contains only generic labels (TOTAL, SUBTOTAL, etc.) and no meaningful data
+ * - Column D (bottle name) contains a known summary label (PLAIN BOTTLE AVL, etc.)
  */
 const isSkippableRow = (rowData) => {
     if (!rowData || rowData.length === 0) return true;
     
-    // Rule 1: Check for footer/summary labels
+    // Rule 1: Check column D (index 3) explicitly for summary labels (stock position labels)
+    const bottleNameCol = String(rowData[3] || '').trim().toUpperCase();
+    const summaryLabels = [
+        'PLAIN BOTTLE AVL',
+        'PLAIN BOTTLE AVAILABLE',
+        'PLAIN JAR AVL',
+        'PLAIN JAR AVAILABLE',
+        'TOTAL',
+        'SUB TOTAL',
+        'NET TOTAL',
+        'GRAND TOTAL',
+        'TOTAL INCOMING',
+        'TOTAL DISPATCH',
+        'COATED',
+        'COATING OK',
+        'READY TO DISPATCH',
+        'SAMPLE',
+        'SAMPLES',
+        'SAMPLS',
+        'PROCESS REJECTION/BROKEN',
+        'PLAIN REJECTION/BROKEN',
+        'BOTTLE PROBLEM',
+        'REJECTION/BROKEN',
+        'REJECTION / BROKEN',
+        'PENDING ORDER',
+        'PENDING ORDERS',
+        'SHAYONA USE',
+        'AROMA USE'
+    ];
+    
+    for (const label of summaryLabels) {
+        if (bottleNameCol === label) {
+            return true;
+        }
+    }
+    
+    // Rule 2: Check for footer/summary labels across entire row
     const footerLabels = [
         'TOTAL', 'SUB TOTAL', 'NET TOTAL', 'GRAND TOTAL',
         'TOTAL INCOMING', 'TOTAL DISPATCH',
@@ -193,18 +231,18 @@ const isSkippableRow = (rowData) => {
         }
     }
     
-    // Rule 2: Row is entirely empty
+    // Rule 3: Row is entirely empty
     const nonEmptyCount = rowData.filter(c => c !== null && c !== undefined && String(c).trim() !== '').length;
     if (nonEmptyCount === 0) return true;
     
-    // Rule 3: Check if this is an OLD STOCK row (special case - no date/challan required)
+    // Rule 4: Check if this is an OLD STOCK row (special case - no date/challan required)
     const bottle = String(rowData[3] || '').trim();
     if (bottle.toUpperCase() === 'OLD STOCK') {
         // OLD STOCK rows are valid data, don't skip them
         return false;
     }
     
-    // Rule 4: Row must have a serial number (sr.no in column A) OR numeric box/qty/total (continuation row)
+    // Rule 5: Row must have a serial number (sr.no in column A) OR numeric box/qty/total (continuation row)
     const srNo = String(rowData[0] || '').trim();
     if (!srNo) {
         const hasNumericData = [rowData[4], rowData[5], rowData[6]].some(v => {
@@ -215,7 +253,7 @@ const isSkippableRow = (rowData) => {
         return !hasNumericData;
     }
     
-    // Rule 5: Check if sr.no looks like a number (not a header like "SR.NO")
+    // Rule 6: Check if sr.no looks like a number (not a header like "SR.NO")
     if (isNaN(parseInt(srNo))) return true;
     
     // Row has sr.no and is not empty - it's a data row
@@ -267,6 +305,42 @@ const parseTppIncoming = (rowData, rowIndex, allBottles, sheetName = null, sheet
     // Validate SR.NO (serial number) - only error if provided and not a number
     if (srNo && isNaN(parseInt(srNo))) {
         record.errors.push("INVALID SR.NO");
+    }
+
+    // CRITICAL: Reject rows where bottle name column contains known summary labels
+    const summaryLabelsInBottleCol = [
+        'PLAIN BOTTLE AVL',
+        'PLAIN BOTTLE AVAILABLE',
+        'PLAIN JAR AVL',
+        'PLAIN JAR AVAILABLE',
+        'TOTAL',
+        'SUB TOTAL',
+        'NET TOTAL',
+        'GRAND TOTAL',
+        'TOTAL INCOMING',
+        'TOTAL DISPATCH',
+        'COATED',
+        'COATING OK',
+        'READY TO DISPATCH',
+        'SAMPLE',
+        'SAMPLES',
+        'SAMPLS',
+        'PROCESS REJECTION/BROKEN',
+        'PLAIN REJECTION/BROKEN',
+        'BOTTLE PROBLEM',
+        'REJECTION/BROKEN',
+        'REJECTION / BROKEN',
+        'PENDING ORDER',
+        'PENDING ORDERS',
+        'SHAYONA USE',
+        'AROMA USE'
+    ];
+    
+    const bottleNameUpper = bottleNameText.toUpperCase();
+    if (bottleNameUpper && summaryLabelsInBottleCol.includes(bottleNameUpper)) {
+        record.errors.push(`Summary label "${bottleNameText}" found in bottle name column - this row contains stock position summary, not a data row`);
+        record.isValid = false;
+        return record;
     }
 
     // Check if this is an "OLD STOCK" opening balance row (special marker in bottle column)
@@ -407,6 +481,42 @@ const parseShrenoIncoming = (rowData, rowIndex, allBottles, sheetName = null, sh
     // Validate SR.NO (serial number) - only error if provided and not a number
     if (srNo && isNaN(parseInt(srNo))) {
         record.errors.push("INVALID SR.NO");
+    }
+
+    // CRITICAL: Reject rows where description column contains known summary labels
+    const summaryLabelsInDescCol = [
+        'PLAIN BOTTLE AVL',
+        'PLAIN BOTTLE AVAILABLE',
+        'PLAIN JAR AVL',
+        'PLAIN JAR AVAILABLE',
+        'TOTAL',
+        'SUB TOTAL',
+        'NET TOTAL',
+        'GRAND TOTAL',
+        'TOTAL INCOMING',
+        'TOTAL DISPATCH',
+        'COATED',
+        'COATING OK',
+        'READY TO DISPATCH',
+        'SAMPLE',
+        'SAMPLES',
+        'SAMPLS',
+        'PROCESS REJECTION/BROKEN',
+        'PLAIN REJECTION/BROKEN',
+        'BOTTLE PROBLEM',
+        'REJECTION/BROKEN',
+        'REJECTION / BROKEN',
+        'PENDING ORDER',
+        'PENDING ORDERS',
+        'SHAYONA USE',
+        'AROMA USE'
+    ];
+    
+    const descriptionUpper = description.toUpperCase();
+    if (descriptionUpper && summaryLabelsInDescCol.includes(descriptionUpper)) {
+        record.errors.push(`Summary label "${description}" found in description column - this row contains stock position summary, not a data row`);
+        record.isValid = false;
+        return record;
     }
 
     if (isOldStock) {
@@ -658,13 +768,36 @@ const resolveCanonicalBottlePerBoxDoc = (bottleRef, bottleName, rawBottlePerBoxe
     return null;
 };
 
+const getDefaultOpeningBottle = async (bottle, rawBottlePerBoxes = []) => {
+    if (!bottle?._id) return { bottle, connectedBottleIds: [] };
+    const canonicalBottle = resolveCanonicalBottlePerBoxDoc(
+        bottle._id,
+        bottle.plainBottleName || bottle.bottleName,
+        rawBottlePerBoxes
+    ) || bottle;
+    const connection = await BottleConnection.findOne({
+        bottles: canonicalBottle._id,
+        isDeleted: { $ne: true }
+    })
+        .populate('bottles', 'plainBottleName bottleName bottleNames')
+        .lean();
+    const members = (connection?.bottles || []).filter(member => member && !member.isDeleted);
+    const connectedBottleIds = members.length > 1
+        ? members.map(member => member._id)
+        : [canonicalBottle._id];
+    return {
+        bottle: members[0] || canonicalBottle,
+        connectedBottleIds
+    };
+};
+
 const upsertOpeningStockItems = async ({ openingItems = [], commitCompanyId, fileAsOfDate, fileName, userId, req }) => {
     if (!commitCompanyId || !Array.isArray(openingItems) || openingItems.length === 0) {
         return { totalOpeningsSaved: 0, totalOpeningsReplaced: 0 };
     }
 
     const [rawBottlePerBoxes, rawBottleSpecs] = await Promise.all([
-        BottlePerBox.find({ isDeleted: false }).lean(),
+        BottlePerBox.find({ isDeleted: { $ne: true } }).lean(),
         BottleSpec.find({ isDeleted: { $ne: true } }).select('_id bottleName').lean()
     ]);
 
@@ -677,7 +810,11 @@ const upsertOpeningStockItems = async ({ openingItems = [], commitCompanyId, fil
             rawBottlePerBoxes,
             rawBottleSpecs
         );
-        const resolvedBottleId = canonicalBpb ? canonicalBpb._id.toString() : (opItem.bottleId ? String(opItem.bottleId) : '');
+        const openingTarget = canonicalBpb
+            ? await getDefaultOpeningBottle(canonicalBpb, rawBottlePerBoxes)
+            : { bottle: null, connectedBottleIds: [] };
+        const targetBottle = openingTarget.bottle || canonicalBpb;
+        const resolvedBottleId = targetBottle ? targetBottle._id.toString() : (opItem.bottleId ? String(opItem.bottleId) : '');
         if (!resolvedBottleId || !mongoose.Types.ObjectId.isValid(resolvedBottleId)) continue;
 
         const rawQty = opItem.openingQty;
@@ -688,8 +825,9 @@ const upsertOpeningStockItems = async ({ openingItems = [], commitCompanyId, fil
         lastOpeningByBottle.set(resolvedBottleId, {
             ...opItem,
             bottleId: resolvedBottleId,
-            bottleName: canonicalBpb ? (canonicalBpb.bottleName || canonicalBpb.plainBottleName) : opItem.bottleName,
-            plainBottleName: canonicalBpb ? (canonicalBpb.plainBottleName || canonicalBpb.bottleName) : (opItem.plainBottleName || opItem.bottleName),
+            bottleName: targetBottle ? (targetBottle.bottleName || targetBottle.plainBottleName) : opItem.bottleName,
+            plainBottleName: targetBottle ? (targetBottle.plainBottleName || targetBottle.bottleName) : (opItem.plainBottleName || opItem.bottleName),
+            connectedBottleIds: openingTarget.connectedBottleIds,
             openingQty: hasNumericQty ? Number(rawQty) : null,
             hasNumericQty,
             nonNullSnapshot
@@ -702,20 +840,31 @@ const upsertOpeningStockItems = async ({ openingItems = [], commitCompanyId, fil
     for (const opItem of lastOpeningByBottle.values()) {
         const companyObjId = new mongoose.Types.ObjectId(commitCompanyId);
         const bottleObjId = new mongoose.Types.ObjectId(opItem.bottleId);
+        const groupBottleIds = Array.isArray(opItem.connectedBottleIds) && opItem.connectedBottleIds.length > 0
+            ? opItem.connectedBottleIds.map(id => new mongoose.Types.ObjectId(id))
+            : [bottleObjId];
+        const groupBottleIdStrings = new Set(groupBottleIds.map(id => String(id)));
+        const groupBottleNames = new Set(
+            rawBottlePerBoxes
+                .filter(bottle => groupBottleIdStrings.has(String(bottle._id)))
+                .flatMap(bottle => [bottle.bottleName, bottle.plainBottleName, ...(bottle.bottleNames || [])])
+                .filter(Boolean)
+                .map(name => name.trim().toLowerCase())
+        );
+        groupBottleNames.add(String(opItem.bottleName || '').trim().toLowerCase());
+        groupBottleNames.add(String(opItem.plainBottleName || '').trim().toLowerCase());
         const matchingSpecIds = rawBottleSpecs
-            .filter(s => s.bottleName && (
-                s.bottleName.trim().toLowerCase() === String(opItem.bottleName || '').trim().toLowerCase() ||
-                s.bottleName.trim().toLowerCase() === String(opItem.plainBottleName || '').trim().toLowerCase()
-            ))
+            .filter(s => s.bottleName && groupBottleNames.has(s.bottleName.trim().toLowerCase()))
             .map(s => s._id);
 
         const existingActive = await OpeningStock.findOne({
             company: companyObjId,
-            bottleId: { $in: [bottleObjId, ...matchingSpecIds] },
+            bottleId: { $in: [...groupBottleIds, ...matchingSpecIds] },
             isActive: true
-        });
+        }).sort({ updatedAt: -1 });
 
         const importNow = new Date();
+        let savedOpeningId;
         if (existingActive) {
             const mergedSnapshot = {
                 ...(existingActive.snapshot && typeof existingActive.snapshot.toObject === 'function'
@@ -740,6 +889,7 @@ const upsertOpeningStockItems = async ({ openingItems = [], commitCompanyId, fil
                     }
                 }
             );
+            savedOpeningId = existingActive._id;
             totalOpeningsSaved++;
             totalOpeningsReplaced++;
         } else {
@@ -763,7 +913,20 @@ const upsertOpeningStockItems = async ({ openingItems = [], commitCompanyId, fil
                 { _id: newOpening._id },
                 { $set: { createdAt: importNow, importedAt: importNow } }
             );
+            savedOpeningId = newOpening._id;
             totalOpeningsSaved++;
+        }
+
+        if (groupBottleIds.length > 1) {
+            await OpeningStock.updateMany(
+                {
+                    company: companyObjId,
+                    bottleId: { $in: [...groupBottleIds, ...matchingSpecIds] },
+                    isActive: true,
+                    _id: { $ne: savedOpeningId }
+                },
+                { $set: { isActive: false, replacedAt: importNow, replacedBy: userId || null } }
+            );
         }
 
         if (opItem.hasNumericQty) {
@@ -785,7 +948,7 @@ exports.importPreview = async (req, res) => {
         const workbook = xlsx.read(fileBuffer, { type: 'buffer' });
 
         const allCompanies = await Company.find({ isDeleted: { $ne: true } }).lean();
-        const rawBottles = await BottlePerBox.find({ isDeleted: false }).lean();
+        const rawBottles = await BottlePerBox.find({ isDeleted: { $ne: true } }).lean();
 
         // Pre-detect format from all sheets to determine company
         let hasShrenoFormat = false;
@@ -1724,19 +1887,58 @@ exports.importPreview = async (req, res) => {
             // Find matched bottle for this sheet
             // Sheet's opening stock position belongs to the sheet's master bottle
             let matchedBottleDoc = null;
+            let matchedOpeningTarget = null;
             const sheetMatch = matchBottleNameFromMaster(sheetName, allBottles);
             if (!sheetMatch.unmatched && sheetMatch.bottleName && sheetMatch.bottleName !== 'MISSING') {
-                matchedBottleDoc = allBottles.find(b => b.bottleName === sheetMatch.bottleName);
+                matchedBottleDoc = sheetMatch.matchedBottle || allBottles.find(b => b.bottleName === sheetMatch.bottleName);
+            }
+            if (!matchedBottleDoc) {
+                const rawSheetMatch = matchBottleNameFromMaster(sheetName, rawBottles);
+                if (!rawSheetMatch.unmatched && rawSheetMatch.bottleName && rawSheetMatch.bottleName !== 'MISSING') {
+                    matchedBottleDoc = rawSheetMatch.matchedBottle || rawBottles.find(b => b.bottleName === rawSheetMatch.bottleName);
+                }
             }
 
-            if (!matchedBottleDoc && sheetSummary && sheetSummary.incomingRecords && sheetSummary.incomingRecords.length > 0) {
-                const firstWithBottle = sheetSummary.incomingRecords.find(r => r.bottleNameRaw && r.bottleNameRaw !== 'MISSING');
-                if (firstWithBottle) {
-                    matchedBottleDoc = allBottles.find(b =>
-                        b.bottleName === firstWithBottle.bottleNameRaw ||
-                        b.plainBottleName === firstWithBottle.bottleNameRaw ||
-                        (Array.isArray(b.bottleNames) && b.bottleNames.includes(firstWithBottle.bottleNameRaw))
-                    );
+            const incomingBottleCandidates = [];
+            const seenIncomingBottleIds = new Set();
+            for (const record of sheetSummary?.incomingRecords || []) {
+                if (!record.bottleNameRaw || record.bottleNameRaw === 'MISSING') continue;
+                const candidate = resolveCanonicalBottlePerBoxDoc(
+                    record.bottleId,
+                    record.bottleNameRaw,
+                    rawBottles
+                ) || allBottles.find(b =>
+                    String(b._id) === String(record.bottleId || '') ||
+                    b.bottleName === record.bottleNameRaw ||
+                    b.plainBottleName === record.bottleNameRaw ||
+                    (Array.isArray(b.bottleNames) && b.bottleNames.includes(record.bottleNameRaw))
+                );
+                if (candidate && !seenIncomingBottleIds.has(String(candidate._id))) {
+                    seenIncomingBottleIds.add(String(candidate._id));
+                    incomingBottleCandidates.push(candidate);
+                }
+            }
+
+            const connectedIncomingCandidates = [];
+            for (const candidate of incomingBottleCandidates) {
+                const openingTarget = await getDefaultOpeningBottle(candidate, rawBottles);
+                if (openingTarget.connectedBottleIds.length > 1) {
+                    connectedIncomingCandidates.push({ candidate, openingTarget });
+                }
+            }
+
+            if (incomingBottleCandidates.length === 1) {
+                matchedBottleDoc = incomingBottleCandidates[0];
+                matchedOpeningTarget = connectedIncomingCandidates.find(
+                    item => String(item.candidate._id) === String(matchedBottleDoc._id)
+                )?.openingTarget || null;
+            } else if (!matchedBottleDoc && connectedIncomingCandidates.length > 0) {
+                const connectedGroupKeys = new Set(
+                    connectedIncomingCandidates.map(item => item.openingTarget.connectedBottleIds.map(String).sort().join(':'))
+                );
+                if (connectedGroupKeys.size === 1) {
+                    matchedBottleDoc = connectedIncomingCandidates[0].candidate;
+                    matchedOpeningTarget = connectedIncomingCandidates[0].openingTarget;
                 }
             }
 
@@ -1756,16 +1958,22 @@ exports.importPreview = async (req, res) => {
                 matchedBottleDoc.plainBottleName || matchedBottleDoc.bottleName || sheetName,
                 rawBottles
             );
-            const openingBottleId = canonicalOpeningBpb ? canonicalOpeningBpb._id : matchedBottleDoc._id;
-            const openingBottleName = canonicalOpeningBpb ? (canonicalOpeningBpb.bottleName || canonicalOpeningBpb.plainBottleName) : matchedBottleDoc.bottleName;
-            const openingPlainName = canonicalOpeningBpb ? (canonicalOpeningBpb.plainBottleName || canonicalOpeningBpb.bottleName) : (matchedBottleDoc.plainBottleName || matchedBottleDoc.bottleName);
+            const { bottle: defaultOpeningBottle, connectedBottleIds } = matchedOpeningTarget ||
+                await getDefaultOpeningBottle(canonicalOpeningBpb || matchedBottleDoc, rawBottles);
+            const openingBottleId = defaultOpeningBottle ? defaultOpeningBottle._id : matchedBottleDoc._id;
+            const openingBottleName = defaultOpeningBottle
+                ? (defaultOpeningBottle.bottleName || defaultOpeningBottle.plainBottleName)
+                : matchedBottleDoc.bottleName;
+            const openingPlainName = defaultOpeningBottle
+                ? (defaultOpeningBottle.plainBottleName || defaultOpeningBottle.bottleName)
+                : (matchedBottleDoc.plainBottleName || matchedBottleDoc.bottleName);
 
             // Check if active OpeningStock already exists (match canonical BottlePerBox._id or legacy BottleSpec._id)
             const existingActive = resolvedCompany._id ? await OpeningStock.findOne({
                 company: resolvedCompany._id,
-                bottleId: { $in: [openingBottleId, matchedBottleDoc._id] },
+                bottleId: { $in: [...connectedBottleIds, openingBottleId, matchedBottleDoc._id] },
                 isActive: true
-            }).lean() : null;
+            }).sort({ updatedAt: -1 }).lean() : null;
 
             const hasAnyNumericBlock = Object.keys(pickNumericSnapshotFields(spResult.block)).length > 0;
 
@@ -1774,6 +1982,7 @@ exports.importPreview = async (req, res) => {
                 bottleId: openingBottleId.toString(),
                 bottleName: openingBottleName,
                 plainBottleName: openingPlainName,
+                connectedBottleIds: connectedBottleIds.map(id => String(id)),
                 format: sheetFormat,
                 openingQty: spResult.openingQty,
                 stockPosition: spResult.block,
@@ -1849,7 +2058,7 @@ exports.commitImport = async (req, res) => {
         const skippedRecords = []; // Track skipped records with reasons
 
         const allCompanies = await Company.find({ isDeleted: { $ne: true } }).lean();
-        const rawBottles = await BottlePerBox.find({ isDeleted: false }).lean();
+        const rawBottles = await BottlePerBox.find({ isDeleted: { $ne: true } }).lean();
 
         let fallbackSheetCompanyId = req.body && req.body.companyId ? req.body.companyId : null;
         let hasShrenoFormatInCommit = false;
@@ -2150,5 +2359,6 @@ exports.previewImportExcel = exports.importPreview;
 exports.commitImportExcel = exports.commitImport;
 exports.extractStockPositionBlock = extractStockPositionBlock;
 exports.resolveCanonicalBottlePerBoxDoc = resolveCanonicalBottlePerBoxDoc;
+exports.getDefaultOpeningBottle = getDefaultOpeningBottle;
 exports.pickNumericSnapshotFields = pickNumericSnapshotFields;
 exports.upsertOpeningStockItems = upsertOpeningStockItems;
