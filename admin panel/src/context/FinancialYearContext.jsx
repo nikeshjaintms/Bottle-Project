@@ -27,6 +27,9 @@ export function toBackendFY(val) {
   return String(val);
 }
 
+let inFlightFYPromise = null;
+let cachedFYData = null;
+
 export function FinancialYearProvider({ children }) {
   const [selectedFY, setSelectedFYState] = useState(() => {
     const sessionVal = sessionStorage.getItem('selectedFinancialYear');
@@ -36,19 +39,31 @@ export function FinancialYearProvider({ children }) {
   const [availableFYs, setAvailableFYs] = useState([]);
   const [loading, setLoading] = useState(false);
 
-  const loadFinancialYears = useCallback(async () => {
+  const loadFinancialYears = useCallback(async (force = false) => {
     try {
       setLoading(true);
-      let res;
-      try {
-        res = await API.get('/financial-years/summary');
-      } catch (err) {
-        res = await API.get('/financial-years/incoming');
+      let data = !force ? cachedFYData : null;
+      if (!data) {
+        if (!inFlightFYPromise || force) {
+          inFlightFYPromise = (async () => {
+            try {
+              const r = await API.get('/financial-years/summary');
+              return r?.data || null;
+            } catch (err) {
+              const r = await API.get('/financial-years/incoming');
+              return r?.data || null;
+            } finally {
+              inFlightFYPromise = null;
+            }
+          })();
+        }
+        data = await inFlightFYPromise;
+        if (data) cachedFYData = data;
       }
 
-      if (res && res.data) {
-        const fetchedYears = Array.isArray(res.data.years) ? res.data.years : [];
-        const fetchedCurrent = res.data.currentYear || '';
+      if (data) {
+        const fetchedYears = Array.isArray(data.years) ? data.years : [];
+        const fetchedCurrent = data.currentYear || '';
 
         setAvailableFYs(fetchedYears);
         if (fetchedCurrent) {
@@ -84,7 +99,7 @@ export function FinancialYearProvider({ children }) {
     loadFinancialYears();
 
     const handleRefresh = () => {
-      loadFinancialYears();
+      loadFinancialYears(true);
     };
     window.addEventListener('financialYearsRefresh', handleRefresh);
     return () => {

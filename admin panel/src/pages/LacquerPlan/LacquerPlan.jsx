@@ -789,6 +789,22 @@ export default function LacquerPlan() {
 
   const renderDailyTable = (planList, showDate = false, startSrNo = 0) => {
     const contiguousPlanList = planList;
+    const showVariantColumn = contiguousPlanList.length === 0 || contiguousPlanList.some(plan => {
+      const companyId = plan.companyId?._id || plan.companyId;
+      const companyName = plan.companyName
+        || plan.companyId?.name
+        || (companies || []).find(company => String(company._id || company) === String(companyId))?.name
+        || '';
+      if (!companyName.toLowerCase().includes('shreno')) return true;
+
+      const variantId = plan.variantId?._id || plan.variantId;
+      return Boolean(
+        plan.resolvedVariantName
+        || plan.variantName
+        || plan.variantId?.variantName
+        || (typeof variantId === 'string' && variantId.trim())
+      );
+    });
 
 
     return (
@@ -798,7 +814,7 @@ export default function LacquerPlan() {
             <th className="py-3 text-uppercase fw-bolder text-center" style={{ fontSize: '15px', backgroundColor: 'var(--accent)', color: 'white' }}>{labels.sr}</th>
             {showDate && <th className="py-3 text-uppercase fw-bolder text-center" style={{ fontSize: '15px', backgroundColor: 'var(--accent)', color: 'white' }}>{labels.date}</th>}
             <th className="py-3 text-uppercase fw-bolder text-center" style={{ fontSize: '15px', backgroundColor: 'var(--accent)', color: 'white' }}>{labels.bottleName}</th>
-            <th className="py-3 text-uppercase fw-bolder text-center" style={{ fontSize: '15px', backgroundColor: 'var(--accent)', color: 'white', minWidth: '220px' }}>{labels.variant}</th>
+            {showVariantColumn && <th className="py-3 text-uppercase fw-bolder text-center" style={{ fontSize: '15px', backgroundColor: 'var(--accent)', color: 'white', minWidth: '220px' }}>{labels.variant}</th>}
             <th className="py-3 text-uppercase fw-bolder text-center" style={{ fontSize: '15px', backgroundColor: 'var(--accent)', color: 'white', minWidth: '150px' }}>{labels.coatingShade}</th>
             <th className="py-3 text-uppercase fw-bolder text-center" style={{ fontSize: '15px', backgroundColor: 'var(--accent)', color: 'white' }}>{labels.brand}</th>
             <th className="py-3 text-uppercase fw-bolder text-center" style={{ fontSize: '15px', backgroundColor: 'var(--accent)', color: 'white' }}>{labels.process}</th>
@@ -822,9 +838,7 @@ export default function LacquerPlan() {
             const getBlockKey = (p) => p.blockKey || `${p.planDate ? new Date(p.planDate).toISOString().split('T')[0] : ''}__${String(p.canonicalCompanyId || (p.companyId?._id || p.companyId) || p.companyName || 'UNASSIGNED').trim()}__${p.canonicalBottleNormalized || p.plainBottle || p.plainBottleName || p.bottleName || ''}`;
             const getBrandKey = (p) => (p.brandId?._id || p.brandId || p.brandName || '').toString().trim().toLowerCase();
             const getProcessKey = (p) => String(p.process || '').trim().toUpperCase();
-            const displayVariantName = plan.isExcelViewOnly && plan.variantName
-              ? plan.variantName
-              : plan.variantId?.variantName || plan.variantName;
+            const displayVariantName = plan.resolvedVariantName || plan.variantId?.variantName || plan.variantName;
 
             const curBlockKey = getBlockKey(plan);
             const prevPlan = index > 0 ? contiguousPlanList[index - 1] : null;
@@ -919,18 +933,26 @@ export default function LacquerPlan() {
                   </td>
                 )}
 
-                <td className="py-3 text-center align-middle" style={{ minWidth: '220px' }}>
-                  {displayVariantName ? (
-                    <span className="badge bg-soft-primary text-primary px-3 py-2 variant-badge" style={{ fontSize: 18, fontWeight: 800, display: 'inline-block', whiteSpace: 'nowrap', lineHeight: '1.3' }}>
-                      {displayVariantName}{(plan.variantNotInMaster || plan.variantLinkedToDifferentBottle) && (
-                        <> <span
-                          title={plan.variantLinkedToDifferentBottle ? "Variant is in the master but not linked to this bottle" : "Not in master"}
-                          className="text-danger fw-bold"
-                        >*</span></>
-                      )}
-                    </span>
-                  ) : '-'}
-                </td>
+                {showVariantColumn && (
+                  <td className="py-3 text-center align-middle" style={{ minWidth: '220px' }}>
+                    {displayVariantName ? (
+                      <span
+                        className="badge bg-soft-primary text-primary px-3 py-2 variant-badge"
+                        style={{ fontSize: 18, fontWeight: 800, display: 'inline-block', whiteSpace: 'nowrap', lineHeight: '1.3' }}
+                        title={(plan.variantMatchedBy === 'fuzzy' || plan.variantMatchedByShade)
+                          ? `Matched to ${plan.matchedVariantName || displayVariantName} (typed: ${plan.variantName || ''})`
+                          : undefined}
+                      >
+                        {displayVariantName}{(plan.variantNotInMaster || plan.variantLinkedToDifferentBottle || plan.variantWrongCompanyOrBrand || plan.variantAmbiguous) && (
+                          <> <span
+                            title={plan.variantWrongCompanyOrBrand ? "Variant belongs to another company or brand" : plan.variantReason || (plan.variantLinkedToDifferentBottle ? "Variant is in the master but not linked to this bottle" : plan.variantAmbiguous ? "Variant name matches multiple master variants" : "Not in master")}
+                            className="text-danger fw-bold"
+                          >*</span></>
+                        )}
+                      </span>
+                    ) : '-'}
+                  </td>
+                )}
                 {renderShadeGroupCell && (
                   <td className="py-3 text-center align-middle" rowSpan={shadeRowSpan}>
                     {(plan.coatingShade || plan.colour) ? (
@@ -958,7 +980,7 @@ export default function LacquerPlan() {
                     <>
                       {isFirstInBottleVisualGroup && (
                         <td className={`py-3 text-center align-middle ${isBlockExceeding ? 'bg-warning text-dark' : ''}`} rowSpan={bottleVisualRowSpan} title={groupTooltip}>
-                          <div className="fw-bold">{plan.plainStock !== null && plan.plainStock !== undefined ? plan.plainStock : (plan.isExcelViewOnly || plan.stockResolutionWarning ? '-' : 0)}</div>
+                          <div className="fw-bold">{plan.plainStock !== null && plan.plainStock !== undefined ? plan.plainStock : (plan.stockResolutionWarning ? '-' : 0)}</div>
                           {plan.stockResolutionWarning && (
                             <div className="text-danger small" title={plan.stockResolutionWarning}>Stock master missing</div>
                           )}
@@ -1065,9 +1087,9 @@ export default function LacquerPlan() {
                           <div key={idx} className="small text-nowrap fw-semibold">{line}</div>
                         ))
                     ) : (
-                      plan.isExcelViewOnly
-                        ? (plan.boxQty !== null && plan.boxQty !== undefined ? plan.boxQty : '-')
-                        : (plan.boxQty !== null && plan.boxQty !== undefined && plan.boxQty > 0 ? plan.boxQty : (plan.bottleBreakdown?.[0]?.bottlePerBox || '-'))
+                      plan.boxQty !== null && plan.boxQty !== undefined && plan.boxQty > 0
+                        ? plan.boxQty
+                        : (plan.bottleBreakdown?.[0]?.bottlePerBox || '-')
                     )}
                   </td>
                 )}

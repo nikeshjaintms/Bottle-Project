@@ -57,6 +57,7 @@ export default function ShrenoIncomingTable({
           date: inc.documentDate || inc.date || inc.createdAt,
           deliveryNumber: inc.deliveryNumber || inc.challanNo || '-',
           vehicleNo: inc.vehicleNo || '',
+          remark: inc.remark || '',
           bottleName: '-',
           box: 0,
           qtyPerBox: 0,
@@ -98,6 +99,7 @@ export default function ShrenoIncomingTable({
           date: inc.documentDate || inc.date || inc.createdAt,
           deliveryNumber: inc.deliveryNumber || inc.challanNo || '-',
           vehicleNo: inc.vehicleNo || '',
+          remark: inc.remark || '',
           bottleName: resolvedBottleName,
           box: Number(item.box) || 0,
           qtyPerBox: Number(item.qty) || 0,
@@ -146,6 +148,7 @@ export default function ShrenoIncomingTable({
             <th className="py-3 text-uppercase small fw-bold text-muted">Date</th>
             <th className="py-3 text-uppercase small fw-bold text-muted">Challan No</th>
             {showVehicleCol && <th className="py-3 text-uppercase small fw-bold text-muted">Vehicle No</th>}
+            <th className="py-3 text-uppercase small fw-bold text-muted">Remark</th>
             <th className="py-3 text-uppercase small fw-bold text-muted text-center">No of box</th>
             <th className="py-3 text-uppercase small fw-bold text-muted text-center">Qty</th>
             <th className="py-3 text-uppercase small fw-bold text-muted text-center">Incoming Qty</th>
@@ -177,6 +180,7 @@ export default function ShrenoIncomingTable({
                 </td>
                 <td className="py-3 fw-bold text-muted">—</td>
                 {showVehicleCol && <td className="py-3 text-muted">—</td>}
+                <td className="py-3 text-muted">—</td>
                 <td className="py-3 text-center">
                   {typeof box === 'number' ? box.toLocaleString() : box}
                 </td>
@@ -229,6 +233,7 @@ export default function ShrenoIncomingTable({
                         <span className="fw-500">{row.vehicleNo?.trim() ? row.vehicleNo : '-'}</span>
                       </td>
                     )}
+                    <td className="py-3 text-truncate" style={{ maxWidth: 180 }} title={row.remark}>{row.remark || '-'}</td>
                     <td className="py-3 text-center fw-500">0</td>
                     <td className="py-3 text-center text-muted">0</td>
                     <td className="py-3 text-center fw-bold text-success">0</td>
@@ -261,6 +266,7 @@ export default function ShrenoIncomingTable({
                         <span className="fw-500">{row.vehicleNo?.trim() ? row.vehicleNo : '-'}</span>
                       </td>
                     )}
+                    <td className="py-3 text-truncate" style={{ maxWidth: 180 }} title={row.remark}>{row.remark || '-'}</td>
                     <td className="py-3 text-center fw-500">{row.box}</td>
                     <td className="py-3 text-center text-muted">{row.qtyPerBox}</td>
                     <td className="py-3 text-center fw-bold text-success">{row.totalQty.toLocaleString()}</td>
@@ -302,7 +308,7 @@ export default function ShrenoIncomingTable({
             <tr className="bg-light fw-bold">
               <td colSpan={3} className="py-3 text-end">TOTAL</td>
               <td className="py-3 text-center text-primary fs-6">{totals.totalPoOrderQty.toLocaleString()}</td>
-              <td colSpan={showVehicleCol ? 4 : 3}></td>
+              <td colSpan={showVehicleCol ? 5 : 4}></td>
               <td className="py-3 text-center fs-6">{totals.totalBox.toLocaleString()}</td>
               <td></td>
               <td className="py-3 text-center text-success fs-6">{totals.totalIncomingQty.toLocaleString()}</td>

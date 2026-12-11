@@ -181,7 +181,18 @@ export default function ViewPrintingPlan() {
                       <input type="text" className="form-control form-control-sm shadow-none bg-light text-center" disabled value={currentPlan.plainBottleName || currentPlan.plainBottle || currentPlan.bottleName || '-'} />
                     </td>
                     <td>
-                      <input type="text" className="form-control form-control-sm shadow-none bg-light text-center" disabled value={currentPlan.printingToBeDone || '-'} />
+                      <input
+                        type="text"
+                        className="form-control form-control-sm shadow-none bg-light text-center"
+                        disabled
+                        title={(currentPlan.variantMatchedBy === 'fuzzy' || currentPlan.variantMatchedByShade)
+                          ? `Matched to ${currentPlan.matchedVariantName || currentPlan.resolvedVariantName} (typed: ${currentPlan.printingToBeDone || ''})`
+                          : undefined}
+                        value={currentPlan.resolvedVariantName || currentPlan.printingToBeDone || '-'}
+                      />
+                      {(currentPlan.variantNotInMaster || currentPlan.variantLinkedToDifferentBottle || currentPlan.variantWrongCompanyOrBrand || currentPlan.variantAmbiguous) && (
+                        <span className="text-danger fw-bold" title={currentPlan.variantWrongCompanyOrBrand ? 'Variant belongs to another company or brand' : currentPlan.variantReason || (currentPlan.variantLinkedToDifferentBottle ? 'Variant is not linked to this bottle' : currentPlan.variantAmbiguous ? 'Variant name matches multiple master variants' : 'Not in master')}>*</span>
+                      )}
                     </td>
                     <td>
                       <input type="text" className="form-control form-control-sm shadow-none bg-light text-center" disabled value={currentPlan.coatingShade || '-'} />
@@ -262,7 +273,10 @@ export default function ViewPrintingPlan() {
                                     <td>
                                         <div className="text-center">{renderBottleQtyCell(currentPlan.soldBreakdown, currentPlan.soldQty)}</div>
                     </td>
-                    {(currentPlan.componentHeadersList || []).map((headerName, hIdx) => {
+                    {Array.from(new Set([
+                      ...(Array.isArray(currentPlan.componentHeadersList) ? currentPlan.componentHeadersList : []),
+                      ...(Array.isArray(currentPlan.components) ? currentPlan.components.map(component => component.itemType || component.componentType) : [])
+                    ].filter(Boolean))).map((headerName, hIdx) => {
                       const compData = currentPlan.components?.find(c => c.itemType === headerName || c.componentType === headerName);
                       return (
                         <td key={`comp_td_${hIdx}`} className="text-center align-middle">

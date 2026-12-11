@@ -119,10 +119,7 @@ function PrintingQuantityModal({ show, plan, subType, onClose, onSave }) {
       nextQty = Math.max(0, readyStockAvailable - rejectedQuantity);
       nextError = `Ready and rejected quantities exceed available plain stock. Maximum additional quantity: ${readyStockAvailable}.`;
     } else if (isReady && !plainPlan && Number.isFinite(readyStockAvailable)) {
-      const currentReady = Number(details?.producedQty) || 0;
-      const currentRejected = Number(details?.readyRejectionQty) || 0;
-      const nextReady = Math.max(0, currentReady + nextQty);
-      if (nextReady + currentRejected + rejectedQuantity > readyStockAvailable) {
+      if (nextQty + rejectedQuantity > readyStockAvailable) {
         nextError = `Ready and rejected quantities exceed available coated stock. Available: ${readyStockAvailable}.`;
       }
     }
@@ -135,16 +132,9 @@ function PrintingQuantityModal({ show, plan, subType, onClose, onSave }) {
 
   const updateRejectedTotal = requestedTotal => {
     let total = Math.max(0, Number(requestedTotal) || 0);
-    const currentRejectedQty = Number(details?.readyRejectionQty) || 0;
     const maxRejected = !Number.isFinite(readyStockAvailable)
       ? Number.POSITIVE_INFINITY
-      : Math.max(
-        0,
-        readyStockAvailable -
-          (plainPlan
-            ? Math.max(0, Number(addQty) || 0)
-            : (Number(details?.producedQty) || 0) + currentRejectedQty + Math.max(0, Number(addQty) || 0))
-      );
+      : Math.max(0, readyStockAvailable - Math.max(0, Number(addQty) || 0));
     if (total > maxRejected) {
       total = maxRejected;
       setError(`Rejected Qty exceeds available ${plainPlan ? 'plain' : 'coated'} stock. Maximum rejection quantity: ${maxRejected}.`);
@@ -210,14 +200,9 @@ function PrintingQuantityModal({ show, plan, subType, onClose, onSave }) {
       setError('Available stock could not be verified. Reload the plan and try again.');
       return;
     }
-    const currentRejectedQty = Number(details?.readyRejectionQty) || 0;
-    const totalStockUse = isReady
-      ? (plainPlan
-        ? quantity + rejectedQuantity
-        : Math.max(0, (Number(details?.producedQty) || 0) + quantity) + currentRejectedQty + rejectedQuantity)
-      : quantity;
+    const totalStockUse = isReady ? quantity + rejectedQuantity : quantity;
     if (isReady && totalStockUse > 0 && Number.isFinite(readyStockAvailable) && totalStockUse > readyStockAvailable) {
-      setError(`${plainPlan ? 'Ready and rejected quantities exceed available plain stock' : 'Rejected quantities exceed available coated stock'}. Available: ${readyStockAvailable}.`);
+      setError(`${plainPlan ? 'Ready and rejected quantities exceed available plain stock' : 'Ready and rejected quantities exceed available coated stock'}. Available: ${readyStockAvailable}.`);
       return;
     }
     if (!entryDate) {
@@ -256,8 +241,21 @@ function PrintingQuantityModal({ show, plan, subType, onClose, onSave }) {
       }
       const endpoint = isReady ? 'add-ready-qty' : 'add-order-qty';
       const response = await API.post(`/printing-plan/${details._id}/${endpoint}`, body);
-      onSave(response.data.data);
-      onClose();
+      const updated = response.data.data;
+      setDetails(updated);
+      setAddQty('');
+      setRejectionQty('');
+      setRejectionBoxes('');
+      const availableSources = updated.stockContext?.sources || [];
+      const formattedSources = availableSources.map(source => ({
+        companyId: sourceId(source),
+        companyName: source.companyName || source.companyId?.name || 'Company',
+        available: Number(source.available) || 0,
+        isOwnCompany: sourceId(source) === sourceId({ companyId: updated.companyId })
+      }));
+      setSources(formattedSources);
+      setSplit(sourceSplitSuggestion(updated.producedQty, formattedSources, updated.stockAllocation || []));
+      onSave(updated);
       Swal.fire({
         icon: 'success',
         title: 'Saved',
@@ -289,7 +287,7 @@ function PrintingQuantityModal({ show, plan, subType, onClose, onSave }) {
     : readyStockAvailable;
   const plainStockAfterUpdate = plainPlan
     ? stockBeforePlan - nextQty - currentRejectedQty - rejectedQuantity
-    : stockBeforePlan - nextQty - currentRejectedQty - rejectedQuantity;
+    : stockBeforePlan - quantityToAdd - rejectedQuantity;
   const nextBalance = currentOrder - nextQty;
 
   return (
@@ -330,9 +328,7 @@ function PrintingQuantityModal({ show, plan, subType, onClose, onSave }) {
                     value={addQty}
                     onChange={event => updateQuantity(event.target.value)}
                     max={isReady && Number.isFinite(readyStockAvailable)
-                      ? (plainPlan
-                        ? readyStockAvailable - rejectedQuantity
-                        : readyStockAvailable - currentReady - currentRejectedQty - rejectedQuantity)
+                      ? readyStockAvailable - rejectedQuantity
                       : undefined}
                     placeholder={isReady ? 'Enter whole printed quantity' : 'Enter a whole quantity'}
                     disabled={loading}
@@ -344,12 +340,12 @@ function PrintingQuantityModal({ show, plan, subType, onClose, onSave }) {
                           <label className="form-label">Rejection Boxes</label>
                           <input
                             type="number"
-                            className="form-control"
+                            className={`form-control ${error ? 'is-invalid' : ''}`}
                             min="0"
                             step="1"
                             value={rejectionBoxes}
                             onChange={event => updateRejectionBoxes(event.target.value)}
-                            max={boxSize > 0 && Number.isFinite(readyStockAvailable) ? Math.floor(Math.max(0, readyStockAvailable - (plainPlan ? Math.max(0, wholeQuantity) : currentReady + currentRejectedQty + Math.max(0, wholeQuantity)) - (Number(rejectionQty) || 0)) / boxSize) : undefined}
+                            max={boxSize > 0 && Number.isFinite(readyStockAvailable) ? Math.floor(Math.max(0, readyStockAvailable - Math.max(0, wholeQuantity) - (Number(rejectionQty) || 0)) / boxSize) : undefined}
                             placeholder="Boxes"
                             disabled={loading || boxSize <= 0}
                           />
@@ -358,12 +354,12 @@ function PrintingQuantityModal({ show, plan, subType, onClose, onSave }) {
                           <label className="form-label">Rejection Qty</label>
                           <input
                             type="number"
-                            className="form-control"
+                            className={`form-control ${error ? 'is-invalid' : ''}`}
                             min="0"
                             step="1"
                             value={rejectionQty}
                             onChange={event => updateRejectionQuantity(event.target.value)}
-                            max={Number.isFinite(readyStockAvailable) ? Math.max(0, readyStockAvailable - (plainPlan ? Math.max(0, wholeQuantity) : currentReady + currentRejectedQty + Math.max(0, wholeQuantity)) - (Number(rejectionBoxes) || 0) * boxSize) : undefined}
+                            max={Number.isFinite(readyStockAvailable) ? Math.max(0, readyStockAvailable - Math.max(0, wholeQuantity) - (Number(rejectionBoxes) || 0) * boxSize) : undefined}
                             placeholder="Loose bottles"
                             disabled={loading}
                           />
@@ -398,7 +394,7 @@ function PrintingQuantityModal({ show, plan, subType, onClose, onSave }) {
                       )}
                       {!plainPlan && (
                         <small className="text-muted d-block">
-                          Coated Stock = {stockBeforePlan} − {nextQty} ready − {currentRejectedQty + rejectedQuantity} rejected = <strong className={plainStockAfterUpdate < 0 ? 'text-danger' : 'text-success'}>{plainStockAfterUpdate}</strong>
+                          Coated Stock = {stockBeforePlan} − {quantityToAdd} ready − {rejectedQuantity} rejected = <strong className={plainStockAfterUpdate < 0 ? 'text-danger' : 'text-success'}>{plainStockAfterUpdate}</strong>
                         </small>
                       )}
                     </>
@@ -680,7 +676,12 @@ export function PrintingPlainReadyQtyModal({ show, plan, onClose, onSave }) {
           timer: 2000,
           showConfirmButton: false
         });
-        onClose();
+        setSingleCoatQty('');
+        setSingleRejectionBoxes('');
+        setSingleRejectionQty('');
+        setLines([]);
+        setServerPreview(null);
+        requestServerPreview(entryDate, [], '', '', '');
       }
     } catch (err) {
       const msg = err.response?.data?.message || err.message || 'Failed to add ready qty';
@@ -795,7 +796,7 @@ export function PrintingPlainReadyQtyModal({ show, plan, onClose, onSave }) {
                                 <label className="form-label small text-muted mb-1" style={{ fontSize: '11px' }}>Qty Ready</label>
                                 <input
                                   type="number"
-                                  className="form-control form-control-sm text-center"
+                                  className={`form-control form-control-sm text-center ${line.lineError ? 'is-invalid' : ''}`}
                                   placeholder="Ready qty"
                                   value={line.coatQty !== undefined ? line.coatQty : ''}
                                   onChange={e => handleLineQtyChange(line.key, e.target.value)}
@@ -808,7 +809,7 @@ export function PrintingPlainReadyQtyModal({ show, plan, onClose, onSave }) {
                                   type="number"
                                   min="0"
                                   step="1"
-                                  className="form-control form-control-sm text-center"
+                                  className={`form-control form-control-sm text-center ${line.lineError ? 'is-invalid' : ''}`}
                                   placeholder="Boxes"
                                   value={line.rejectionBoxes !== undefined ? line.rejectionBoxes : ''}
                                   onChange={e => handleLineRejectionBoxesChange(line.key, e.target.value)}
@@ -821,7 +822,7 @@ export function PrintingPlainReadyQtyModal({ show, plan, onClose, onSave }) {
                                   type="number"
                                   min="0"
                                   step="1"
-                                  className="form-control form-control-sm text-center"
+                                  className={`form-control form-control-sm text-center ${line.lineError ? 'is-invalid' : ''}`}
                                   placeholder="Loose"
                                   value={line.rejectionLooseQty !== undefined ? line.rejectionLooseQty : ''}
                                   onChange={e => handleLineRejectionLooseChange(line.key, e.target.value)}
@@ -875,7 +876,7 @@ export function PrintingPlainReadyQtyModal({ show, plan, onClose, onSave }) {
                 <label className="form-label">Qty ready now (Add or Subtract)</label>
                 <input
                   type="number"
-                  className="form-control"
+                  className={`form-control ${serverPreview?.error ? 'is-invalid' : ''}`}
                   value={singleCoatQty}
                   onChange={e => handleSingleCoatQtyChange(e.target.value)}
                   placeholder="Enter whole printed quantity"
@@ -886,7 +887,7 @@ export function PrintingPlainReadyQtyModal({ show, plan, onClose, onSave }) {
                     <label className="form-label">Rejection Boxes</label>
                     <input
                       type="number"
-                      className="form-control"
+                      className={`form-control ${serverPreview?.error ? 'is-invalid' : ''}`}
                       min="0"
                       step="1"
                       value={singleRejectionBoxes}
@@ -899,7 +900,7 @@ export function PrintingPlainReadyQtyModal({ show, plan, onClose, onSave }) {
                     <label className="form-label">Rejection Qty</label>
                     <input
                       type="number"
-                      className="form-control"
+                      className={`form-control ${serverPreview?.error ? 'is-invalid' : ''}`}
                       min="0"
                       step="1"
                       value={singleRejectionQty}

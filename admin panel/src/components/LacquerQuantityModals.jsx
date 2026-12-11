@@ -187,12 +187,14 @@ export function CoatingQtyModal({ show, plan, onClose, onSave }) {
   // Debounced preview requester
   const requestServerPreview = useCallback((dateVal, linesVal, singleQtyVal, singleRBoxesVal, singleRLooseVal) => {
     if (!plan?._id) return;
+    const currentReqId = ++requestIdRef.current;
+    setLoading(true);
+    setError('');
     if (debounceTimerRef.current) {
       clearTimeout(debounceTimerRef.current);
     }
 
     debounceTimerRef.current = setTimeout(async () => {
-      const currentReqId = ++requestIdRef.current;
       try {
         const payload = {
           entryDate: dateVal,
@@ -242,7 +244,9 @@ export function CoatingQtyModal({ show, plan, onClose, onSave }) {
           setError(err.response?.data?.message || err.message || 'Failed to calculate preview');
         }
       } finally {
-        setLoading(false);
+        if (currentReqId === requestIdRef.current) {
+          setLoading(false);
+        }
       }
     }, 200);
   }, [plan]);
@@ -391,6 +395,7 @@ export function CoatingQtyModal({ show, plan, onClose, onSave }) {
 
   const boxSize = Number(plan?.boxQty) || serverPreview?.lines?.[0]?.bottlePerBox || '-';
   const availableStockDisplay = serverPreview?.availablePlainStock ?? '-';
+  const singleLineError = serverPreview?.lines?.[0]?.lineError;
 
   return (
     <div className="modal show lacquer-quantity-modal" style={{ display: 'block', backgroundColor: 'rgba(0,0,0,0.5)' }} onClick={onClose}>
@@ -492,11 +497,12 @@ export function CoatingQtyModal({ show, plan, onClose, onSave }) {
                                 <label className="form-label small text-muted mb-1" style={{ fontSize: '11px' }}>Qty Coated</label>
                                 <input
                                   type="number"
-                                  className="form-control form-control-sm text-center"
+                                  className={`form-control form-control-sm text-center ${line.lineError ? 'is-invalid border-danger' : ''}`}
                                   placeholder="Coated qty"
                                   value={line.coatQty !== undefined ? line.coatQty : ''}
                                   onChange={e => handleLineQtyChange(line.key, e.target.value)}
                                   disabled={saving || !hasMaster}
+                                  aria-invalid={Boolean(line.lineError)}
                                 />
                               </div>
                               <div className="col-4">
@@ -505,11 +511,12 @@ export function CoatingQtyModal({ show, plan, onClose, onSave }) {
                                   type="number"
                                   min="0"
                                   step="1"
-                                  className="form-control form-control-sm text-center"
+                                  className={`form-control form-control-sm text-center ${line.lineError ? 'is-invalid border-danger' : ''}`}
                                   placeholder="Boxes"
                                   value={line.rejectionBoxes !== undefined ? line.rejectionBoxes : ''}
                                   onChange={e => handleLineRejectionBoxesChange(line.key, e.target.value)}
                                   disabled={saving || !hasMaster || !line.bottlePerBox}
+                                  aria-invalid={Boolean(line.lineError)}
                                 />
                               </div>
                               <div className="col-4">
@@ -518,11 +525,12 @@ export function CoatingQtyModal({ show, plan, onClose, onSave }) {
                                   type="number"
                                   min="0"
                                   step="1"
-                                  className="form-control form-control-sm text-center"
+                                  className={`form-control form-control-sm text-center ${line.lineError ? 'is-invalid border-danger' : ''}`}
                                   placeholder="Loose"
                                   value={line.rejectionLooseQty !== undefined ? line.rejectionLooseQty : ''}
                                   onChange={e => handleLineRejectionLooseChange(line.key, e.target.value)}
                                   disabled={saving || !hasMaster}
+                                  aria-invalid={Boolean(line.lineError)}
                                 />
                               </div>
                             </div>
@@ -572,37 +580,40 @@ export function CoatingQtyModal({ show, plan, onClose, onSave }) {
                 <label className="form-label">Qty coated now (Add or Subtract)</label>
                 <input
                   type="number"
-                  className="form-control"
+                  className={`form-control ${singleLineError ? 'is-invalid border-danger' : ''}`}
                   value={singleCoatQty}
                   onChange={e => handleSingleCoatQtyChange(e.target.value)}
                   placeholder="Enter whole quantity coated"
                   disabled={saving}
+                  aria-invalid={Boolean(singleLineError)}
                 />
                 <div className="row g-2 mt-2 align-items-end">
                   <div className="col-6">
                     <label className="form-label">Rejection Boxes</label>
                     <input
                       type="number"
-                      className="form-control"
+                      className={`form-control ${singleLineError ? 'is-invalid border-danger' : ''}`}
                       min="0"
                       step="1"
                       value={singleRejectionBoxes}
                       onChange={e => handleSingleRejectionBoxesChange(e.target.value)}
                       placeholder="Boxes"
                       disabled={saving || !boxSize}
+                      aria-invalid={Boolean(singleLineError)}
                     />
                   </div>
                   <div className="col-6">
                     <label className="form-label">Rejection Qty</label>
                     <input
                       type="number"
-                      className="form-control"
+                      className={`form-control ${singleLineError ? 'is-invalid border-danger' : ''}`}
                       min="0"
                       step="1"
                       value={singleRejectionQty}
                       onChange={e => handleSingleRejectionQtyChange(e.target.value)}
                       placeholder="Loose bottles"
                       disabled={saving}
+                      aria-invalid={Boolean(singleLineError)}
                     />
                   </div>
                 </div>

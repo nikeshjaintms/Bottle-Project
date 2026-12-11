@@ -103,6 +103,7 @@ export default function EditIncoming() {
     deliveryNumber: '',
     vehicleNo: '',
     billToId: '',
+    remark: '',
     poDate: '',
     poNo: '',
     poOrderQty: ''
@@ -150,6 +151,7 @@ export default function EditIncoming() {
             deliveryNumber: data.incoming.deliveryNumber || '',
             vehicleNo: data.incoming.vehicleNo || '',
             billToId,
+            remark: data.incoming.remark || '',
             poDate: data.incoming.poDate ? data.incoming.poDate.split('T')[0] : '',
             poNo: data.incoming.poNo || '',
             poOrderQty: data.incoming.poOrderQty || '',
@@ -529,6 +531,7 @@ export default function EditIncoming() {
     payload.append('deliveryNumber', formData.deliveryNumber);
     payload.append('vehicleNo', String(formData.vehicleNo || '').trim().toUpperCase());
     payload.append('billToId', formData.billToId);
+    payload.append('remark', formData.remark || '');
     
     // Conditionally append PO fields when shown (allow clearing in Edit)
     if (showPoFields) {
@@ -1050,6 +1053,19 @@ export default function EditIncoming() {
                 </div>
               </div>
             </div>
+          </div>
+
+          <div className="col-md-6 mb-4">
+            <label className="form-label fw-bold small">Remark <span className="text-muted fw-normal">(Optional)</span></label>
+            <textarea
+              className="form-control form-control-sm shadow-none"
+              name="remark"
+              value={formData.remark}
+              onChange={handleInputChange}
+              rows={2}
+              placeholder="Enter remark"
+              style={{ borderRadius: 10 }}
+            />
           </div>
 
           <div className="d-flex align-items-center justify-content-between mb-3 border-bottom pb-2 mt-4">

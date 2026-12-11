@@ -22,6 +22,16 @@ import { buildMultipleContiguousGroups } from '../../utils/tableGrouping';
 import ZoomControl from '../../components/ZoomControl';
 import { PrintingOrderQtyModal, PrintingReadyQtyModal } from '../../components/PrintingQuantityModals';
 import { getBalanceToMake, hasPositiveLooseQty, formatLooseText } from '../../utils/planQuantityUtils';
+
+const getReadyRejectionQty = (plan) => {
+  const summarizedQty = Number(plan.readyRejectionQty) || 0;
+  const historyQty = (Array.isArray(plan.qtyEntries) ? plan.qtyEntries : [])
+    .filter(entry => !entry.isDeleted && (entry.subType === 'ready' || entry.subType === 'carried'))
+    .reduce((total, entry) => total + (Number(entry.rejectionQty) || 0), 0);
+
+  return Math.max(summarizedQty, historyQty);
+};
+
 const DoubleScrollContainer = ({ children, onScrollNearBottom }) => {
   const topScrollRef = React.useRef(null);
   const bottomScrollRef = React.useRef(null);
@@ -150,9 +160,11 @@ export default function PrintingPlan() {
   const [search, setSearch] = useState(savedState?.search || '');
   const [selectedCompanyId, setSelectedCompanyId] = useState(savedState?.selectedCompanyId || '');
   const [dateCompanies, setDateCompanies] = useState([]);
+  const [dateCompaniesLoaded, setDateCompaniesLoaded] = useState(false);
 
   useEffect(() => {
     const controller = new AbortController();
+    setDateCompaniesLoaded(false);
     const params = {
       date: (!fromDate && !toDate) ? selectedDate : '',
       fromDate,
@@ -172,6 +184,12 @@ export default function PrintingPlan() {
       .catch((err) => {
         if (err?.name === 'CanceledError' || err?.code === 'ERR_CANCELED') return;
         setDateCompanies([]);
+        setSelectedCompanyId('');
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          setDateCompaniesLoaded(true);
+        }
       });
     return () => controller.abort();
   }, [selectedDate, fromDate, toDate]);
@@ -283,6 +301,8 @@ export default function PrintingPlan() {
   }, [infiniteScroll.hasMore, infiniteScroll.status, infiniteScroll.error]);
 
   useEffect(() => {
+    if (!dateCompaniesLoaded) return;
+
     if (isFirstMount.current) {
       isFirstMount.current = false;
       if (isChildRoute) return;
@@ -330,7 +350,7 @@ export default function PrintingPlan() {
       infiniteScroll.resetAndLoad();
     }, 400);
     return () => clearTimeout(delayDebounceFn);
-  }, [selectedDate, fromDate, toDate, search, selectedCompanyId]);
+  }, [selectedDate, fromDate, toDate, search, selectedCompanyId, dateCompaniesLoaded]);
 
   // Restore scroll & run light delta check when returning from child route (Add/Edit/View)
   useLayoutEffect(() => {
@@ -712,7 +732,7 @@ export default function PrintingPlan() {
 
     const isShreno = planList.length > 0 && (planList[0].companyName || planList[0].companyId?.name || planList[0].company?.name || '').toUpperCase().includes('SHRENO');
 
-    const getBoundary = (r) => `${r.canonicalCompanyId || r.companyId?._id || r.companyId || r.companyName || r.company || 'UNASSIGNED'}_${r.planDate}_${r.isExcelViewOnly ? 'excel' : 'operational'}`;
+    const getBoundary = (r) => `${r.canonicalCompanyId || r.companyId?._id || r.companyId || r.companyName || r.company || 'UNASSIGNED'}_${r.planDate}`;
 
     // Use a stable ID for non-grouped SHRENO columns instead of Math.random()
     const getRowStableId = (r) => r._id || `temp-${r.excelRowNumber || r.srNo || Math.floor(Math.random() * 1000000)}`;
@@ -741,8 +761,12 @@ export default function PrintingPlan() {
       {
         idKey: '_cStock', keySelector: r => {
           const shade = (r.coatingShade || '').trim().toUpperCase();
+          const bName = (isShreno
+            ? (r.plainBottleName || r.plainBottle || r.bottleName || '')
+            : (r.plainBottle || r.bottleName || '')
+          ).trim().toUpperCase();
+          if (isShreno) return `${getBoundary(r)}_${bName}_${shade}`;
           if (shade !== 'PLAIN') return `nogroup_${getRowStableId(r)}`;
-          const bName = (r.plainBottle || r.bottleName || '').trim().toUpperCase();
           return `${getBoundary(r)}_${bName}_${shade}`;
         }
       },
@@ -760,8 +784,11 @@ export default function PrintingPlan() {
       _cBoxQty: new Set()
     };
 
-    const shrenoComponentHeaders = isShreno ?
-      (contiguousPlanList.find(p => p.componentHeadersList && p.componentHeadersList.length > 0)?.componentHeadersList || [])
+    const shrenoComponentHeaders = isShreno
+      ? Array.from(new Set(contiguousPlanList.flatMap(plan => [
+        ...(Array.isArray(plan.componentHeadersList) ? plan.componentHeadersList : []),
+        ...(Array.isArray(plan.components) ? plan.components.map(component => component.itemType || component.componentType) : [])
+      ]).filter(Boolean)))
       : [];
 
     const hasPrintingToBeDone = contiguousPlanList.some(p => p.printingToBeDone || p.variantId?.variantName || p.variantName);
@@ -796,6 +823,7 @@ export default function PrintingPlan() {
         <tbody style={{ fontSize: '17px', fontWeight: 800 }}>
           {contiguousPlanList.length > 0 ? contiguousPlanList.map((plan, index) => {
 
+            const readyRejectionQty = getReadyRejectionQty(plan);
             const renderGroupedTd = (colKey, content, className = "py-3 text-center align-middle") => {
               const groupId = plan[colKey];
               if (!groupId) return <td className={className}>{content}</td>;
@@ -847,11 +875,17 @@ export default function PrintingPlan() {
 
                 {hasPrintingToBeDone && (
                   <td className="py-3 text-center align-middle">
-                    <span className="badge bg-soft-primary text-primary px-3 py-2 text-wrap printing-badge" style={{ fontSize: 18, fontWeight: 800, maxWidth: '340px', display: 'inline-block', whiteSpace: 'normal', wordBreak: 'break-word', lineHeight: '1.3' }}>
-                      {plan.printingToBeDone || plan.variantId?.variantName || plan.variantName || '-'}
-                      {(plan.variantNotInMaster || plan.variantLinkedToDifferentBottle) && (
+                    <span
+                      className="badge bg-soft-primary text-primary px-3 py-2 text-wrap printing-badge"
+                      style={{ fontSize: 18, fontWeight: 800, maxWidth: '340px', display: 'inline-block', whiteSpace: 'normal', wordBreak: 'break-word', lineHeight: '1.3' }}
+                      title={(plan.variantMatchedBy === 'fuzzy' || plan.variantMatchedByShade)
+                        ? `Matched to ${plan.matchedVariantName || plan.resolvedVariantName || plan.printingToBeDone} (typed: ${plan.printingToBeDone || ''})`
+                        : undefined}
+                    >
+                      {plan.resolvedVariantName || plan.printingToBeDone || plan.variantId?.variantName || plan.variantName || '-'}
+                      {(plan.variantNotInMaster || plan.variantLinkedToDifferentBottle || plan.variantWrongCompanyOrBrand || plan.variantAmbiguous) && (
                         <> <span
-                          title={plan.variantLinkedToDifferentBottle ? "Variant is in the master but not linked to this bottle" : "Not in master"}
+                          title={plan.variantWrongCompanyOrBrand ? "Variant belongs to another company or brand" : plan.variantReason || (plan.variantLinkedToDifferentBottle ? "Variant is in the master but not linked to this bottle" : plan.variantAmbiguous ? "Variant name matches multiple master variants" : "Not in master")}
                           className="text-danger fw-bold"
                         >*</span></>
                       )}
@@ -884,7 +918,9 @@ export default function PrintingPlan() {
 
                   return (
                     <>
-                      <div>{plan.plainBottleStockDisplay ?? plan.plainBottleStock ?? ''}</div>
+                      <div>
+                        {plan.plainBottleStockDisplay ?? plan.plainBottleStock ?? ''}
+                      </div>
                       {showBadge && badgeText && (
                         <span
                           className="badge bg-soft-info text-info border border-info border-opacity-25 px-1 py-0 mt-1 d-inline-block"
@@ -919,8 +955,8 @@ export default function PrintingPlan() {
                   title={(plan.coatingShade || '').trim().toUpperCase() === 'PLAIN' && plan.usedFromTooltip ? plan.usedFromTooltip : 'Click to add Ready (Printed) Qty'}
                 >
                   <div>{plan.producedQty !== null && plan.producedQty !== undefined ? plan.producedQty : 0}</div>
-                  {Number(plan.readyRejectionQty) > 0 && (
-                    <div className="small text-muted">Rejected: {plan.readyRejectionQty}</div>
+                  {readyRejectionQty > 0 && (
+                    <div className="small text-danger fw-semibold">Rejected: {readyRejectionQty}</div>
                   )}
                   {plan.completed && <span className="badge bg-success mt-1">Completed</span>}
                   {(plan.coatingShade || '').trim().toUpperCase() === 'PLAIN' && Array.isArray(plan.usedFrom) && plan.usedFrom.length > 0 && (

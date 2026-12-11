@@ -122,6 +122,14 @@ export default function ViewIncoming() {
                     <span className="fw-bold fs-6">{incoming.billToId?.name || '-'}</span>
                   </div>
                 </div>
+                {incoming.remark && (
+                  <div className="col-12">
+                    <div className="p-3 bg-light rounded-4 border border-light-subtle h-100">
+                      <span className="text-uppercase small fw-bold text-muted d-block mb-1">Remark</span>
+                      <span className="fw-bold fs-6 text-break">{incoming.remark}</span>
+                    </div>
+                  </div>
+                )}
                 {incoming.poNo && (
                   <div className="col-md-6">
                     <div className="p-3 bg-light rounded-4 border border-light-subtle h-100">

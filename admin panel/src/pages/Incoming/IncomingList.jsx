@@ -369,6 +369,7 @@ export default function IncomingList() {
             'Sr No': '—',
             'Date': os.date ? formatDateDDMMYY(os.documentDate || os.date) : 'N/A',
             'Delivery Number': 'OLD STOCK',
+            'Remark': '',
             ...(hasAnyExportVehicleNo ? { 'Vehicle No': '-' } : {}),
             'Company': selectedCompany?.name || 'N/A',
             'PO No': '—',
@@ -388,6 +389,7 @@ export default function IncomingList() {
                       'Sr No': `${incIdx + 1}.${itemIdx + 1}`,
                       'Date': inc.date ? formatDateDDMMYY(inc.date) : (inc.documentDate ? formatDateDDMMYY(inc.documentDate) : 'N/A'),
                       'Delivery Number': inc.deliveryNumber || inc.challanNo || 'N/A',
+                      'Remark': inc.remark || '',
                       ...(hasAnyExportVehicleNo ? { 'Vehicle No': inc.vehicleNo || '-' } : {}),
                       'Company': inc.billToId?.name || inc.companyId?.name || 'N/A',
                       'PO No': inc.poNo || 'N/A',
@@ -403,6 +405,7 @@ export default function IncomingList() {
                   'Sr No': incIdx + 1,
                   'Date': inc.date ? formatDateDDMMYY(inc.date) : (inc.documentDate ? formatDateDDMMYY(inc.documentDate) : 'N/A'),
                   'Delivery Number': inc.deliveryNumber || inc.challanNo || 'N/A',
+                  'Remark': inc.remark || '',
                   ...(hasAnyExportVehicleNo ? { 'Vehicle No': inc.vehicleNo || '-' } : {}),
                   'Company': inc.billToId?.name || inc.companyId?.name || 'N/A',
                   'PO No': inc.poNo || 'N/A',
@@ -417,7 +420,7 @@ export default function IncomingList() {
 
       const worksheet = XLSX.utils.json_to_sheet(exportedData);
       worksheet['!cols'] = [
-        { wch: 8 }, { wch: 12 }, { wch: 20 }, { wch: 25 }, { wch: 15 }, { wch: 12 }, { wch: 25 },
+        { wch: 8 }, { wch: 12 }, { wch: 20 }, { wch: 35 }, { wch: 25 }, { wch: 15 }, { wch: 12 }, { wch: 25 },
         { wch: 10 }, { wch: 12 }, { wch: 15 }
       ];
       
@@ -664,6 +667,7 @@ export default function IncomingList() {
                     <th className="py-3 text-uppercase small fw-bold text-muted">Challan / Delivery No</th>
                     {showVehicleCol && <th className="py-3 text-uppercase small fw-bold text-muted text-nowrap">Vehicle No</th>}
                     {!companyId && <th className="py-3 text-uppercase small fw-bold text-muted">Bill To</th>}
+                    <th className="py-3 text-uppercase small fw-bold text-muted">Remark</th>
                     <th className="py-3 text-uppercase small fw-bold text-muted">Bottle Name</th>
                     <th className="py-3 text-uppercase small fw-bold text-muted text-center">No of boxes</th>
                     <th className="py-3 text-uppercase small fw-bold text-muted text-center">Qty</th>
@@ -698,6 +702,7 @@ export default function IncomingList() {
                       {!companyId && (
                         <td className="border-bottom">—</td>
                       )}
+                      <td className="border-bottom">—</td>
                       <td className="py-3 border-bottom">
                         <div className="d-flex align-items-center gap-2">
                           <span className="fw-semibold text-dark">{osRow.bottleName}</span>
@@ -803,6 +808,7 @@ export default function IncomingList() {
                             <td className="fw-500 text-nowrap">{inc.vehicleNo?.trim() ? inc.vehicleNo : '-'}</td>
                           )}
                           {!companyId && <td>{inc.billToId?.name || '-'}</td>}
+                          <td className="text-truncate" style={{ maxWidth: 180 }} title={inc.remark || ''}>{inc.remark || '-'}</td>
                           <td colSpan={4} className="text-center text-muted small py-3">No items</td>
                           <td className="py-3 text-center">
                             <div className="d-flex justify-content-center gap-2">
@@ -887,6 +893,9 @@ export default function IncomingList() {
                                       {inc.billToId?.name || '-'}
                                     </td>
                                   )}
+                                  <td rowSpan={itemsToRender.length} className="text-truncate border-bottom" style={{ maxWidth: 180 }} title={inc.remark || ''}>
+                                    {inc.remark || '-'}
+                                  </td>
                                 </>
                               )}
                               

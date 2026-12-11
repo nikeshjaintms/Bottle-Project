@@ -1,18 +1,32 @@
 import { createSlice, createAsyncThunk } from "@reduxjs/toolkit";
 import API from "../../services/api";
 
+let lastUnitParamsKey = null;
+
 // ================= GET units =================
 export const fetchUnits = createAsyncThunk(
   "units/fetchunits",
   async (params, { rejectWithValue }) => {
     try {
       const response = await API.get("/unit", { params });
+      lastUnitParamsKey = JSON.stringify(params || {});
       return response.data;
     } catch (error) {
       return rejectWithValue(
         error.response?.data?.message || "Failed to fetch units"
       );
     }
+  },
+  {
+    condition: (params, { getState }) => {
+      if (params?.force) return true;
+      const { units } = getState();
+      if (!units) return true;
+      const key = JSON.stringify(params || {});
+      if (units.loading && lastUnitParamsKey === key) return false;
+      if (Array.isArray(units.units) && units.units.length > 0 && lastUnitParamsKey === key) return false;
+      return true;
+    },
   }
 );
 

@@ -15,6 +15,8 @@ import Select from 'react-select';
 import CreatableSelect from 'react-select/creatable';
 import API from '../../services/api';
 import Swal from 'sweetalert2';
+import { useAbility } from '@casl/react';
+import { AbilityContext } from '../../context/AbilityContext';
 import { usePrintingPlanLanguage } from '../../hooks/usePrintingPlanLanguage';
 import {
   fetchPrintingPlanCalculations,
@@ -26,7 +28,20 @@ import {
 } from '../../utils/printingPlanCalcs';
 import { hasPositiveLooseQty, formatLooseText } from '../../utils/planQuantityUtils';
 
+const getLineStockDisplay = line => {
+  const baseline = Number(line?.baselineAvailable);
+  return Number.isFinite(baseline) ? baseline : (Number(line?.available) || 0);
+};
+
 const getStockLineKeys = getPrintingStockLineKeys;
+
+const getCarriedReadyQty = item => {
+  const carriedAllocations = Array.isArray(item?.carriedStockAllocation) ? item.carriedStockAllocation : [];
+  const allocationTotal = carriedAllocations.reduce((total, allocation) => total + (Number(allocation.qty) || 0), 0);
+  return allocationTotal > 0
+    ? allocationTotal
+    : Number(item?.carriedProducedQty || item?.carriedFromProducedQty) || 0;
+};
 
 export const sortTypesList = (types = []) => {
   const getRank = (name) => {
@@ -161,6 +176,7 @@ const getExpandedVariantSelectionKey = (companyId, brandId, bottleName) => [
 export default function EditPrintingPlan() {
   const { id } = useParams();
   const dispatch = useDispatch();
+  const canEditColoredStock = useAbility(AbilityContext).can('edit', 'printingplan-colored-stock');
   const navigate = useNavigate();
   const location = useLocation();
 
@@ -183,7 +199,9 @@ export default function EditPrintingPlan() {
   const [directCompanies, setDirectCompanies] = useState([]);
 
   const [planDate, setPlanDate] = useState('');
+  const [groupChangedFields, setGroupChangedFields] = useState([]);
   const [existingGroupPlans, setExistingGroupPlans] = useState([]);
+  const [resolverError, setResolverError] = useState('');
 
   const [block, setBlock] = useState({
     companyId: '',
@@ -191,6 +209,7 @@ export default function EditPrintingPlan() {
     selectedItemTypeOptions: {},
     items: []
   });
+  const coloredStockSavePromises = useRef(new Map());
 
   const [companyPlainBottles, setCompanyPlainBottles] = useState({});
   const [connectedVariantsBySelection, setConnectedVariantsBySelection] = useState({});
@@ -305,21 +324,21 @@ export default function EditPrintingPlan() {
       items: (currentBlock.items || []).map((item, itemIndex) => {
         if ((item.coatingShade || '').trim().toUpperCase() !== 'PLAIN') return item;
         const warning = warningsByKey.get(String(itemIndex)) || null;
-        const plainStock = Number(warning?.plainStock);
         return {
           ...item,
           plainStockWarning: warning,
           lines: warning?.lines || item.lines,
-          isExceedingStock: !!warning?.hasWarning,
-          ...(Number.isFinite(plainStock) ? { plainBottleStock: plainStock, coatedStockAvailable: plainStock } : {})
+          isExceedingStock: !!warning?.hasWarning
         };
       })
     }));
   };
 
   useEffect(() => {
-    const companyId = (block.companyId?._id || block.companyId || '').toString();
-    const brandId = (block.brandId?._id || block.brandId || '').toString();
+    const rawCompanyId = block.companyId?._id || block.companyId?.value || block.companyId?.id || (typeof block.companyId === 'string' ? block.companyId : '');
+    const companyId = rawCompanyId ? String(rawCompanyId) : '';
+    const rawBrandId = block.brandId?._id || block.brandId?.value || block.brandId?.id || (typeof block.brandId === 'string' ? block.brandId : '');
+    const brandId = rawBrandId ? String(rawBrandId) : '';
     const targets = new Map();
     (block.items || []).forEach(item => {
       const bottleName = item.plainBottle || item.bottleName;
@@ -427,9 +446,14 @@ export default function EditPrintingPlan() {
         // Fallback if accessed without state (e.g., direct URL)
         const idArray = (id || '').split(',').map(s => s.trim()).filter(Boolean);
         try {
-          const promises = idArray.map(singleId => API.get(`/printing-plan/${singleId}`));
-          const results = await Promise.all(promises);
-          groupPlans = results.map(r => r.data?.data).filter(Boolean);
+          if (idArray.length > 0) {
+            const firstResponse = await API.get(`/printing-plan/${idArray[0]}`);
+            groupPlans = firstResponse.data?.groupPlans || firstResponse.data?.data?.groupPlans || [];
+            if (groupPlans.length === 0 && firstResponse.data?.data) {
+              const remaining = await Promise.all(idArray.slice(1).map(singleId => API.get(`/printing-plan/${singleId}`)));
+              groupPlans = [firstResponse.data.data, ...remaining.map(response => response.data?.data).filter(Boolean)];
+            }
+          }
         } catch (err) {
           console.error("Failed to fetch group plans", err);
         }
@@ -443,7 +467,12 @@ export default function EditPrintingPlan() {
         const brandId = groupPlans[0].brandId?._id || groupPlans[0].brandId || groupPlans[0].displayBrandId || '';
         const bottleName = groupPlans[0].bottleName || '';
 
-        const existingHeaders = groupPlans.find(p => p.componentHeadersList && p.componentHeadersList.length > 0)?.componentHeadersList || [];
+        const existingHeaders = Array.from(new Set(
+          groupPlans.flatMap(plan => [
+            ...(Array.isArray(plan.componentHeadersList) ? plan.componentHeadersList : []),
+            ...(Array.isArray(plan.components) ? plan.components.map(component => component.itemType || component.componentType) : [])
+          ]).filter(Boolean)
+        ));
         const initialItemTypeOptions = {};
         existingHeaders.forEach(header => {
           const hUpper = header.toUpperCase();
@@ -478,24 +507,37 @@ export default function EditPrintingPlan() {
           const canonicalPlain = bp ? (bp.plainBottleName || bp.bottleName) : rawBottleName;
 
           const rowIsPlain = (plan.coatingShade || '').trim().toUpperCase() === 'PLAIN';
-          const rowStock = rowIsPlain
-            ? (plan.plainBottleStock || 0)
-            : (plan.coatedStockAvailable !== undefined ? plan.coatedStockAvailable : 0);
+          const           rowStock = rowIsPlain
+            ? (Number.isFinite(Number(plan.plainBottleStock)) ? Number(plan.plainBottleStock) : 0)
+            : (Number.isFinite(Number(plan.coatedStockAvailable)) ? Number(plan.coatedStockAvailable) : 0);
 
           return {
+            companyId: plan.companyId?._id || plan.companyId || companyId,
             plainBottle: canonicalPlain,
             bottleName: canonicalPlain,
-            variantId: [], // will be populated dynamically if needed, or by user
+            variantId: plan.resolvedVariantId ? [String(plan.resolvedVariantId)] : [],
             _id: plan._id,
+            _originalVariantId: String(plan.variantId?._id || plan.variantId || ''),
+            _changedFields: [],
             coatingShade: plan.coatingShade || '',
             brandId: plan.brandId?._id || plan.brandId || plan.displayBrandId || '',
             displayBrandName: plan.displayBrandName || '',
+            brandName: plan.brandName || '',
+            brandNotInMaster: Boolean(plan.brandNotInMaster),
             bottleNotInMaster: Boolean(plan.bottleNotInMaster),
             bottleSpecNotInMaster: Boolean(plan.bottleSpecNotInMaster),
             bottlePerBoxNotInMaster: Boolean(plan.bottlePerBoxNotInMaster),
             variantNotInMaster: Boolean(plan.variantNotInMaster),
             variantLinkedToDifferentBottle: Boolean(plan.variantLinkedToDifferentBottle),
-            printingToBeDone: plan.printingToBeDone || '',
+            variantWrongCompanyOrBrand: Boolean(plan.variantWrongCompanyOrBrand),
+            variantAmbiguous: Boolean(plan.variantAmbiguous),
+            variantReason: plan.variantReason || '',
+            variantStoredIdRejectedReason: plan.variantStoredIdRejectedReason || null,
+            variantMatchedBy: plan.variantMatchedBy || '',
+            matchedVariantName: plan.matchedVariantName || '',
+            variantMatchedByShade: Boolean(plan.variantMatchedByShade),
+            printingToBeDone: plan.resolvedVariantName || plan.printingToBeDone || '',
+            importedVariantName: plan.printingToBeDone || '',
             textColor: plan.textColor || '',
             plainBottleStock: rowStock,
             stockSources: Array.isArray(plan.stockSources) ? plan.stockSources.map(s => (s._id || s).toString()) : (plan.companyId ? [plan.companyId.toString()] : []),
@@ -507,7 +549,7 @@ export default function EditPrintingPlan() {
             carriedProducedQty: Number(plan.carriedProducedQty || plan.carriedFromProducedQty || 0),
             importedFromId: plan.importedFromId || null,
             isEditedAfterImport: plan.isEditedAfterImport || false,
-            isExcelImported: Boolean(plan.originalImportedValues) && !plan.isExcelViewOnly,
+            isExcelImported: Boolean(plan.originalImportedValues),
             importedStock: (plan.importedStock !== null && plan.importedStock !== undefined) ? plan.importedStock : '',
             coatedStockAvailable: rowStock,
             boxQty: plan.boxQty || '',
@@ -523,9 +565,9 @@ export default function EditPrintingPlan() {
             dispatchPendingQty: plan.dispatchPendingQty ?? null,
             pendingBreakdown: plan.pendingBreakdown || [],
             soldBreakdown: plan.soldBreakdown || [],
-            dispatchBalance: plan.isExcelViewOnly
-              ? (plan.dispatchPendingQty !== undefined ? plan.dispatchPendingQty : (plan.dispatchBalance || 0))
-              : (plan.hasChallan ? Math.max(0, (Number(plan.producedQty) || 0) - (Number(plan.soldQty) || 0)) : 0),
+            dispatchBalance: plan.hasChallan
+              ? Math.max(0, (Number(plan.producedQty) || 0) - (Number(plan.soldQty) || 0))
+              : 0,
             soldQty: plan.hasChallan ? (plan.soldQty ?? 0) : (plan.soldQty ?? null),
             noOfBoxes: plan.noOfBoxes || '',
             readyBoxes: plan.readyBoxes || '',
@@ -570,6 +612,8 @@ export default function EditPrintingPlan() {
         setBlock({
           companyId,
           brandId,
+          brandNotInMaster: Boolean(groupPlans[0]?.brandNotInMaster),
+          brandName: groupPlans[0]?.brandName || '',
           selectedItemTypeOptions: initialItemTypeOptions,
           items,
           stockPoolTotal: 0
@@ -601,12 +645,12 @@ export default function EditPrintingPlan() {
               items: (currentBlock.items || []).map((item, itemIndex) => {
                 if ((item.coatingShade || '').trim().toUpperCase() !== 'PLAIN') return item;
                 const warning = warningsByKey.get(String(itemIndex)) || null;
-                const plainStock = Number(warning?.plainStock);
                 return {
                   ...item,
                   plainStockWarning: warning,
                   isExceedingStock: !!warning?.hasWarning,
-                  ...(Number.isFinite(plainStock) ? { plainBottleStock: plainStock, coatedStockAvailable: plainStock } : {})
+                  plainBottleStock: Number.isFinite(Number(item.plainBottleStock)) ? Number(item.plainBottleStock) : 0,
+                  coatedStockAvailable: Number.isFinite(Number(item.coatedStockAvailable)) ? Number(item.coatedStockAvailable) : 0
                 };
               })
             }));
@@ -644,6 +688,7 @@ export default function EditPrintingPlan() {
                   stockSources: sourcesStr,
                   stockLineKeys: getStockLineKeys(it),
                   includeSelectedStock: true,
+                  planId: it._id || undefined,
                   excludePlanIds: isPlain ? (it._id || id) : undefined,
                   orderQty: it.orderQty,
                   readyQty: it.producedQty,
@@ -666,10 +711,11 @@ export default function EditPrintingPlan() {
                       if (stats.plainStock !== undefined) {
                         b.items[idx].plainBottleStock = stats.plainStock;
                         b.items[idx].coatedStockAvailable = stats.plainStock;
+                        b.items[idx].readyQtyStockLimit = stats.editablePlainStock ?? stats.plainStock;
                       }
-                    } else {
-                      b.items[idx].plainBottleStock = stats.coatedStockAvailable ?? 0;
-                      b.items[idx].coatedStockAvailable = stats.coatedStockAvailable ?? 0;
+                    } else if (stats.coatedStockAvailable !== undefined) {
+                      b.items[idx].plainBottleStock = stats.coatedStockAvailable;
+                      b.items[idx].coatedStockAvailable = stats.coatedStockAvailable;
                     }
                   }
                   return b;
@@ -707,6 +753,7 @@ export default function EditPrintingPlan() {
   }, [bottlePerBoxes, block.items]);
 
   const handleItemTypeOptionsChange = (typeName, values) => {
+    setGroupChangedFields(current => [...new Set([...current, 'itemTypes'])]);
     setBlock(prev => ({
       ...prev,
       selectedItemTypeOptions: {
@@ -787,10 +834,12 @@ export default function EditPrintingPlan() {
   }, [brands, block.companyId, block.brandId]);
 
   const handleBlockChange = async (field, value) => {
-    const newBlock = { ...block, [field]: value };
-    if (field === 'companyId') {
-      newBlock.brandId = '';
+    const changedFields = field === 'companyId' ? ['companyId', 'brandId'] : [field];
+    if (String(block[field] || '') !== String(value || '')) {
+      setGroupChangedFields(current => [...new Set([...current, ...changedFields])]);
     }
+    const newBlock = { ...block, [field]: value };
+    if (field === 'companyId') newBlock.brandId = '';
     setBlock(newBlock);
   };
 
@@ -835,6 +884,7 @@ export default function EditPrintingPlan() {
   const handleItemChange = async (itemIndex, field, value) => {
     const newBlock = { ...block };
     const currentRow = newBlock.items[itemIndex];
+    currentRow._changedFields = [...new Set([...(currentRow._changedFields || []), field])];
     currentRow[field] = value;
 
     if (field === 'noOfBoxes') {
@@ -1001,7 +1051,14 @@ export default function EditPrintingPlan() {
         }
         const matchingVariant = (variants || []).find(v => 
           v.variantName === currentRow.printingToBeDone && 
-          groupedNames.has((v.bottleSpecId?.bottleName || '').trim().toUpperCase())
+          (
+            groupedNames.has((v.bottleSpecId?.bottleName || '').trim().toUpperCase()) ||
+            (
+              (companyOptions.find(o => o.value === newBlock.companyId)?.label || '').toLowerCase().includes('shreno') &&
+              (v.bottleSpecId?.brandId?._id || v.bottleSpecId?.brandId || '').toString() ===
+                (newBlock.brandId?._id || newBlock.brandId || '').toString()
+            )
+          )
         );
         if (matchingVariant) {
           variantStillValid = true;
@@ -1039,11 +1096,17 @@ export default function EditPrintingPlan() {
     }
 
     if (field === 'printingToBeDone' && Array.isArray(value) && value.length > 0) {
+      let selectedVariants = value.map(selection => {
+        if (selection?.variant) return selection.variant;
+        const selectedValue = selection?.value ?? selection;
+        return (variants || []).find(variant =>
+          String(variant._id) === String(selectedValue) ||
+          variant.variantName === String(selectedValue)
+        );
+      }).filter(Boolean);
+
       if (!currentRow.bottleName) {
-        const brandIdStr = newBlock.brandId?.toString();
-        const matchingSpecs = (bottleSpecs || []).filter(bs => (bs.brandId?._id || bs.brandId)?.toString() === brandIdStr);
-        const matchingSpecIds = matchingSpecs.map(bs => bs._id);
-        const matchingVariant = (variants || []).find(v => v.variantName === value[0] && matchingSpecIds.includes(v.bottleSpecId?._id || v.bottleSpecId));
+        const matchingVariant = selectedVariants[0];
         if (matchingVariant) {
            const spec = (bottleSpecs || []).find(bs => bs._id === (matchingVariant.bottleSpecId?._id || matchingVariant.bottleSpecId));
            if (spec && spec.bottleName) {
@@ -1067,47 +1130,35 @@ export default function EditPrintingPlan() {
         }
       }
 
-      if (value.length > 1) {
-        currentRow.printingToBeDone = value[0];
+      if (selectedVariants.length > 1) {
+        const firstVariant = selectedVariants[0];
+        currentRow.printingToBeDone = firstVariant.variantName;
+        currentRow.variantId = [String(firstVariant._id)];
+        currentRow.importedVariantName = '';
+        currentRow._originalVariantId = String(firstVariant._id);
         
         if (!currentRow.sharedGroupId) {
           currentRow.sharedGroupId = 'grp_' + Date.now() + '_' + Math.random().toString(36).substr(2, 5);
         }
         
-        const pBottle = (currentRow.plainBottle || currentRow.bottleName || '').trim().toUpperCase();
-        const matchedBox = (bottlePerBoxes || []).find(b => 
-          (b.plainBottleName || b.bottleName || '').trim().toLowerCase() === pBottle.toLowerCase()
-        );
-        const groupedNames = new Set([pBottle]);
-        if (matchedBox) {
-          const names = (Array.isArray(matchedBox.bottleNames) && matchedBox.bottleNames.length > 0)
-            ? matchedBox.bottleNames
-            : [matchedBox.bottleName || matchedBox.plainBottleName].filter(Boolean);
-          names.forEach(n => groupedNames.add(n.trim().toUpperCase()));
-        }
-
-        const firstVariant = (variants || []).find(v => {
-          const vBottle = (v.bottleSpecId?.bottleName || '').trim().toUpperCase();
-          return v.variantName === value[0] && groupedNames.has(vBottle);
-        });
         if (firstVariant) {
           if (firstVariant.coatingShade) currentRow.coatingShade = firstVariant.coatingShade;
           if (firstVariant.detectedTextColor) currentRow.textColor = firstVariant.detectedTextColor;
         }
 
         const rowsToAdd = [];
-        for (let i = 1; i < value.length; i++) {
-            const varName = value[i];
-            const selVar = (variants || []).find(v =>
-              v.variantName === varName &&
-              groupedNames.has((v.bottleSpecId?.bottleName || '').trim().toUpperCase())
-            );
+        for (let i = 1; i < selectedVariants.length; i++) {
+            const selVar = selectedVariants[i];
+            const varName = selVar.variantName;
             
             const clonedRow = {
                 ...currentRow,
                 _id: undefined, // ensure it's treated as new
                 sharedGroupId: currentRow.sharedGroupId,
                 printingToBeDone: varName,
+                variantId: [String(selVar._id)],
+                importedVariantName: '',
+                _originalVariantId: String(selVar._id),
                 coatingShade: selVar?.coatingShade || '',
                 textColor: selVar?.detectedTextColor || '',
                 orderQty: '',
@@ -1151,15 +1202,16 @@ export default function EditPrintingPlan() {
             rowsToAdd.push(clonedRow);
         }
         newBlock.items.splice(itemIndex + 1, 0, ...rowsToAdd);
-        value = [value[0]];
+        selectedVariants = [firstVariant];
       }
 
-      const firstVal = value[0];
-      const selectedVariant = (variants || []).find(v =>
-        v.variantName === firstVal &&
-        v.bottleSpecId?.bottleName === currentRow.bottleName
-      );
-
+      const selectedVariant = selectedVariants[0];
+      if (selectedVariant) {
+        currentRow.variantId = [String(selectedVariant._id)];
+        currentRow.printingToBeDone = selectedVariant.variantName;
+        currentRow.importedVariantName = '';
+        currentRow._originalVariantId = String(selectedVariant._id);
+      }
       if (selectedVariant) {
         if (selectedVariant.coatingShade) {
           currentRow.coatingShade = selectedVariant.coatingShade;
@@ -1168,9 +1220,10 @@ export default function EditPrintingPlan() {
           currentRow.textColor = selectedVariant.detectedTextColor;
         }
       }
-      currentRow.printingToBeDone = firstVal;
+      if (selectedVariant) currentRow.printingToBeDone = selectedVariant.variantName;
     } else if (field === 'printingToBeDone') {
         currentRow.printingToBeDone = '';
+        currentRow.variantId = [];
     }
 
     setBlock(newBlock);
@@ -1220,10 +1273,17 @@ export default function EditPrintingPlan() {
           noOfBoxes: field === 'noOfBoxes' ? currentRow.noOfBoxes : (stats.noOfBoxes ?? currentRow.noOfBoxes),
           orderQty: field === 'noOfBoxes' ? currentRow.orderQty : (field === 'orderQty' ? currentRow.orderQty : (stats.orderQty ?? currentRow.orderQty)),
           completed: stats.completed,
-          coatedStockAvailable: stats.coatedStockAvailable,
-          plainBottleStock: (currentRow.coatingShade || '').trim().toUpperCase() === 'PLAIN'
-            ? (stats.plainStock ?? currentRow.plainBottleStock)
+          coatedStockAvailable: (field === 'producedQty' || field === 'readyRejectionQty' || field === 'rejectionQty')
+            ? currentRow.coatedStockAvailable
             : stats.coatedStockAvailable,
+          plainBottleStock: (field === 'producedQty' || field === 'readyRejectionQty' || field === 'rejectionQty')
+            ? currentRow.plainBottleStock
+            : ((currentRow.coatingShade || '').trim().toUpperCase() === 'PLAIN'
+              ? (stats.plainStock ?? currentRow.plainBottleStock)
+              : stats.coatedStockAvailable),
+          readyQtyStockLimit: (currentRow.coatingShade || '').trim().toUpperCase() === 'PLAIN'
+            ? (stats.editablePlainStock ?? stats.plainStock ?? currentRow.readyQtyStockLimit)
+            : undefined,
           stockError: false,
           plainStockWarning: stats.plainStockWarning,
           isExceedingStock: !!stats.plainStockWarning?.hasWarning,
@@ -1420,8 +1480,7 @@ export default function EditPrintingPlan() {
       if (shouldUpdateItem) {
         it.selectedLineKeys = updatedKeys;
         it.stockSources = distinctSources;
-        it.plainBottleStock = immediateSelectedStock;
-        it.coatedStockAvailable = immediateSelectedStock;
+        it.readyQtyStockLimit = immediateSelectedStock;
 
         const reqQty = Number(it.producedQty) || 0;
         const newAlloc = buildPrintingStockAllocation(checkedLines, reqQty);
@@ -1443,14 +1502,13 @@ export default function EditPrintingPlan() {
           coatingShade: currentItem.coatingShade,
           orderQty: currentItem.orderQty,
           readyQty: currentItem.producedQty,
-          boxQty: currentItem.boxQty
+          boxQty: currentItem.boxQty,
+          excludePlanIds: currentItem._id || id
         }
       });
       if (res.data?.success) {
         const freshLines = res.data.data.lines || [];
-        const freshSelectedStock = freshLines.length > 0
-          ? freshLines.filter(l => updatedKeys.includes(l.key)).reduce((sum, l) => sum + (Number(l.available) || 0), 0)
-          : (Number(res.data.data.plainStock) || 0);
+        const freshSelectedStock = Number(res.data.data.plainStock);
         const newBlock = { ...updatedBlock };
         for (let i = 0; i < newBlock.items.length; i++) {
           const it = newBlock.items[i];
@@ -1461,6 +1519,7 @@ export default function EditPrintingPlan() {
             it.connectedBottles = res.data.data.connectedBottles || [];
             it.plainBottleStock = freshSelectedStock;
             it.coatedStockAvailable = freshSelectedStock;
+            it.readyQtyStockLimit = res.data.data.editablePlainStock ?? freshSelectedStock;
           }
         }
         setBlock(newBlock);
@@ -1641,6 +1700,7 @@ export default function EditPrintingPlan() {
           if (it.bottleName === curBottle && (it.coatingShade || '').trim().toUpperCase() === 'PLAIN') {
             it.plainBottleStock = Number.isFinite(Number(plainStock)) ? Number(plainStock) : 0;
             it.coatedStockAvailable = it.plainBottleStock;
+            it.readyQtyStockLimit = res.data.data.editablePlainStock ?? it.plainBottleStock;
             it.sources = freshSources;
             it.lines = res.data.data.lines || [];
             it.hasConnections = res.data.data.hasConnections || false;
@@ -1663,6 +1723,69 @@ export default function EditPrintingPlan() {
     }
   };
 
+  const saveColoredStock = item => {
+    const itemId = String(item._id);
+    const inFlightSave = coloredStockSavePromises.current.get(itemId);
+    if (inFlightSave) return inFlightSave;
+
+    const qty = Number(item.importedStock);
+    if (item.importedStock === '' || !Number.isInteger(qty) || qty < 0) {
+      return Promise.reject(new Error('Colored stock must be a non-negative whole number.'));
+    }
+
+    const request = API.put(`/printing-plan/${item._id}/colored-stock`, { qty })
+      .then(() => {
+        setBlock(currentBlock => ({
+          ...currentBlock,
+          items: currentBlock.items.map(currentItem => (
+            String(currentItem._id) === itemId
+              ? { ...currentItem, coloredStockEdited: false }
+              : currentItem
+          ))
+        }));
+      })
+      .catch(error => {
+        throw new Error(error.response?.data?.message || error.message || 'Failed to update colored stock.');
+      })
+      .finally(() => {
+        coloredStockSavePromises.current.delete(itemId);
+      });
+
+    coloredStockSavePromises.current.set(itemId, request);
+    return request;
+  };
+
+  const updateColoredStockDraft = (itemIndex, value, isAvailableBalance = false) => {
+    setBlock(currentBlock => ({
+      ...currentBlock,
+      items: currentBlock.items.map((item, index) => {
+        if (index !== itemIndex) return item;
+        const quantity = value === '' ? '' : Number(value);
+        return {
+          ...item,
+          importedStock: quantity === '' ? '' : quantity + (isAvailableBalance
+            ? (Number(item.producedQty) || 0) + (Number(item.readyRejectionQty) || 0)
+            : 0),
+          coloredStockModified: true,
+          coloredStockEdited: true
+        };
+      })
+    }));
+  };
+
+  const handleColoredStockBlur = (item, value, isAvailableBalance = false) => {
+    const enteredQuantity = value === '' ? '' : Number(value);
+    const importedStock = enteredQuantity === '' ? '' : enteredQuantity + (isAvailableBalance
+      ? (Number(item.producedQty) || 0) + (Number(item.readyRejectionQty) || 0)
+      : 0);
+    const stockChanged = item.coloredStockEdited || String(importedStock) !== String(item.importedStock);
+    if (stockChanged && item._id && (item.coatingShade || '').trim().toUpperCase() !== 'PLAIN') {
+      saveColoredStock({ ...item, importedStock }).catch(error => {
+        Swal.fire('Error', error.message || 'Failed to update colored stock.', 'error');
+      });
+    }
+  };
+
   const handleSubmit = async (e) => {
     e.preventDefault();
 
@@ -1670,6 +1793,16 @@ export default function EditPrintingPlan() {
 
     if (!block.companyId || !block.brandId) {
       return Swal.fire('Error', 'Please select a Company and Brand.', 'error');
+    }
+
+    const hasColoredStockChanges = block.items.some(item => item.coloredStockModified);
+    const unsavedColoredStock = block.items.filter(item =>
+      item.coloredStockEdited && item._id && (item.coatingShade || '').trim().toUpperCase() !== 'PLAIN'
+    );
+    try {
+      await Promise.all(unsavedColoredStock.map(saveColoredStock));
+    } catch (error) {
+      return Swal.fire('Error', error.message || 'Failed to save colored stock.', 'error');
     }
 
     const payloadUpdates = [];
@@ -1697,14 +1830,10 @@ export default function EditPrintingPlan() {
             boxQty: item.boxQty || null,
             coatingShade: item.coatingShade || '',
             brandId: block.brandId,
-            printingToBeDone: item.printingToBeDone || '',
+            variantId: item.variantId?.[0] || undefined,
+            printingToBeDone: item.importedVariantName || item.printingToBeDone || '',
             textColor: item.textColor || '',
             plainBottleStock: item.plainBottleStock || 0,
-            ...(item.isExcelImported ? {
-              importedStock: (item.importedStock === '' || item.importedStock === null || item.importedStock === undefined)
-                ? null
-                : Number(item.importedStock)
-            } : {}),
             stockSources: item.stockSources || (block.companyId ? [block.companyId] : []),
             stockAllocation: item.stockAllocation || [], 
             carriedStockAllocation: item.carriedStockAllocation || [],
@@ -1725,7 +1854,16 @@ export default function EditPrintingPlan() {
           };
 
           if (item._id) {
-            payloadUpdates.push({ id: item._id, data: planData });
+            const changedFields = item._changedFields || [];
+            if (!changedFields.length && !groupChangedFields.length) return;
+            const updateData = { ...planData };
+            if (!changedFields.includes('orderQty') && !changedFields.includes('noOfBoxes')) {
+              delete updateData.orderQty;
+            }
+            if (!changedFields.includes('producedQty')) {
+              delete updateData.producedQty;
+            }
+            payloadUpdates.push({ id: item._id, data: updateData });
           } else {
             payloadCreates.push(planData);
           }
@@ -1740,6 +1878,7 @@ export default function EditPrintingPlan() {
     let splitError = null;
     for (let i = 0; i < block.items.length; i++) {
       const item = block.items[i];
+      if (item._id && !(item._changedFields || []).length && !groupChangedFields.length) continue;
       if (!item.bottleName) continue;
       const isPlain = (item.coatingShade || '').trim().toUpperCase() === 'PLAIN';
       const reqQty = Number(item.producedQty) || 0;
@@ -1778,11 +1917,6 @@ export default function EditPrintingPlan() {
               break;
             }
 
-            const netPartQty = Math.max(0, partQty - carriedPartQty);
-            if (netPartQty > line.available) {
-              splitError = `Item ${i + 1}: Only ${line.available} bottles available for ${line.label || line.bottleName || line.companyName}`;
-              break;
-            }
             allocSum += partQty;
           }
           if (!splitError && allocSum !== reqQty && !isUneditedImport) {
@@ -1794,15 +1928,8 @@ export default function EditPrintingPlan() {
           if (selectedSources.length >= 2) {
             let allocSum = 0;
             for (const sId of selectedSources) {
-              const sObj = (item.sources || []).find(s => (s.companyId?._id || s.companyId)?.toString() === sId);
-              const sAvail = sObj ? Number(sObj.available) || 0 : 0;
-              const compName = sObj?.companyName || (companyOptions.find(c => c.value === sId)?.label) || 'Company';
               const compAllocations = alloc.filter(a => (a.companyId?._id || a.companyId)?.toString() === sId);
               const compQty = compAllocations.reduce((acc, a) => acc + (Number(a.qty) || 0), 0);
-              if (compQty > sAvail) {
-                splitError = `Item ${i + 1}: Only ${sAvail} bottles available for ${compName}`;
-                break;
-              }
               allocSum += compQty;
             }
             if (!splitError && allocSum !== reqQty && !isUneditedImport) {
@@ -1818,14 +1945,14 @@ export default function EditPrintingPlan() {
       return Swal.fire('Error', splitError, 'error');
     }
 
-    if (payloadUpdates.length === 0 && payloadCreates.length === 0) {
+    if (payloadUpdates.length === 0 && payloadCreates.length === 0 && !hasColoredStockChanges) {
       return Swal.fire('Error', 'Please ensure there is at least one valid entry.', 'error');
     }
 
     try {
       // Delete records that were removed from the UI
       const originalIds = existingGroupPlans.map(p => p._id);
-      const currentIds = payloadUpdates.map(p => p.id);
+      const currentIds = block.items.filter(item => item._id).map(item => item._id);
       const toDelete = originalIds.filter(id => !currentIds.includes(id));
 
       for (const delId of toDelete) {
@@ -1843,6 +1970,7 @@ export default function EditPrintingPlan() {
       }
 
       Swal.fire('Success', 'Printing Plan group updated successfully', 'success');
+      dispatch(clearCurrentPlan());
       navigate('/printing-plan');
 
     } catch (err) {
@@ -2015,6 +2143,53 @@ export default function EditPrintingPlan() {
     });
   }
 
+  const getDisplayedStock = item => {
+    const isPlain = (item.coatingShade || '').trim().toUpperCase() === 'PLAIN';
+    const hasImportedStock = item.importedStock !== '' && item.importedStock !== null && item.importedStock !== undefined;
+    if (item.stockError) return 0;
+    if (item.isExcelImported || (!isPlain && canEditColoredStock && item._id && hasImportedStock)) {
+      return Math.max(
+        0,
+        (Number(item.importedStock) || 0) -
+        (Number(item.producedQty) || 0) -
+        (Number(item.readyRejectionQty) || 0)
+      );
+    }
+
+    if (isPlain && item.lines?.length) {
+      const activeLineKeys = getActivePrintingLineKeys(item, block.companyId);
+      return item.lines
+        .filter(line => activeLineKeys.includes(line.key))
+        .reduce((sum, line) => sum + getLineStockDisplay(line), 0);
+    }
+
+    if (isPlain && item.sources?.length) {
+      const selectedSources = (item.stockSources || (block.companyId ? [block.companyId] : []))
+        .map(source => (source?._id || source)?.toString());
+      const checkedSources = item.sources.filter(source =>
+        selectedSources.includes((source.companyId?._id || source.companyId)?.toString())
+      );
+      if (checkedSources.length) {
+        return checkedSources.reduce((sum, source) => sum + (Number(source.available) || 0), 0);
+      }
+    }
+
+    return Number(isPlain ? item.plainBottleStock : item.coatedStockAvailable) || 0;
+  };
+  const totalDisplayedStock = block.items.reduce((total, item, index) => {
+    const isPlain = (item.coatingShade || '').trim().toUpperCase() === 'PLAIN';
+    const isShadeGrouped = Boolean(item.sharedGroupId && item.coatingShade && (isPlain || isShrenoCompany));
+    const previousItem = block.items[index - 1];
+    if (
+      isShadeGrouped &&
+      previousItem?.sharedGroupId === item.sharedGroupId &&
+      (previousItem.coatingShade || '').trim().toUpperCase() === (item.coatingShade || '').trim().toUpperCase()
+    ) {
+      return total;
+    }
+    return total + getDisplayedStock(item);
+  }, 0);
+
   if (loading && existingGroupPlans.length === 0) {
     return <div className="text-center py-5">Loading...</div>;
   }
@@ -2024,7 +2199,7 @@ export default function EditPrintingPlan() {
       <div className="page-content printing-plan-page printing-plan-form-page">
         <div className="d-flex justify-content-between align-items-end mb-4 printing-plan-form-header">
           <div className="d-flex align-items-center gap-3">
-            <button type="button" onClick={() => navigate(-1)} className="btn-ghost border-0 shadow-sm" style={{ width: 40, height: 40, borderRadius: 10, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+            <button type="button" onClick={() => { dispatch(clearCurrentPlan()); navigate(-1); }} className="btn-ghost border-0 shadow-sm" style={{ width: 40, height: 40, borderRadius: 10, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
               <i className="bi bi-arrow-left fs-5" />
             </button>
             <div>
@@ -2043,12 +2218,19 @@ export default function EditPrintingPlan() {
           <div className="col-xl-12 col-lg-12">
             <div className="dash-card border-0 shadow-sm p-4 printing-plan-form-card">
               {error && <div className="alert alert-danger">{error}</div>}
+              {resolverError && <div className="alert alert-danger" role="alert">{resolverError}</div>}
 
               <form onSubmit={handleSubmit} className="printing-plan-form">
                 <div className="mb-4 pb-4 border-bottom">
                   <label className="form-label fw-bold small">Common Plan Date <span className="text-danger">*</span></label>
                   <input type="date" className="form-control shadow-none w-auto"
-                    value={planDate} onChange={(e) => setPlanDate(e.target.value)} required />
+                    value={planDate} onChange={(e) => {
+                      const nextDate = e.target.value;
+                      if (nextDate !== planDate) {
+                        setGroupChangedFields(current => [...new Set([...current, 'planDate'])]);
+                      }
+                      setPlanDate(nextDate);
+                    }} required />
                 </div>
 
                 <div className="bg-white border border-light-subtle rounded-3 p-4 mb-4 shadow-sm position-relative printing-plan-section">
@@ -2075,6 +2257,11 @@ export default function EditPrintingPlan() {
                         isClearable={false}
                         required
                       />
+                      {block.brandNotInMaster && (
+                        <div className="small text-danger mt-1">
+                          Brand not found: {block.brandName || block.items?.[0]?.displayBrandName || 'unknown'}
+                        </div>
+                      )}
                     </div>
                     {isShrenoCompany && (
                       <div className="col-12 mt-3 pt-3 border-top">
@@ -2108,7 +2295,47 @@ export default function EditPrintingPlan() {
                         </div>
                       </div>
                     )}
-                  </div><div className="d-flex align-items-center justify-content-between mb-3 mt-2">
+                  </div>
+
+                  {/* Colored Stock Input Section - shown to all users, read-only for those without permission */}
+                  {block.items.some(item => item.isExcelImported) && (
+                    <div className="alert alert-info mb-3 p-3">
+                      <h6 className="fw-bold mb-3">📦 Colored Bottle Stock {!canEditColoredStock && <small className="text-muted">(read-only)</small>}</h6>
+                      <div className="row g-2">
+                        {block.items.map((item, itemIndex) => {
+                          if (!item.isExcelImported || !item._id) return null;
+                          const isPlain = (item.coatingShade || '').trim().toUpperCase() === 'PLAIN';
+                          const isDisabled = !canEditColoredStock || isPlain;
+                          return (
+                            <div key={`colored-stock-${itemIndex}`} className="col-md-4">
+                              <label className="form-label small fw-semibold mb-1">
+                                {item.bottleName} ({item.coatingShade || 'NO SHADE'})
+                                {isPlain && <span className="text-muted"> (Plain - read-only)</span>}
+                              </label>
+                              <input
+                                type="number"
+                                min="0"
+                                step="1"
+                                className="form-control form-control-sm"
+                                placeholder="Enter total imported stock"
+                                value={item.importedStock !== '' && item.importedStock !== null && item.importedStock !== undefined ? item.importedStock : ''}
+                                onChange={event => updateColoredStockDraft(itemIndex, event.target.value)}
+                                onBlur={event => !isDisabled && handleColoredStockBlur(item, event.currentTarget.value)}
+                                readOnly={isDisabled}
+                                disabled={isDisabled}
+                                title={isPlain ? "Plain-shade rows cannot have their stock edited" : (canEditColoredStock ? "" : "You don't have permission to edit colored bottle stock")}
+                              />
+                              <small className="form-text text-muted d-block mt-1">
+                                Available: {Math.max(0, (Number(item.importedStock) || 0) - (Number(item.producedQty) || 0) - (Number(item.readyRejectionQty) || 0))}
+                              </small>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="d-flex align-items-center justify-content-between mb-3 mt-2">
                     <h6 className="fw-bold text-muted mb-0">PLAN ENTRIES</h6>
                   </div>
 
@@ -2217,26 +2444,27 @@ export default function EditPrintingPlan() {
 
                           const selectedSiblingVariants = block.items
                             .filter((r, i) => i !== itemIndex && (r.plainBottle || r.bottleName) === (item.plainBottle || item.bottleName))
-                            .map(r => r.printingToBeDone)
+                            .map(r => r.variantId?.[0])
                             .filter(Boolean);
 
                           const variantCandidates = Array.isArray(expandedVariants)
                             ? expandedVariants
                             : (variants || []).filter(v => matchingSpecIds.includes(v.bottleSpecId?._id || v.bottleSpecId));
-                          const seenVariantNames = new Set();
+                          const seenVariantIds = new Set();
                           const rowVariantOptions = variantCandidates
-                            .filter(v => v.variantName && !selectedSiblingVariants.some(name => name.trim().toUpperCase() === v.variantName.trim().toUpperCase()))
+                            .filter(v => v.variantName && !selectedSiblingVariants.includes(String(v._id)))
                             .reduce((options, variant) => {
-                              const nameKey = variant.variantName.trim().toUpperCase();
-                              if (seenVariantNames.has(nameKey)) return options;
-                              seenVariantNames.add(nameKey);
+                              const variantId = String(variant._id);
+                              if (seenVariantIds.has(variantId)) return options;
+                              seenVariantIds.add(variantId);
                               const groupOrder = Number(variant.bottleGroupOrder) || 0;
                               options.push({
-                                value: variant.variantName.trim(),
+                                value: variantId,
                                 label: variant.variantName.trim(),
                                 bottleName: String(variant.connectedBottleName || variant.bottleSpecId?.bottleName || '').trim(),
                                 isConnectedBottle: Array.isArray(expandedVariants) && groupOrder > 0,
-                                groupOrder
+                                groupOrder,
+                                variant
                               });
                               return options;
                             }, [])
@@ -2422,13 +2650,18 @@ export default function EditPrintingPlan() {
                                   <div className="flex-grow-1" style={{ minWidth: 0 }}>
                                     <Select
                                       isMulti
+                                      title={(item.variantMatchedBy === 'fuzzy' || item.variantMatchedByShade)
+                                        ? `Matched to ${item.matchedVariantName || item.printingToBeDone} (typed: ${item.importedVariantName || item.printingToBeDone})`
+                                        : undefined}
                                       options={rowVariantOptions}
-                                      value={item.printingToBeDone ? [{
-                                        value: item.printingToBeDone,
-                                        label: item.printingToBeDone,
-                                        ...rowVariantOptions.find(option => option.value === item.printingToBeDone)
-                                      }] : []}
-                                      onChange={(selected) => handleItemChange(itemIndex, 'printingToBeDone', selected ? selected.map(s => s.value) : [])}
+                                      value={item.variantId?.length
+                                        ? item.variantId.map(variantId => rowVariantOptions.find(option => option.value === String(variantId))).filter(Boolean)
+                                        : (item.printingToBeDone ? [{
+                                          value: `unresolved:${item._id || itemIndex}`,
+                                          label: item.printingToBeDone,
+                                          isUnresolved: true
+                                        }] : [])}
+                                      onChange={(selected) => handleItemChange(itemIndex, 'printingToBeDone', selected || [])}
                                       placeholder="Printing..."
                                       isClearable
                                       required={false}
@@ -2469,11 +2702,11 @@ export default function EditPrintingPlan() {
                                 {connectedVariantErrors[variantSelectionKey] && (
                                   <div className="small text-danger mt-1">{connectedVariantErrors[variantSelectionKey]}</div>
                                 )}
-                                {(item.variantNotInMaster || item.variantLinkedToDifferentBottle) && item.printingToBeDone && (
+                                {(item.variantNotInMaster || item.variantLinkedToDifferentBottle || item.variantWrongCompanyOrBrand || item.variantAmbiguous) && item.printingToBeDone && (
                                   <div className="small text-warning fw-semibold mt-1">
-                                    <span title={item.variantLinkedToDifferentBottle ? "Variant is in the master but not linked to this bottle" : "Not in master"}>
+                                    <span title={item.variantWrongCompanyOrBrand ? "Variant belongs to another company or brand" : item.variantReason || (item.variantLinkedToDifferentBottle ? "Variant is in the master but not linked to this bottle" : item.variantAmbiguous ? "Variant name matches multiple master variants" : "Not in master")}>
                                       {item.printingToBeDone} <span className="text-danger fw-bold">*</span>
-                                    </span> - {item.variantLinkedToDifferentBottle ? "not linked to this bottle" : "not in master"}
+                                    </span> - {item.variantWrongCompanyOrBrand ? "wrong company or brand" : item.variantLinkedToDifferentBottle ? "not linked to this bottle" : item.variantAmbiguous ? "ambiguous master match" : "not in master"}
                                   </div>
                                 )}
                                 {item.bottleName && rowVariantOptions.length === 0 && (
@@ -2539,9 +2772,8 @@ export default function EditPrintingPlan() {
                               {renderStockGroupCell && (
                               <td
                                 rowSpan={stockRowSpan}
-                                className={`align-middle ${item.isExceedingStock && (item.coatingShade || '').trim().toUpperCase() === 'PLAIN' ? 'bg-warning text-dark' : ''}`}
-                                style={{ backgroundColor: stockRowSpan > 1 && !item.isExceedingStock ? '#f8f9fa' : undefined }}
-                                title={item.plainStockWarning?.tooltip || ''}
+                                className="align-middle"
+                                style={{ backgroundColor: stockRowSpan > 1 ? '#f8f9fa' : undefined }}
                               >
                                 {(() => {
                                   const isPlain = (item.coatingShade || '').trim().toUpperCase() === 'PLAIN';
@@ -2552,7 +2784,7 @@ export default function EditPrintingPlan() {
                                   if (isPlain && item?.lines && item.lines.length > 0) {
                                     const activePrintLineKeys = getActivePrintingLineKeys(item, block.companyId);
                                     const checkedLines = item.lines.filter(l => activePrintLineKeys.includes(l.key));
-                                    displayStock = checkedLines.reduce((sum, l) => sum + (Number(l.available) || 0), 0);
+                                    displayStock = checkedLines.reduce((sum, l) => sum + getLineStockDisplay(l), 0);
                                   } else if (isPlain && item?.sources && item.sources.length > 0) {
                                     const selectedSources = (item.stockSources || (block.companyId ? [block.companyId] : [])).map(id => (id?._id || id)?.toString());
                                     const checkedSources = item.sources.filter(s => selectedSources.includes((s.companyId?._id || s.companyId)?.toString()));
@@ -2563,31 +2795,51 @@ export default function EditPrintingPlan() {
                                     displayStock = item.coatedStockAvailable !== undefined ? item.coatedStockAvailable : 0;
                                   }
                                   if (item.isExcelImported) {
-                                    const impVal = (item.importedStock !== '' && item.importedStock !== null && item.importedStock !== undefined)
-                                      ? item.importedStock
+                                    const importedValue = (item.importedStock !== '' && item.importedStock !== null && item.importedStock !== undefined)
+                                      ? Number(item.importedStock)
+                                      : 0;
+                                    const producedValue = Number(item.producedQty) || 0;
+                                    const rejectedValue = Number(item.readyRejectionQty) || 0;
+                                    const balanceValue = Math.max(0, importedValue - producedValue - rejectedValue);
+                                    if (!isPlain && canEditColoredStock && item._id) {
+                                      const editedStock = item.importedStock !== '' && item.importedStock !== null && item.importedStock !== undefined
+                                        ? Math.max(0, Number(item.importedStock) - producedValue - rejectedValue)
+                                        : displayStock;
+                                      return (
+                                        <input
+                                          type="number"
+                                          min="0"
+                                          step="1"
+                                          className="form-control form-control-sm shadow-none text-center"
+                                          value={editedStock}
+                                          onChange={event => updateColoredStockDraft(itemIndex, event.target.value, true)}
+                                          onBlur={event => handleColoredStockBlur(item, event.currentTarget.value, true)}
+                                          title="Edit total colored stock; available stock is reduced by printed and rejected quantities."
+                                        />
+                                      );
+                                    }
+                                    return <input type="number" className="form-control form-control-sm shadow-none text-center" value={balanceValue} readOnly />;
+                                  }
+                                  if (!isPlain && canEditColoredStock && item._id) {
+                                    const producedValue = Number(item.producedQty) || 0;
+                                    const rejectedValue = Number(item.readyRejectionQty) || 0;
+                                    const editedStock = item.importedStock !== '' && item.importedStock !== null && item.importedStock !== undefined
+                                      ? Math.max(0, Number(item.importedStock) - producedValue - rejectedValue)
                                       : displayStock;
                                     return (
                                       <input
                                         type="number"
-                                        className={`form-control form-control-sm shadow-none text-center ${item.isExceedingStock ? 'bg-warning text-dark fw-bold' : ''}`}
-                                        value={impVal}
-                                        onChange={(e) => {
-                                          const val = e.target.value;
-                                          const numVal = val === '' ? '' : Number(val);
-                                          const updated = [...companyBlocks];
-                                          const target = updated[blockIndex].items[itemIndex];
-                                          target.importedStock = numVal;
-                                          if (numVal !== '' && Number.isFinite(numVal) && numVal > 0) {
-                                            target.plainBottleStock = numVal;
-                                            target.coatedStockAvailable = numVal;
-                                          }
-                                          setCompanyBlocks(updated);
-                                        }}
-                                        title={item.plainStockWarning?.tooltip || 'Imported Stock (editable)'}
+                                        min="0"
+                                        step="1"
+                                        className="form-control form-control-sm shadow-none text-center"
+                                        value={editedStock}
+                                        onChange={event => updateColoredStockDraft(itemIndex, event.target.value, true)}
+                                        onBlur={event => handleColoredStockBlur(item, event.currentTarget.value, true)}
+                                        title="Edit total colored stock; available stock is reduced by printed and rejected quantities."
                                       />
                                     );
                                   }
-                                  return <input type="number" className={`form-control form-control-sm shadow-none text-center ${item.isExceedingStock ? 'bg-warning text-dark fw-bold' : ''}`} value={displayStock} readOnly title={item.plainStockWarning?.tooltip || ''} />;
+                                  return <input type="number" className="form-control form-control-sm shadow-none text-center" value={displayStock} readOnly />;
                                 })()}
                                 {((item.coatingShade || '').trim().toUpperCase() === 'PLAIN' || (item.lines && item.lines.length >= 2)) && (() => {
                                   const hasBottle = Boolean(item.bottleName);
@@ -2683,7 +2935,7 @@ export default function EditPrintingPlan() {
                                                               onChange={(e) => handleTogglePrintingLine(itemIndex, line.key, e.target.checked)}
                                                             />
                                                             <label className="form-check-label small" htmlFor={`edit_print_line_${itemIndex}_${line.key}`}>
-                                                              {line.label}: <b>{line.available}</b>
+                                                              {line.label}: <b>{getLineStockDisplay(line)}</b>
                                                             </label>
                                                           </div>
                                                         );
@@ -2723,16 +2975,15 @@ export default function EditPrintingPlan() {
                               </td>
                               )}
                               <td>
-                                <input type="number" className={`form-control form-control-sm shadow-none text-center ${item.isExceedingStock && (item.coatingShade || '').trim().toUpperCase() === 'PLAIN' ? 'bg-warning' : ''}`} value={item.orderQty} onChange={(e) => handleItemChange(itemIndex, 'orderQty', e.target.value)} min="1" required />
+                                <input type="number" className="form-control form-control-sm shadow-none text-center" value={item.orderQty} onChange={(e) => handleItemChange(itemIndex, 'orderQty', e.target.value)} min="1" required />
                               </td>
                               <td>
                                 <input
                                   type="number"
-                                  className={`form-control form-control-sm shadow-none text-center ${item.isExceedingStock ? 'bg-warning bg-opacity-25 border-warning text-dark fw-bold' : ''}`}
+                                  className="form-control form-control-sm shadow-none text-center"
                                   value={item.producedQty}
                                   onChange={(e) => handleItemChange(itemIndex, 'producedQty', e.target.value)}
                                   min="0"
-                                  title={item.isExceedingStock ? 'Total Ready (Printed) Qty exceeds Plain Stock' : ''}
                                 />
                                 {(item.coatingShade || '').trim().toUpperCase() === 'PLAIN' && (() => {
                                       const activeKeys = getActivePrintingLineKeys(item, block.companyId);
@@ -2791,10 +3042,6 @@ export default function EditPrintingPlan() {
                                           errorMsg = `Cannot reduce ${line.label} below carried quantity of ${carriedPartQty}`;
                                         }
 
-                                        const netPartQty = Math.max(0, partQty - carriedPartQty);
-                                        if (netPartQty > line.available && !errorMsg) {
-                                          errorMsg = `Only ${line.available} bottles available for ${line.label}`;
-                                        }
                                       }
                                       const isUneditedImport = (Boolean(item.importedFromId) || Number(item.carriedProducedQty || item.carriedFromProducedQty || 0) > 0) && !item.isEditedAfterImport;
                                       if (!errorMsg && allocSum !== reqQty && !isUneditedImport) {
@@ -2852,11 +3099,6 @@ export default function EditPrintingPlan() {
                                         </div>
                                       );
                                     })()}
-                                {item.isExceedingStock && (
-                                  <div className="text-warning fw-bold text-center" style={{ fontSize: '0.65rem' }}>
-                                    <i className="bi bi-exclamation-triangle-fill me-1"></i>Exceeds Stock
-                                  </div>
-                                )}
                               </td>
                               <td>
                                 <input type="number" className={`form-control form-control-sm shadow-none text-center fw-bold ${Number(item.balanceToMake) > 0 ? 'text-danger' : 'text-success'}`} value={Number(item.balanceToMake ?? 0)} readOnly />
@@ -3049,7 +3291,6 @@ export default function EditPrintingPlan() {
                         </tbody>
                         <tfoot className="table-light fw-bold">
                           {(() => {
-                            const totalStock = Number(block.stockPoolTotal) || 0;
                             const totalOrderQty = block.items.reduce((sum, item) => sum + (parseFloat(item.orderQty) || 0), 0);
                             const totalNoOfBoxes = block.items.reduce((sum, item) => sum + (parseFloat(item.noOfBoxes) || 0), 0);
                             const totalReadyBoxes = block.readyBoxesFooterTotal === undefined ? 0 : block.readyBoxesFooterTotal;
@@ -3073,7 +3314,7 @@ export default function EditPrintingPlan() {
                                 <td></td>
                                 <td></td>
                                 <td></td>
-                                <td className="text-center">{totalStock}</td>
+                                <td className="text-center">{totalDisplayedStock}</td>
                                 <td className="text-center">{totalOrderQty}</td>
                                 <td></td>
                                 <td></td>
@@ -3105,7 +3346,7 @@ export default function EditPrintingPlan() {
                   <button type="submit" className="btn-accent px-5 py-3 flex-grow-1" disabled={loading}>
                     <i className="bi bi-check2-circle me-2" /> {loading ? 'Saving...' : 'Save All Plans'}
                   </button>
-                  <button type="button" onClick={() => navigate('/printing-plan')} className="btn-ghost px-5 py-3 text-decoration-none text-center">
+                  <button type="button" onClick={() => { dispatch(clearCurrentPlan()); navigate('/printing-plan'); }} className="btn-ghost px-5 py-3 text-decoration-none text-center">
                     Cancel
                   </button>
                 </div>

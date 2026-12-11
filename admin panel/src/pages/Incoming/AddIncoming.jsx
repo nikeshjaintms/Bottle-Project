@@ -154,6 +154,7 @@ export default function AddIncoming() {
     deliveryNumber: '',
     vehicleNo: '',
     billToId: '',
+    remark: '',
     poDate: '',
     poNo: '',
     poOrderQty: ''
@@ -911,6 +912,7 @@ export default function AddIncoming() {
     payload.append('deliveryNumber', formData.deliveryNumber);
     payload.append('vehicleNo', String(formData.vehicleNo || '').trim().toUpperCase());
     payload.append('billToId', formData.billToId);
+    payload.append('remark', formData.remark || '');
     
     // Conditionally append PO fields if shown and present
     if (showPoFields) {
@@ -1546,6 +1548,19 @@ export default function AddIncoming() {
                 </div>
               </div>
             </div>
+          </div>
+
+          <div className="col-md-6 mb-4">
+            <label className="form-label fw-bold small">Remark <span className="text-muted fw-normal">(Optional)</span></label>
+            <textarea
+              className="form-control form-control-sm shadow-none"
+              name="remark"
+              value={formData.remark}
+              onChange={handleInputChange}
+              rows={2}
+              placeholder="Enter remark"
+              style={{ borderRadius: 10 }}
+            />
           </div>
 
           <div className="d-flex align-items-center justify-content-between mb-3 border-bottom pb-2 mt-4">

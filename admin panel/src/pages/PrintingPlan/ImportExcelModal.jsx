@@ -5,6 +5,54 @@ import Swal from 'sweetalert2';
 import { useSelector } from 'react-redux';
 import { usePrintingPlanLanguage, PRINTING_PLAN_LABELS } from '../../hooks/usePrintingPlanLanguage';
 import { buildContiguousGroups, buildMultipleContiguousGroups } from '../../utils/tableGrouping';
+import { formatBalanceToMake } from '../../utils/formatBalanceToMake';
+
+const escapeHtml = value => String(value ?? '').replace(/[&<>"']/g, character => ({
+  '&': '&amp;',
+  '<': '&lt;',
+  '>': '&gt;',
+  '"': '&quot;',
+  "'": '&#39;'
+}[character]));
+
+const getUnresolvedReasonLabel = reason => ({
+  ambiguous: 'Multiple equally close master variants',
+  different_bottle: 'Master variant is not linked to this bottle',
+  wrong_company_or_brand: 'Master variant belongs to another company or brand',
+  not_in_master: 'No eligible master variant found'
+}[reason] || reason || 'No eligible master variant found');
+
+const showImportResult = (response, dateSuffix = '') => {
+  const message = `${response.data?.message || 'Printing plan import completed.'}${dateSuffix}`;
+  const unresolvedVariants = Array.isArray(response.data?.data?.unresolvedVariants)
+    ? response.data.data.unresolvedVariants
+    : [];
+  if (unresolvedVariants.length === 0) {
+    return Swal.fire('Import Completed', message, 'success');
+  }
+
+  const unresolvedRows = unresolvedVariants.map(row => {
+    const location = [row.date, row.rowNumber ? `row ${row.rowNumber}` : ''].filter(Boolean).join(' ');
+    const details = [
+      row.companyName,
+      row.brandName,
+      row.bottleName,
+      row.coatingShade ? `Shade: ${row.coatingShade}` : ''
+    ].filter(Boolean).join(' / ');
+    return `<li><strong>${escapeHtml(location)}: ${escapeHtml(row.typedVariantName || '(blank variant)')}</strong>
+      <div>${escapeHtml(getUnresolvedReasonLabel(row.reason))}</div>
+      <small>${escapeHtml(details)}</small></li>`;
+  }).join('');
+
+  return Swal.fire({
+    title: 'Import completed with unresolved variants',
+    html: `<div style="text-align:left"><p>${escapeHtml(message)}</p>
+      <p>${unresolvedVariants.length} row(s) were imported without a variant ID:</p>
+      <ul style="max-height:45vh;overflow-y:auto;padding-left:1.5rem">${unresolvedRows}</ul></div>`,
+    icon: 'warning',
+    width: '48rem'
+  });
+};
 
 export default function ImportExcelModal({ show, onClose, onImportComplete }) {
   const { companies } = useSelector((state) => state.companies);
@@ -74,7 +122,7 @@ export default function ImportExcelModal({ show, onClose, onImportComplete }) {
       try {
         const res = await API.post('/printing-plan/commit-import', { datesToImport });
         if (res.data.success) {
-          Swal.fire('Import Completed', `${res.data.message} Date: ${dateData.date}.`, 'success');
+          await showImportResult(res, ` Date: ${dateData.date}.`);
           onImportComplete();
           handleReset();
           onClose();
@@ -114,7 +162,7 @@ export default function ImportExcelModal({ show, onClose, onImportComplete }) {
       try {
         const res = await API.post('/printing-plan/commit-import', { datesToImport });
         if (res.data.success) {
-          Swal.fire('Import Completed', res.data.message, 'success');
+          await showImportResult(res);
           onImportComplete();
           handleReset();
           onClose();
@@ -311,6 +359,7 @@ export default function ImportExcelModal({ show, onClose, onImportComplete }) {
                   !r.isValid ? 'table-danger' : '',
                   isFirstInBottleBlock && i !== 0 ? 'border-top border-2 border-secondary' : ''
                 ].filter(Boolean).join(' ');
+                const balanceDisplay = formatBalanceToMake(r.balanceToMake);
 
                 return (
                   <tr key={i} className={rowClasses}>
@@ -329,7 +378,7 @@ export default function ImportExcelModal({ show, onClose, onImportComplete }) {
                     {renderGroupedTd('_cStock', r.plainBottleStock !== null && r.plainBottleStock !== undefined && r.plainBottleStock !== '' ? r.plainBottleStock : '')}
 
                     <td className="text-primary fw-bold align-middle">{r.orderQty ?? '-'}</td>
-                    <td className="align-middle">{r.balanceToMake ?? '-'}</td>
+                    <td className={`align-middle fw-bold ${balanceDisplay.className}`}>{balanceDisplay.value}</td>
                     {renderGroupedTd('_cBoxQty', r.boxQty ?? '-')}
                     <td className="align-middle">{r.noOfBoxes ?? '-'}</td>
                     <td className="text-success fw-bold align-middle">{r.producedQty ?? '-'}</td>

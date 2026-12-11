@@ -8,20 +8,34 @@ import { V_URL } from '../../../Baseurl.js';
 
 export default function Variants() {
   const dispatch = useDispatch();
-  const { variants, loading, page, totalPages, total, searchTerm } = useSelector((state) => state.variants);
+  const { variants, loading, isFetching, page, totalPages, total, searchTerm } = useSelector((state) => state.variants);
   const search = searchTerm || '';
+  const [localSearch, setLocalSearch] = useState(search);
   const [searchParams, setSearchParams] = useSearchParams();
   const urlPage = searchParams.get("page") || '';
   const currentPage = Number(urlPage) || page || 1;
   const [itemsPerPage, setItemsPerPage] = useState(10);
 
   useEffect(() => {
+    setLocalSearch(search);
+  }, [search]);
+
+  useEffect(() => {
+    if (localSearch === search) return;
+    const timer = setTimeout(() => {
+      dispatch(setSearchTerm(localSearch));
+      setSearchParams({ page: 1 });
+    }, 350);
+    return () => clearTimeout(timer);
+  }, [localSearch, search, dispatch, setSearchParams]);
+
+  useEffect(() => {
     dispatch(fetchVariants({
-      page: urlPage,
+      page: currentPage,
       limit: itemsPerPage,
       search,
     }));
-  }, [dispatch, urlPage, itemsPerPage, search]);
+  }, [dispatch, currentPage, itemsPerPage, search]);
 
   const handleDelete = (id, name) => {
     Swal.fire({
@@ -82,8 +96,8 @@ export default function Variants() {
               type="text"
               className="form-control form-control-sm border-light-subtle bg-light ps-5 py-2 shadow-none"
               placeholder="Search variants..."
-              value={search}
-              onChange={e => { dispatch(setSearchTerm(e.target.value)); setSearchParams({ page: 1 }); }}
+              value={localSearch}
+              onChange={e => setLocalSearch(e.target.value)}
               style={{ borderRadius: 10, fontSize: 13 }}
             />
           </div>
@@ -98,6 +112,7 @@ export default function Variants() {
                   <img
                     src={`${V_URL}${v.image}`}
                     alt={v.variantName}
+                    loading="lazy"
                     className="companies-mobile-avatar"
                     style={{ objectFit: 'cover', borderRadius: 10 }}
                   />

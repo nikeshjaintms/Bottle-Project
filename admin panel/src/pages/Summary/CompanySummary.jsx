@@ -9,6 +9,8 @@ import { useSummaryLanguage } from '../../hooks/useSummaryLanguage';
 import { compareBottleNames } from '../../utils/printingPlanSort';
 import { formatBottleDisplayName } from '../../utils/bottleNameFormatter';
 import ShayonaUseBox from './ShayonaUseBox';
+import SummaryStockEntryBox from './SummaryStockEntryBox';
+import ConnectedPlainStockBox from './ConnectedPlainStockBox';
 
 const sortOldStockFirst = (items) => {
   if (!Array.isArray(items) || items.length === 0) return items || [];
@@ -36,11 +38,15 @@ export default function CompanySummary({ stockPosition = {} }) {
   
   // Stock Position state - per bottle
   const [localStockPosition, setLocalStockPosition] = useState({});
+  const [connectedGroupBottles, setConnectedGroupBottles] = useState([]);
+  const [connectedTargetBottleId, setConnectedTargetBottleId] = useState('');
   const [editingCell, setEditingCell] = useState(null);
   const [editValue, setEditValue] = useState('');
   const [savingCell, setSavingCell] = useState(null);
   const [stockPositionLoading, setStockPositionLoading] = useState(false);
   const [stockPosAsOfDate, setStockPosAsOfDate] = useState(null);
+  const stockPositionRequestRef = useRef(0);
+  const liveStockRequestRef = useRef(0);
 
   // Stock position row definitions (static, never changes)
   const STOCK_POSITION_KEYS = [
@@ -67,6 +73,25 @@ export default function CompanySummary({ stockPosition = {} }) {
   // Bottles state
   const [bottles, setBottles] = useState([]);
   const [selectedBottleId, setSelectedBottleId] = useState('');
+  const stockBottleId = connectedTargetBottleId || selectedBottleId;
+
+  useEffect(() => {
+    if (!companyId || !selectedBottleId || !String(selectedBottleId).startsWith('conn_')) {
+      setConnectedGroupBottles([]);
+      setConnectedTargetBottleId('');
+      return;
+    }
+    api.get('/summary-stock-entry/connected-group-info', { params: { companyId, bottleId: selectedBottleId } })
+      .then((res) => {
+        const bottles = res.data?.data?.bottles || [];
+        setConnectedGroupBottles(bottles);
+        if (bottles.length > 0) setConnectedTargetBottleId(bottles[0]._id);
+      })
+      .catch(() => {
+        setConnectedGroupBottles([]);
+        setConnectedTargetBottleId('');
+      });
+  }, [companyId, selectedBottleId]);
   const [hasInitializedBottle, setHasInitializedBottle] = useState(false);
 
   // Filter states
@@ -151,7 +176,7 @@ export default function CompanySummary({ stockPosition = {} }) {
     }
   }, []); // Empty dependency - run only on mount
 
-  // Fetch bottle-specific stock positions when bottle is selected
+  // Connected bottles share one pooled stock position; function entries use stockBottleId.
   useEffect(() => {
     // Only fetch when bottle selection actually changes
     if (!selectedBottleId || selectedBottleId === 'all') {
@@ -161,24 +186,25 @@ export default function CompanySummary({ stockPosition = {} }) {
       return;
     }
 
+    const requestId = ++stockPositionRequestRef.current;
     let isMounted = true;
     const fetchStockPositions = async () => {
       setStockPositionLoading(true);
       try {
         const res = await api.get(`/summary/company/${companyId}/bottle/${selectedBottleId}/stock-positions`, {
-          params: { financialYear: financialYear || undefined }
+          params: { financialYear: financialYear || undefined, toDate: toDate || undefined }
         });
-        if (isMounted) {
+        if (isMounted && requestId === stockPositionRequestRef.current) {
           setLocalStockPosition(res.data?.data?.stock_positions || {});
           setStockPosAsOfDate(res.data?.data?.asOfDate || null);
         }
       } catch (err) {
         console.error('Failed to load bottle stock positions:', err);
-        if (isMounted) {
+        if (isMounted && requestId === stockPositionRequestRef.current) {
           setLocalStockPosition({});
         }
       } finally {
-        if (isMounted) {
+        if (isMounted && requestId === stockPositionRequestRef.current) {
           setStockPositionLoading(false);
         }
       }
@@ -186,7 +212,42 @@ export default function CompanySummary({ stockPosition = {} }) {
 
     fetchStockPositions();
     return () => { isMounted = false; };
-  }, [companyId, selectedBottleId, financialYear]);
+  }, [companyId, selectedBottleId, financialYear, toDate]);
+
+  const refreshStockViews = useCallback(async () => {
+    if (!companyId || !selectedBottleId || selectedBottleId === 'all') return;
+
+    const positionRequestId = ++stockPositionRequestRef.current;
+    const liveRequestId = ++liveStockRequestRef.current;
+    try {
+      const [positionsRes, liveStockRes] = await Promise.all([
+        api.get(`/summary/company/${companyId}/bottle/${selectedBottleId}/stock-positions`, {
+          params: { financialYear: financialYear || undefined, toDate: toDate || undefined },
+        }),
+        api.get('/summary/live-stock', {
+          params: { companyId, bottleId: selectedBottleId, toDate: toDate || undefined },
+        }),
+      ]);
+
+      if (positionRequestId !== stockPositionRequestRef.current) return;
+      setLocalStockPosition(positionsRes.data?.data?.stock_positions || {});
+      setStockPosAsOfDate(positionsRes.data?.data?.asOfDate || null);
+
+      if (liveRequestId === liveStockRequestRef.current && liveStockRes.data?.success && liveStockRes.data?.data) {
+        setLiveStockTotals({
+          isConnection: Boolean(liveStockRes.data.data.isConnection),
+          connectionName: liveStockRes.data.data.connectionName || '',
+          bottles: Array.isArray(liveStockRes.data.data.bottles) ? liveStockRes.data.data.bottles : [],
+          totalAvailable: Number(liveStockRes.data.data.totalAvailable) || 0,
+          availableBoxes: Number(liveStockRes.data.data.availableBoxes) || 0,
+        });
+      } else if (liveRequestId === liveStockRequestRef.current) {
+        setLiveStockTotals(null);
+      }
+    } catch (err) {
+      console.error('Failed to refresh stock views:', err);
+    }
+  }, [companyId, selectedBottleId, financialYear, toDate]);
 
   const saveStockPosition = async (key, value) => {
     if (!selectedBottleId || selectedBottleId === 'all') {
@@ -753,6 +814,7 @@ export default function CompanySummary({ stockPosition = {} }) {
   useEffect(() => {
     if (!selectedBottleId || selectedBottleId === 'all') return;
 
+    const requestId = ++liveStockRequestRef.current;
     let isMounted = true;
     const fetchLiveStock = async () => {
       setLiveStockLoading(true);
@@ -765,7 +827,7 @@ export default function CompanySummary({ stockPosition = {} }) {
             toDate: toDate || undefined
           }
         });
-        if (isMounted) {
+        if (isMounted && requestId === liveStockRequestRef.current) {
           if (res.data?.success && res.data?.data) {
             const totalAvailable = Number(res.data.data.totalAvailable) || 0;
             const availableBoxes = Number(res.data.data.availableBoxes) || 0;
@@ -780,13 +842,13 @@ export default function CompanySummary({ stockPosition = {} }) {
             setLiveStockTotals(null);
           }
         }
-      } catch (err) {
+      } catch {
         // Silently fail if live stock is unavailable - this is not critical
-        if (isMounted) {
+        if (isMounted && requestId === liveStockRequestRef.current) {
           setLiveStockTotals(null);
         }
       } finally {
-        if (isMounted) setLiveStockLoading(false);
+        if (isMounted && requestId === liveStockRequestRef.current) setLiveStockLoading(false);
       }
     };
 
@@ -1379,6 +1441,7 @@ export default function CompanySummary({ stockPosition = {} }) {
                       )}
                       <th className="fw-bold">{labels.incDate}</th>
                       <th className="fw-bold">{labels.incChallanNo}</th>
+                      <th className="fw-bold">Remark</th>
                       <th className="num-col fw-bold">{labels.incBox}</th>
                       <th className="num-col fw-bold">{labels.incQty}</th>
                       <th className="num-col fw-bold">{labels.incTotal}</th>
@@ -1432,6 +1495,7 @@ export default function CompanySummary({ stockPosition = {} }) {
                         )}
                         <td>{(row.isOldStock || /^\s*old\s*stock\s*$/i.test(String(row.challanNo || row.deliveryNumber || ''))) ? '' : formatDate(row.date)}</td>
                         <td className="fw-bold text-dark">{row.challanNo}{row.isImported && <span className="badge bg-secondary-subtle text-secondary border ms-1" style={{ fontSize: 10 }}>Imported</span>}</td>
+                        <td className="text-truncate" style={{ maxWidth: 150 }} title={row.remark || ''}>{row.remark || '-'}</td>
                         <td className="num-col">{formatNum(row.box)}</td>
                         <td className="num-col text-muted">{formatNum(row.qty)}</td>
                         <td className="num-col bold-num text-success">
@@ -1443,14 +1507,14 @@ export default function CompanySummary({ stockPosition = {} }) {
                     })()}
                     {incomingLoading && (
                       <tr>
-                        <td colSpan={(isShreno || isPgpCompany) ? 10 : 7} className="py-3 text-center">
+                        <td colSpan={(isShreno || isPgpCompany) ? 11 : 8} className="py-3 text-center">
                           <div className="spinner-border spinner-border-sm text-success" />
                         </td>
                       </tr>
                     )}
                     {incomingError && (
                       <tr>
-                        <td colSpan={isShreno ? 10 : 7} className="py-2 text-center">
+                        <td colSpan={(isShreno || isPgpCompany) ? 11 : 8} className="py-2 text-center">
                           <button
                             className="btn btn-sm btn-link text-danger"
                             onClick={() => retryLoad('incoming')}
@@ -1462,7 +1526,7 @@ export default function CompanySummary({ stockPosition = {} }) {
                     )}
                     {!incomingLoading && incomingItems.length === 0 && !incomingError && (
                       <tr>
-                        <td colSpan={isShreno ? 10 : 7} className="py-3 text-center text-muted small">
+                        <td colSpan={(isShreno || isPgpCompany) ? 11 : 8} className="py-3 text-center text-muted small">
                           {labels.noRecords}
                         </td>
                       </tr>
@@ -1471,7 +1535,7 @@ export default function CompanySummary({ stockPosition = {} }) {
                   {incomingItems.length > 0 && (
                     <tfoot>
                       <tr>
-                        <td colSpan={(isShreno || isPgpCompany) ? 7 : 4}>TOTAL</td>
+                        <td colSpan={(isShreno || isPgpCompany) ? 8 : 5}>TOTAL</td>
                         <td className="num-col bold-num">
                           {formatNum(incomingTotals?.totalBoxes || 0)}
                         </td>
@@ -1788,33 +1852,67 @@ export default function CompanySummary({ stockPosition = {} }) {
               )}
             </section>
           )}
+          {selectedBottleId && selectedBottleId !== 'all' && connectedGroupBottles.length > 0 && (
+            <div
+              className="mt-3 mb-2 px-2 py-1 rounded-2 border bg-white shadow-sm"
+              style={{ maxWidth: '520px' }}
+            >
+              <label className="form-label form-label-sm fw-semibold text-secondary mb-0">
+                Bottle (Connected Group)
+              </label>
+              <select
+                className="form-select form-select-sm"
+                value={connectedTargetBottleId}
+                onChange={(e) => setConnectedTargetBottleId(e.target.value)}
+              >
+                {connectedGroupBottles.map((b) => (
+                  <option key={b._id} value={b._id}>
+                    {b.plainBottleName || b.bottleName}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
           {selectedBottleId && selectedBottleId !== 'all' && (
             <ShayonaUseBox
               companyId={companyId}
               companyName={company?.name || ''}
-              bottleId={selectedBottleId}
-              onChanged={() => {
-                api.get(`/summary/company/${companyId}/bottle/${selectedBottleId}/stock-positions`)
-                  .then((res) => {
-                    setLocalStockPosition(res.data?.data?.stock_positions || {});
-                    setStockPosAsOfDate(res.data?.data?.asOfDate || null);
-                  })
-                  .catch(() => {});
-                api.get('/summary/live-stock', {
-                  params: { companyId, bottleId: selectedBottleId, toDate: toDate || undefined }
-                }).then((res) => {
-                  if (res.data?.success && res.data?.data) {
-                    setLiveStockTotals({
-                      isConnection: Boolean(res.data.data.isConnection),
-                      connectionName: res.data.data.connectionName || '',
-                      bottles: Array.isArray(res.data.data.bottles) ? res.data.data.bottles : [],
-                      totalAvailable: Number(res.data.data.totalAvailable) || 0,
-                      availableBoxes: Number(res.data.data.availableBoxes) || 0,
-                    });
-                  }
-                }).catch(() => {});
-              }}
+              bottleId={stockBottleId}
+              financialYear={financialYear}
+              onChanged={refreshStockViews}
             />
+          )}
+          {selectedBottleId && selectedBottleId !== 'all' && (
+            <>
+              <SummaryStockEntryBox
+                type="plain_stock"
+                companyId={companyId}
+                bottleId={stockBottleId}
+                financialYear={financialYear}
+                onChanged={refreshStockViews}
+              />
+              <SummaryStockEntryBox
+                type="plain_rejection"
+                companyId={companyId}
+                bottleId={stockBottleId}
+                financialYear={financialYear}
+                onChanged={refreshStockViews}
+              />
+              <SummaryStockEntryBox
+                type="process_rejection"
+                companyId={companyId}
+                bottleId={stockBottleId}
+                financialYear={financialYear}
+                onChanged={refreshStockViews}
+              />
+              <ConnectedPlainStockBox
+                companyId={companyId}
+                bottleId={selectedBottleId}
+                companyName={company?.name}
+                financialYear={financialYear}
+                onChanged={refreshStockViews}
+              />
+            </>
           )}
         </div>
       )}

@@ -15,9 +15,16 @@ export default function CreateRole() {
 
   const [roleName, setRoleName] = useState('');
   const [selectedPermissions, setSelectedPermissions] = useState([]);
+  const [permSearch, setPermSearch] = useState('');
 
   useEffect(() => {
-    dispatch(fetchPermissions());
+    const timer = setTimeout(() => {
+      dispatch(fetchPermissions(permSearch));
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [dispatch, permSearch]);
+
+  useEffect(() => {
     if (id) {
       // If roles aren't loaded, fetch them first
       if (roles.length === 0) {
@@ -149,6 +156,7 @@ export default function CreateRole() {
     if (subject === 'bottlespecdetail') subject = 'bottlespec';
     if (subject === 'productiondetail') subject = 'production';
     if (subject === 'coatingproductiondetail') subject = 'coatingproduction';
+    if (subject === 'printingplan-colored-stock') subject = 'printingplan';
     if (p.name === 'production-date-validation') subject = 'production';
     if (p.name === 'coating-production-date-validation') subject = 'coatingproduction';
     if (p.name === 'production-record-unlock') subject = 'production';
@@ -185,6 +193,15 @@ export default function CreateRole() {
         <div className="min-w-0">
           <h1 className="page-title mb-0">{id ? 'Edit Role' : 'Create Role'}</h1>
           <p className="page-subtitle mb-0">Assign permissions to this role</p>
+          <div className="mt-3 mb-2" style={{ maxWidth: '360px' }}>
+            <input
+              type="text"
+              className="form-control form-control-sm"
+              placeholder="Search permissions (e.g. colored-stock, printingplan)..."
+              value={permSearch}
+              onChange={(e) => setPermSearch(e.target.value)}
+            />
+          </div>
         </div>
       </div>
 

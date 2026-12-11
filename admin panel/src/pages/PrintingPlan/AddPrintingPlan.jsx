@@ -135,7 +135,7 @@ const getLivePrintingSourceAvailability = (stockData, rows, sourceId, bottleName
   const bottleKey = canonicalBottle(bottleName);
   const allocated = (rows || []).reduce((total, row) => {
     if (row === excludeItem || (row.coatingShade || '').trim().toUpperCase() !== 'PLAIN' ||
-        canonicalBottle(row.plainBottle || row.bottleName) !== bottleKey) return total;
+      canonicalBottle(row.plainBottle || row.bottleName) !== bottleKey) return total;
 
     const compAllocs = (row.stockAllocation || []).filter(item =>
       (item.companyId?._id || item.companyId)?.toString() === sourceIdString
@@ -340,8 +340,10 @@ export default function AddPrintingPlan() {
   useEffect(() => {
     const targets = new Map();
     blocks.forEach(block => {
-      const companyId = (block.companyId?._id || block.companyId || '').toString();
-      const brandId = (block.brandId?._id || block.brandId || '').toString();
+      const rawCompanyId = block.companyId?._id || block.companyId?.value || block.companyId?.id || (typeof block.companyId === 'string' ? block.companyId : '');
+      const companyId = rawCompanyId ? String(rawCompanyId) : '';
+      const rawBrandId = block.brandId?._id || block.brandId?.value || block.brandId?.id || (typeof block.brandId === 'string' ? block.brandId : '');
+      const brandId = rawBrandId ? String(rawBrandId) : '';
       (block.items || []).forEach(item => {
         const bottleName = item.plainBottle || item.bottleName;
         if (!companyId || !bottleName) return;
@@ -986,7 +988,10 @@ export default function AddPrintingPlan() {
                     const stockVal = res.data.data.coatedStockAvailable;
                     targetItem.coatedStockAvailable = stockVal;
                     targetItem.plainBottleStock = stockVal;
-                    targetItem.producedQty = res.data.data.producedQty || 0;
+                    // CRITICAL FIX: Never assign producedQty from stats API for new unsaved rows
+                    // The API may return historical data, but new rows must always start with producedQty = 0
+                    // Only when explicitly loading an existing saved plan should producedQty be set from API
+                    // targetItem.producedQty stays as initialized to 0
                   }
                   return bArray;
                 });
@@ -1014,7 +1019,14 @@ export default function AddPrintingPlan() {
 
       const selectedVariant = (variants || []).find(v => {
         const vBottle = (v.bottleSpecId?.bottleName || '').trim().toUpperCase();
-        return v.variantName === firstVal && (vBottle === selectedPlainName || groupedNamesSet.has(vBottle));
+        const variantBrandId = (v.bottleSpecId?.brandId?._id || v.bottleSpecId?.brandId || '').toString();
+        const selectedBrandId = (newBlocks[blockIndex].brandId?._id || newBlocks[blockIndex].brandId || '').toString();
+        const isShrenoCompany = (companyOptions.find(o => o.value === newBlocks[blockIndex].companyId)?.label || '').toLowerCase().includes('shreno');
+        return v.variantName === firstVal && (
+          vBottle === selectedPlainName ||
+          groupedNamesSet.has(vBottle) ||
+          (isShrenoCompany && variantBrandId === selectedBrandId)
+        );
       });
 
       if (selectedVariant) {
@@ -1063,7 +1075,14 @@ export default function AddPrintingPlan() {
         }
         const matchingVariant = (variants || []).find(v =>
           v.variantName === currentRow.printingToBeDone &&
-          groupedNames.has((v.bottleSpecId?.bottleName || '').trim().toUpperCase())
+          (
+            groupedNames.has((v.bottleSpecId?.bottleName || '').trim().toUpperCase()) ||
+            (
+              (companyOptions.find(o => o.value === newBlocks[blockIndex].companyId)?.label || '').toLowerCase().includes('shreno') &&
+              (v.bottleSpecId?.brandId?._id || v.bottleSpecId?.brandId || '').toString() ===
+              (newBlocks[blockIndex].brandId?._id || newBlocks[blockIndex].brandId || '').toString()
+            )
+          )
         );
         if (matchingVariant) {
           variantStillValid = true;
@@ -1167,19 +1186,19 @@ export default function AddPrintingPlan() {
             : {})
         };
         setBlocks(currentBlocks => {
-            const nextBlocks = [...currentBlocks];
-            const nextBlock = { ...nextBlocks[blockIndex], items: [...nextBlocks[blockIndex].items] };
-            const existingItem = nextBlock.items[itemIndex] || {};
-            nextBlock.items[itemIndex] = {
-              ...existingItem,
-              ...computedFields,
-              ...(field === 'noOfBoxes' ? { noOfBoxes: existingItem.noOfBoxes ?? currentRow.noOfBoxes, orderQty: existingItem.orderQty ?? currentRow.orderQty } : {}),
-              ...(field === 'orderQty' ? { orderQty: existingItem.orderQty ?? currentRow.orderQty, noOfBoxes: existingItem.noOfBoxes ?? currentRow.noOfBoxes } : {})
-            };
-            nextBlock.stockPoolTotal = stockPoolTotal;
-            nextBlocks[blockIndex] = nextBlock;
-            return nextBlocks;
-          });
+          const nextBlocks = [...currentBlocks];
+          const nextBlock = { ...nextBlocks[blockIndex], items: [...nextBlocks[blockIndex].items] };
+          const existingItem = nextBlock.items[itemIndex] || {};
+          nextBlock.items[itemIndex] = {
+            ...existingItem,
+            ...computedFields,
+            ...(field === 'noOfBoxes' ? { noOfBoxes: existingItem.noOfBoxes ?? currentRow.noOfBoxes, orderQty: existingItem.orderQty ?? currentRow.orderQty } : {}),
+            ...(field === 'orderQty' ? { orderQty: existingItem.orderQty ?? currentRow.orderQty, noOfBoxes: existingItem.noOfBoxes ?? currentRow.noOfBoxes } : {})
+          };
+          nextBlock.stockPoolTotal = stockPoolTotal;
+          nextBlocks[blockIndex] = nextBlock;
+          return nextBlocks;
+        });
         refreshPlainStockWarnings(newBlocks).catch(error =>
           console.error('Failed to refresh Printing plain-stock warnings:', error)
         );
@@ -1303,11 +1322,11 @@ export default function AddPrintingPlan() {
     }
   };
 
-  
 
-    const getActivePrintingLineKeys = resolveActivePrintingLineKeys;
 
-    const handleTogglePrintingLine = async (blockIndex, itemIndex, lineKey, checked) => {
+  const getActivePrintingLineKeys = resolveActivePrintingLineKeys;
+
+  const handleTogglePrintingLine = async (blockIndex, itemIndex, lineKey, checked) => {
     const currentBlock = blocks[blockIndex];
     const currentItem = currentBlock?.items[itemIndex];
     if (!currentItem) return;
@@ -1603,7 +1622,7 @@ export default function AddPrintingPlan() {
               textColor: item.textColor || '',
               plainBottleStock: item.plainBottleStock || 0,
               stockSources: item.stockSources || (block.companyId ? [block.companyId] : []),
-              stockAllocation: item.stockAllocation || [], 
+              stockAllocation: item.stockAllocation || [],
               bottleSplits: item.bottleSplits || [],
               orderQty: item.orderQty,
               producedQty: item.producedQty || 0,
@@ -2076,9 +2095,29 @@ export default function AddPrintingPlan() {
                                 .map(r => r.printingToBeDone)
                                 .filter(Boolean);
 
-                              const variantCandidates = Array.isArray(expandedVariants)
+                              const linkedVariantCandidates = Array.isArray(expandedVariants)
                                 ? expandedVariants
                                 : (variants || []).filter(v => matchingSpecIds.includes(v.bottleSpecId?._id || v.bottleSpecId));
+                              const shrenoBrandSpecIds = new Set(
+                                isShrenoCompany
+                                  ? companySpecs
+                                    .filter(spec => (spec.brandId?._id || spec.brandId)?.toString() === block.brandId?.toString())
+                                    .map(spec => (spec._id?._id || spec._id)?.toString())
+                                  : []
+                              );
+                              const variantCandidates = [
+                                ...linkedVariantCandidates,
+                                ...(isShrenoCompany
+                                  ? (variants || []).filter(v =>
+                                    shrenoBrandSpecIds.has((v.bottleSpecId?._id || v.bottleSpecId || '').toString())
+                                  )
+                                  : [])
+                              ].filter((variant, index, candidates) =>
+                                candidates.findIndex(candidate =>
+                                  (candidate._id?._id || candidate._id || '').toString() ===
+                                  (variant._id?._id || variant._id || '').toString()
+                                ) === index
+                              );
                               const seenVariantNames = new Set();
                               const rowVariantOptions = variantCandidates
                                 .filter(v => v.variantName && !selectedSiblingVariants.some(name => name.trim().toUpperCase() === v.variantName.trim().toUpperCase()))
@@ -2143,7 +2182,7 @@ export default function AddPrintingPlan() {
                                               } else {
                                                 // Get the bottle name from the selected option
                                                 const selectedBottleName = selected.label;
-                                                
+
                                                 // Look up the actual BottlePerBox data
                                                 const bottlePerBoxData = (bottlePerBoxes || []).find(b =>
                                                   normalizeRollOn(b.plainBottleName || b.bottleName || '') === normalizeRollOn(selectedBottleName || '') ||
@@ -2161,7 +2200,7 @@ export default function AddPrintingPlan() {
 
                                                 if (bottlePerBoxData && hasBrandSpec) {
                                                   handleItemChange(blockIndex, itemIndex, 'plainBottle', selected?.value || '');
-                                                  
+
                                                   // Auto-populate bottlePerBox if available
                                                   if (bottlePerBoxData.bottlePerBox) {
                                                     // Update the item's bottlePerBox value
@@ -2330,13 +2369,6 @@ export default function AddPrintingPlan() {
                                     {connectedVariantErrors[variantSelectionKey] && (
                                       <div className="small text-danger mt-1">{connectedVariantErrors[variantSelectionKey]}</div>
                                     )}
-                                    {item.printingToBeDone && !variantCandidates.some(v =>
-                                      String(v.variantName || '').trim().toUpperCase() === String(item.printingToBeDone).trim().toUpperCase()
-                                    ) && (
-                                      <div className="small text-warning fw-semibold mt-1">
-                                        {item.printingToBeDone} - not in master
-                                      </div>
-                                    )}
                                     {item.bottleName && rowVariantOptions.length === 0 && (
                                       <div style={{ fontSize: '0.7rem' }} className="text-warning mt-1">
                                         <i className="bi bi-exclamation-triangle-fill me-1"></i>
@@ -2448,116 +2480,116 @@ export default function AddPrintingPlan() {
                                           };
                                         });
                                         const activePrintLineKeys = getActivePrintingLineKeys(item, block.companyId);
-                                            const checkedPrintCount = item?.lines && item.lines.length > 0
-                                              ? item.lines.filter(l => activePrintLineKeys.includes(l.key)).length
-                                              : selectedSources.length;
-                                            const availableSources = Array.from(new Map(
+                                        const checkedPrintCount = item?.lines && item.lines.length > 0
+                                          ? item.lines.filter(l => activePrintLineKeys.includes(l.key)).length
+                                          : selectedSources.length;
+                                        const availableSources = Array.from(new Map(
                                           [ownComp, ...incomingSources]
                                             .filter(Boolean)
                                             .map(source => [(source._id || source).toString(), source])
                                         ).values());
                                         return (
-                                            <div className="dropdown mt-1 position-relative stock-from-dropdown">
-                                              <button
-                                                className="btn btn-sm btn-outline-secondary py-0 px-1 w-100 dropdown-toggle"
-                                                type="button"
-                                                onClick={(e) => {
-                                                  e.preventDefault();
-                                                  e.stopPropagation();
-                                                  const dId = `${blockIndex}_${itemIndex}`;
-                                                  if (openDropdownId === dId) {
-                                                    setOpenDropdownId(null);
-                                                  } else {
-                                                    const rect = e.currentTarget.getBoundingClientRect();
-                                                    const spaceBelow = window.innerHeight - rect.bottom;
-                                                       const spaceAbove = rect.top;
-                                                       const openUp = spaceBelow < 280 && spaceAbove > spaceBelow;
-                                                       const maxH = Math.min(260, Math.max(100, Math.floor((openUp ? spaceAbove : spaceBelow) - 10)));
-                                                       setDropdownPos({
-                                                         top: openUp ? (rect.top - 4) : (rect.bottom + 4),
-                                                         left: Math.max(10, Math.min(window.innerWidth - 250, rect.left + (rect.width / 2) - 110)),
-                                                         transform: openUp ? 'translateY(-100%)' : 'none',
-                                                         maxHeight: `${maxH}px`
-                                                       });
-                                                    setOpenDropdownId(dId);
-                                                  }
+                                          <div className="dropdown mt-1 position-relative stock-from-dropdown">
+                                            <button
+                                              className="btn btn-sm btn-outline-secondary py-0 px-1 w-100 dropdown-toggle"
+                                              type="button"
+                                              onClick={(e) => {
+                                                e.preventDefault();
+                                                e.stopPropagation();
+                                                const dId = `${blockIndex}_${itemIndex}`;
+                                                if (openDropdownId === dId) {
+                                                  setOpenDropdownId(null);
+                                                } else {
+                                                  const rect = e.currentTarget.getBoundingClientRect();
+                                                  const spaceBelow = window.innerHeight - rect.bottom;
+                                                  const spaceAbove = rect.top;
+                                                  const openUp = spaceBelow < 280 && spaceAbove > spaceBelow;
+                                                  const maxH = Math.min(260, Math.max(100, Math.floor((openUp ? spaceAbove : spaceBelow) - 10)));
+                                                  setDropdownPos({
+                                                    top: openUp ? (rect.top - 4) : (rect.bottom + 4),
+                                                    left: Math.max(10, Math.min(window.innerWidth - 250, rect.left + (rect.width / 2) - 110)),
+                                                    transform: openUp ? 'translateY(-100%)' : 'none',
+                                                    maxHeight: `${maxH}px`
+                                                  });
+                                                  setOpenDropdownId(dId);
+                                                }
+                                              }}
+                                              aria-expanded={openDropdownId === `${blockIndex}_${itemIndex}`}
+                                              style={{ fontSize: '11px', whiteSpace: 'nowrap' }}
+                                            >
+                                              Stock from ({checkedPrintCount})
+                                            </button>
+                                            {openDropdownId === `${blockIndex}_${itemIndex}` && createPortal(
+                                              <div
+                                                className="dropdown-menu show p-2 shadow stock-from-popup"
+                                                style={{
+                                                  minWidth: '220px',
+                                                  maxWidth: '320px',
+                                                  maxHeight: dropdownPos.maxHeight || '260px',
+                                                  overflowY: 'auto',
+                                                  zIndex: 99999,
+                                                  display: 'block',
+                                                  position: 'fixed',
+                                                  top: `${dropdownPos.top}px`,
+                                                  left: `${dropdownPos.left}px`,
+                                                  transform: dropdownPos.transform,
+                                                  backgroundColor: '#fff',
+                                                  border: '1px solid rgba(0,0,0,0.15)',
+                                                  borderRadius: '6px',
+                                                  boxShadow: '0 0.5rem 1rem rgba(0,0,0,0.175)'
                                                 }}
-                                                aria-expanded={openDropdownId === `${blockIndex}_${itemIndex}`}
-                                                style={{ fontSize: '11px', whiteSpace: 'nowrap' }}
+                                                onClick={(e) => e.stopPropagation()}
                                               >
-                                                Stock from ({checkedPrintCount})
-                                              </button>
-                                              {openDropdownId === `${blockIndex}_${itemIndex}` && createPortal(
-                                                <div
-                                                  className="dropdown-menu show p-2 shadow stock-from-popup"
-                                                  style={{
-                                                    minWidth: '220px',
-                                                    maxWidth: '320px',
-                                                    maxHeight: dropdownPos.maxHeight || '260px',
-                                                    overflowY: 'auto',
-                                                    zIndex: 99999,
-                                                    display: 'block',
-                                                    position: 'fixed',
-                                                    top: `${dropdownPos.top}px`,
-                                                    left: `${dropdownPos.left}px`,
-                                                    transform: dropdownPos.transform,
-                                                    backgroundColor: '#fff',
-                                                    border: '1px solid rgba(0,0,0,0.15)',
-                                                    borderRadius: '6px',
-                                                    boxShadow: '0 0.5rem 1rem rgba(0,0,0,0.175)'
-                                                  }}
-                                                  onClick={(e) => e.stopPropagation()}
-                                                >
                                                 <div className="small fw-bold text-muted mb-1 text-uppercase" style={{ fontSize: '11px' }}>Available Plain Stock:</div>
-                                                    {item?.lines && item.lines.length > 0 ? (
-                                                      item.lines.map(line => {
-                                                        const activeKeys = getActivePrintingLineKeys(item, block.companyId);
-                                                        const isChecked = activeKeys.includes(line.key);
-                                                        return (
-                                                          <div className="form-check" key={line.key}>
-                                                            <input
-                                                              className="form-check-input"
-                                                              type="checkbox"
-                                                              id={`add_print_line_${blockIndex}_${itemIndex}_${line.key}`}
-                                                              checked={isChecked}
-                                                              onChange={(e) => handleTogglePrintingLine(blockIndex, itemIndex, line.key, e.target.checked)}
-                                                            />
-                                                            <label className="form-check-label small" htmlFor={`add_print_line_${blockIndex}_${itemIndex}_${line.key}`}>
-                                                              {line.label}: <b>{line.available}</b>
-                                                            </label>
-                                                          </div>
-                                                        );
-                                                      })
-                                                    ) : (
-                                                      availableSources.map(s => {
-                                                        const sIdStr = (s._id || s).toString();
-                                                        const isChecked = selectedSources.some(id => (id?._id || id)?.toString() === sIdStr);
-                                                        const srcFound = (item.sources || []).find(src => (src.companyId?._id || src.companyId)?.toString() === sIdStr)
-                                                          || (item.eligibleSuppliers || []).find(src => (src.companyId?._id || src.companyId)?.toString() === sIdStr)
-                                                          || (item.eligibleIncomingCompanies || []).find(src => (src.companyId?._id || src.companyId)?.toString() === sIdStr);
-                                                        const sAvail = srcFound?.available !== undefined
-                                                          ? getLivePrintingSourceAvailability(item, sameCompanyRows, sIdStr, item.plainBottle || item.bottleName, bottlePerBoxes, block.companyId, item)
-                                                          : (sIdStr === String(block.companyId?._id || block.companyId) ? (item.plainBottleStock || 0) : 0);
-                                                        return (
-                                                          <div className="form-check" key={sIdStr}>
-                                                            <input
-                                                              className="form-check-input"
-                                                              type="checkbox"
-                                                              id={`add_print_src_${blockIndex}_${itemIndex}_${sIdStr}`}
-                                                              checked={isChecked}
-                                                              onChange={(e) => handleTogglePrintingSource(blockIndex, itemIndex, sIdStr, e.target.checked)}
-                                                            />
-                                                            <label className="form-check-label small" htmlFor={`add_print_src_${blockIndex}_${itemIndex}_${sIdStr}`}>
-                                                              {s.name}: <b>{sAvail}</b>
-                                                            </label>
-                                                          </div>
-                                                        );
-                                                      })
-                                                    )}
-                                                </div>,
-                                                document.body
-                                              )}
-                                            </div>
+                                                {item?.lines && item.lines.length > 0 ? (
+                                                  item.lines.map(line => {
+                                                    const activeKeys = getActivePrintingLineKeys(item, block.companyId);
+                                                    const isChecked = activeKeys.includes(line.key);
+                                                    return (
+                                                      <div className="form-check" key={line.key}>
+                                                        <input
+                                                          className="form-check-input"
+                                                          type="checkbox"
+                                                          id={`add_print_line_${blockIndex}_${itemIndex}_${line.key}`}
+                                                          checked={isChecked}
+                                                          onChange={(e) => handleTogglePrintingLine(blockIndex, itemIndex, line.key, e.target.checked)}
+                                                        />
+                                                        <label className="form-check-label small" htmlFor={`add_print_line_${blockIndex}_${itemIndex}_${line.key}`}>
+                                                          {line.label}: <b>{line.available}</b>
+                                                        </label>
+                                                      </div>
+                                                    );
+                                                  })
+                                                ) : (
+                                                  availableSources.map(s => {
+                                                    const sIdStr = (s._id || s).toString();
+                                                    const isChecked = selectedSources.some(id => (id?._id || id)?.toString() === sIdStr);
+                                                    const srcFound = (item.sources || []).find(src => (src.companyId?._id || src.companyId)?.toString() === sIdStr)
+                                                      || (item.eligibleSuppliers || []).find(src => (src.companyId?._id || src.companyId)?.toString() === sIdStr)
+                                                      || (item.eligibleIncomingCompanies || []).find(src => (src.companyId?._id || src.companyId)?.toString() === sIdStr);
+                                                    const sAvail = srcFound?.available !== undefined
+                                                      ? getLivePrintingSourceAvailability(item, sameCompanyRows, sIdStr, item.plainBottle || item.bottleName, bottlePerBoxes, block.companyId, item)
+                                                      : (sIdStr === String(block.companyId?._id || block.companyId) ? (item.plainBottleStock || 0) : 0);
+                                                    return (
+                                                      <div className="form-check" key={sIdStr}>
+                                                        <input
+                                                          className="form-check-input"
+                                                          type="checkbox"
+                                                          id={`add_print_src_${blockIndex}_${itemIndex}_${sIdStr}`}
+                                                          checked={isChecked}
+                                                          onChange={(e) => handleTogglePrintingSource(blockIndex, itemIndex, sIdStr, e.target.checked)}
+                                                        />
+                                                        <label className="form-check-label small" htmlFor={`add_print_src_${blockIndex}_${itemIndex}_${sIdStr}`}>
+                                                          {s.name}: <b>{sAvail}</b>
+                                                        </label>
+                                                      </div>
+                                                    );
+                                                  })
+                                                )}
+                                              </div>,
+                                              document.body
+                                            )}
+                                          </div>
                                         );
                                       })()}
                                     </td>

@@ -123,9 +123,8 @@ export default function ViewLacquerPlan() {
     );
   }
 
-  const getVariantName = (plan) => (plan.isExcelViewOnly && plan.variantName)
-    ? plan.variantName
-    : plan.variantId?.variantName || plan.variantName || '-';
+  const getVariantName = (plan) =>
+    plan.resolvedVariantName || plan.variantId?.variantName || plan.variantName || '-';
 
   // View only the particular selected plan entry that was clicked
   const planEntries = [currentPlan];
@@ -232,28 +231,39 @@ export default function ViewLacquerPlan() {
                           <tr key={row._id || idx}>
                             <td className="text-center">{idx + 1}</td>
                             <td><input type="text" className="form-control form-control-sm shadow-none bg-light text-center" disabled value={row.bottleName || row.plainBottle || '-'} /></td>
-                            <td><input type="text" className="form-control form-control-sm shadow-none bg-light text-center" disabled value={getVariantName(row)} /></td>
+                            <td>
+                              <input
+                                type="text"
+                                className="form-control form-control-sm shadow-none bg-light text-center"
+                                disabled
+                                title={(row.variantMatchedBy === 'fuzzy' || row.variantMatchedByShade)
+                                  ? `Matched to ${row.matchedVariantName || getVariantName(row)} (typed: ${row.variantName || ''})`
+                                  : undefined}
+                                value={getVariantName(row)}
+                              />
+                              {(row.variantNotInMaster || row.variantLinkedToDifferentBottle || row.variantWrongCompanyOrBrand || row.variantAmbiguous) && (
+                                <span className="text-danger fw-bold" title={row.variantWrongCompanyOrBrand ? 'Variant belongs to another company or brand' : row.variantReason || (row.variantLinkedToDifferentBottle ? 'Variant is not linked to this bottle' : row.variantAmbiguous ? 'Variant name matches multiple master variants' : 'Not in master')}>*</span>
+                              )}
+                            </td>
                             <td><input type="text" className="form-control form-control-sm shadow-none bg-light text-center" disabled value={row.coatingShade || row.colour || '-'} /></td>
                             <td><input type="text" className="form-control form-control-sm shadow-none bg-light text-center" disabled value={row.process || '-'} /></td>
                             <td className={isGroupWarning ? 'bg-warning text-dark' : ''} title={groupTooltip}>
-                              <input type="text" className={`form-control form-control-sm shadow-none text-center ${isGroupWarning ? 'bg-warning text-dark fw-bold' : 'bg-light'}`} disabled value={row.isExcelViewOnly ? (row.plainStock ?? '-') : (row.remainingPlainStock ?? row.plainStock ?? '0')} title={groupTooltip} />
-                              {!row.isExcelViewOnly && (
+                              <input type="text" className={`form-control form-control-sm shadow-none text-center ${isGroupWarning ? 'bg-warning text-dark fw-bold' : 'bg-light'}`} disabled value={row.remainingPlainStock ?? row.plainStock ?? '0'} title={groupTooltip} />
                                 <div className="small text-muted text-center mt-1">
                                   Opening: {row.openingStock ?? '0'} · Remaining: {row.remainingPlainStock ?? row.plainStock ?? '0'}
                                 </div>
-                              )}
                             </td>
                             <td className={isRowWarning ? 'bg-warning text-dark' : ''} title={rowTooltip}>
-                              <input type="text" className={`form-control form-control-sm shadow-none text-center fw-bold ${isRowWarning ? 'bg-warning text-dark' : 'bg-light'}`} disabled value={row.isExcelViewOnly ? (row.orderQty ?? '-') : (row.orderQty ?? '0')} title={rowTooltip} />
+                              <input type="text" className={`form-control form-control-sm shadow-none text-center fw-bold ${isRowWarning ? 'bg-warning text-dark' : 'bg-light'}`} disabled value={row.orderQty ?? '0'} title={rowTooltip} />
                             </td>
                             <td>
-                              <input type="text" className="form-control form-control-sm shadow-none bg-light text-center" disabled value={row.isExcelViewOnly ? (row.coatingCompletedQty ?? row.coatedQty ?? '-') : (row.coatingCompletedQty ?? row.coatedQty ?? '0')} />
+                              <input type="text" className="form-control form-control-sm shadow-none bg-light text-center" disabled value={row.coatingCompletedQty ?? row.coatedQty ?? '0'} />
                               {Number(row.coatingRejectedQty) > 0 && (
                                 <div className="small text-danger mt-1">Rejected: {row.coatingRejectedQty}</div>
                               )}
                               {renderUsedFrom(row.stockAllocation, row.bottleSplits)}
                             </td>
-                            <td><input type="text" className={`form-control form-control-sm shadow-none bg-light text-center fw-bold ${(row.balanceToMake ?? 0) <= 0 ? 'text-success' : 'text-danger'}`} disabled value={row.isExcelViewOnly ? (row.balanceToMake ?? '-') : (row.balanceToMake ?? '0')} /></td>
+                            <td><input type="text" className={`form-control form-control-sm shadow-none bg-light text-center fw-bold ${(row.balanceToMake ?? 0) <= 0 ? 'text-success' : 'text-danger'}`} disabled value={row.balanceToMake ?? '0'} /></td>
                             <td>
                               {row.bottlePerBoxLines && (row.bottlePerBoxLines.length > 1 || row.bottleBreakdown?.some(line => !line.bottlePerBox)) ? (
                                 row.bottleBreakdown?.length > 0
@@ -271,10 +281,10 @@ export default function ViewLacquerPlan() {
                                     <div key={idx} className="small text-nowrap fw-semibold text-center">{line}</div>
                                   ))
                               ) : (
-                                <input type="text" className="form-control form-control-sm shadow-none bg-light text-center" disabled value={row.isExcelViewOnly ? (row.boxQty ?? '-') : (row.boxQty ?? '0')} />
+                                <input type="text" className="form-control form-control-sm shadow-none bg-light text-center" disabled value={row.boxQty ?? '0'} />
                               )}
                             </td>
-                            <td><input type="text" className="form-control form-control-sm shadow-none bg-light text-center" disabled value={row.isExcelViewOnly ? (row.noOfBoxes ?? '-') : (row.noOfBoxes ?? '0')} /></td>
+                            <td><input type="text" className="form-control form-control-sm shadow-none bg-light text-center" disabled value={row.noOfBoxes ?? '0'} /></td>
                             <td className="text-center">
                               {row.bottleBreakdown && (row.bottleBreakdown.length > 1 || row.bottleBreakdown.some(line => !line.bottlePerBox)) ? (
                                 <>
@@ -301,8 +311,8 @@ export default function ViewLacquerPlan() {
                                 </>
                               )}
                             </td>
-                            <td className="text-center align-middle">{row.isExcelViewOnly ? '-' : renderBottleQtyCell(row.pendingBreakdown, row.dispatchPendingQty)}</td>
-                        <td className="text-center align-middle">{row.isExcelViewOnly ? '-' : renderBottleQtyCell(row.soldBreakdown, row.soldQty)}</td>
+                            <td className="text-center align-middle">{renderBottleQtyCell(row.pendingBreakdown, row.dispatchPendingQty)}</td>
+                        <td className="text-center align-middle">{renderBottleQtyCell(row.soldBreakdown, row.soldQty)}</td>
                             <td><input type="text" className="form-control form-control-sm shadow-none bg-light" disabled value={row.remarks || '-'} /></td>
                           </tr>
                         );

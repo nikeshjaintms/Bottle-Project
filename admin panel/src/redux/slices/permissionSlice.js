@@ -3,9 +3,11 @@ import API from "../../services/api";
 
 export const fetchPermissions = createAsyncThunk(
   "permissions/fetchPermissions",
-  async (_, { rejectWithValue }) => {
+  async (search = "", { rejectWithValue }) => {
     try {
-      const response = await API.get("/permissions");
+      const response = await API.get("/permissions", {
+        params: search ? { search } : undefined,
+      });
       return response.data.data;
     } catch (error) {
       return rejectWithValue(error.response?.data?.message || "Failed to fetch permissions");

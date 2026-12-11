@@ -2,20 +2,37 @@ import { createSlice, createAsyncThunk } from "@reduxjs/toolkit";
 
 import API from "../../services/api";
 
+let activeVariantController = null;
+let inFlightVariantKey = null;
+
 // ================= GET VARIANTS =================
 export const fetchVariants =
   createAsyncThunk(
 
     "variants/fetchVariants",
 
-    async (params, { rejectWithValue }) => {
+    async (params, { rejectWithValue, signal }) => {
       try {
+        const controller = new AbortController();
+        if (activeVariantController) {
+          activeVariantController.abort();
+        }
+        activeVariantController = controller;
+
+        const cleanParams = { ...params };
+        delete cleanParams._force;
+        const key = JSON.stringify(cleanParams);
+        inFlightVariantKey = key;
+
         const response =
-          await API.get("/variant", { params });
+          await API.get("/variant", { params: cleanParams, signal: controller.signal });
 
         return response.data;
 
       } catch (error) {
+        if (error?.name === "CanceledError" || error?.code === "ERR_CANCELED" || error?.name === "AbortError") {
+          return rejectWithValue({ aborted: true });
+        }
 
         return rejectWithValue(
 
@@ -24,8 +41,24 @@ export const fetchVariants =
 
         );
 
+      } finally {
+        const cleanParams = { ...params };
+        delete cleanParams._force;
+        if (inFlightVariantKey === JSON.stringify(cleanParams)) {
+          inFlightVariantKey = null;
+        }
       }
 
+    },
+    {
+      condition: (params) => {
+        if (params?._force) return true;
+        const cleanParams = { ...params };
+        delete cleanParams._force;
+        const key = JSON.stringify(cleanParams);
+        if (inFlightVariantKey === key) return false;
+        return true;
+      },
     }
 
   );
@@ -146,6 +179,8 @@ const variantSlice = createSlice({
   initialState: {
     variants: [],
     loading: false,
+    isFetching: false,
+    latestRequestId: null,
     error: null,
     page: 1,
     totalPages: 1,
@@ -166,17 +201,24 @@ const variantSlice = createSlice({
       // ================= FETCH =================
       .addCase(
         fetchVariants.pending,
-        (state) => {
-
-          state.loading = true;
-
+        (state, action) => {
+          state.latestRequestId = action.meta.requestId;
+          state.isFetching = true;
+          if (state.variants.length === 0) {
+            state.loading = true;
+          }
         }
       )
 
       .addCase(
         fetchVariants.fulfilled,
         (state, action) => {
+          if (state.latestRequestId && action.meta.requestId !== state.latestRequestId) {
+            return;
+          }
           state.loading = false;
+          state.isFetching = false;
+          state.error = null;
           if (action.payload.success) {
             state.variants = action.payload.data || [];
             state.total = action.payload.total || 0;
@@ -191,12 +233,10 @@ const variantSlice = createSlice({
       .addCase(
         fetchVariants.rejected,
         (state, action) => {
-
           state.loading = false;
-
-          state.error =
-            action.payload;
-
+          state.isFetching = false;
+          if (action.payload?.aborted) return;
+          state.error = action.payload;
         }
       )
 

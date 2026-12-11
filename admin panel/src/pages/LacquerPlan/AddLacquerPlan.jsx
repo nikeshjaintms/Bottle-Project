@@ -309,7 +309,7 @@ export default function AddLacquerPlan() {
   const poolDerivedStats = useMemo(() => {
     const stats = {};
 
-    rows.forEach((r, index) => {
+    rows.forEach(r => {
       const pk = getPoolKey(r.companyId, r.bottleName || r.plainBottle, bottlePerBoxes);
       if (!pk) return;
       if (!stats[pk]) {
@@ -324,13 +324,11 @@ export default function AddLacquerPlan() {
           baseStock: base,
           shownStock: base,
           totalCoated: 0,
-          rowCoatedByIndex: {},
           plainBottleName: getCanonicalPlainBottleName(r.bottleName || r.plainBottle, bottlePerBoxes),
         };
       }
       const rowCoated = parseFloat(r.coatedQty !== undefined && r.coatedQty !== '' ? r.coatedQty : r.coatingCompletedQty) || 0;
       stats[pk].totalCoated += rowCoated;
-      stats[pk].rowCoatedByIndex[index] = rowCoated;
     });
 
     Object.keys(stats).forEach(pk => {
@@ -1807,7 +1805,7 @@ export default function AddLacquerPlan() {
         Swal.fire({
           icon: 'error',
           title: 'Coating Completed Qty Exceeds Available Stock',
-          text: `Only ${pool.baseStock} bottles available for ${pool.plainBottleName}.`,
+          text: `Only ${pool.baseStock} bottles available for ${pool.plainBottleName} (this entry adds up to ${pool.totalCoated}).`,
           confirmButtonColor: '#d33'
         });
         return;
@@ -2984,21 +2982,12 @@ export default function AddLacquerPlan() {
                                             </div>
                                           );
                                         })()}
-                                        {poolInfo && poolInfo.isCoatedExceeded && (() => {
-                                          const thisRowCoated = poolInfo.rowCoatedByIndex[index] || 0;
-                                          const otherRowsCoated = poolInfo.totalCoated - thisRowCoated;
-                                          const remainingForThisRow = poolInfo.baseStock - otherRowsCoated;
-                                          const thisRowExceeds = thisRowCoated > remainingForThisRow;
-                                          if (thisRowExceeds) {
-                                            return (
-                                              <div className="text-danger fw-bold text-center mt-1" style={{ fontSize: '0.72rem', lineHeight: '1.2' }}>
-                                                <i className="bi bi-exclamation-circle-fill me-1"></i>
-                                                Only {remainingForThisRow} bottles available for {poolInfo.plainBottleName} (after {otherRowsCoated} from other rows).
-                                              </div>
-                                            );
-                                          }
-                                          return null;
-                                        })()}
+                                        {poolInfo && poolInfo.isCoatedExceeded && (
+                                          <div className="text-danger fw-bold text-center mt-1" style={{ fontSize: '0.72rem', lineHeight: '1.2' }}>
+                                            <i className="bi bi-exclamation-circle-fill me-1"></i>
+                                            Only {poolInfo.baseStock} bottles available for {poolInfo.plainBottleName} (this entry adds up to {poolInfo.totalCoated}).
+                                          </div>
+                                        )}
                                       </td>
                                       <td>
                                         <input type="number" className="form-control form-control-sm shadow-none text-center" value={row.balanceToMake} onChange={(e) => handleRowChange(index, 'balanceToMake', e.target.value)} />

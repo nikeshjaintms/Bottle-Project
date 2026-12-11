@@ -47,6 +47,11 @@ const getCanonicalPlainBottleName = (bottleName, bottlePerBoxes = []) => {
   return bp ? (bp.plainBottleName || bp.bottleName || bTrim).trim().toUpperCase() : bTrim;
 };
 
+const getLineStockDisplay = line => {
+  const baseline = Number(line?.baselineAvailable);
+  return Number.isFinite(baseline) ? baseline : (Number(line?.available) || 0);
+};
+
 const getExpandedVariantSelectionKey = (companyId, brandId, bottleName) => [
   (companyId?._id || companyId || '').toString(),
   (brandId?._id || brandId || '').toString(),
@@ -110,6 +115,8 @@ const getLiveSourceAvailability = (poolData, rows, poolKey, sourceId, bottlePerB
     ...(poolData?.eligibleIncomingCompanies || [])
   ];
   const sourceData = sourcesList.find(source => (source.companyId?._id || source.companyId)?.toString() === sourceIdString);
+  const baselineAvailable = Number(sourceData?.baselineAvailable);
+  if (Number.isFinite(baselineAvailable)) return baselineAvailable;
   const baseAvailable = Number(sourceData?.available);
   if (Number.isFinite(baseAvailable)) return baseAvailable;
   return 0;
@@ -613,7 +620,7 @@ export default function EditLacquerPlan() {
   const poolDerivedStats = useMemo(() => {
     const stats = {};
 
-    rows.forEach((r, index) => {
+    rows.forEach(r => {
       const pk = getPoolKey(r.companyId, r.bottleName || r.plainBottle, bottlePerBoxes);
       if (!pk) return;
       if (!stats[pk]) {
@@ -628,14 +635,12 @@ export default function EditLacquerPlan() {
           baseStock: base,
           shownStock: base,
           totalCoated: 0,
-          rowCoatedByIndex: {},
           plainBottleName: getCanonicalPlainBottleName(r.bottleName || r.plainBottle, bottlePerBoxes)
         };
       }
       const carried = parseFloat(r.carriedFromCoatedQty) || 0;
       const rowCoated = Math.max(0, (parseFloat(r.coatedQty !== undefined && r.coatedQty !== '' ? r.coatedQty : r.coatingCompletedQty) || 0) - carried);
       stats[pk].totalCoated += rowCoated;
-      stats[pk].rowCoatedByIndex[index] = rowCoated;
     });
 
     Object.keys(stats).forEach(pk => {
@@ -647,7 +652,7 @@ export default function EditLacquerPlan() {
         let selectedStock;
         if (poolData.lines && poolData.lines.length > 0) {
           const checkedLines = poolData.lines.filter(l => activeLineKeys.includes(l.key));
-          selectedStock = checkedLines.reduce((sum, l) => sum + (Number(l.available) || 0), 0);
+          selectedStock = checkedLines.reduce((sum, l) => sum + getLineStockDisplay(l), 0);
         } else if (poolData.sources && poolData.sources.length > 0) {
           const selectedSources = (poolSourcesMap?.[pk] || sampleRow?.stockSources || [sampleRow?.companyId])
             .map(id => (id?._id || id)?.toString())
@@ -667,8 +672,6 @@ export default function EditLacquerPlan() {
         const base = Number.isFinite(Number(pool.baseStock)) ? Number(pool.baseStock) : (Number.isFinite(Number(pool.plainStock)) ? Number(pool.plainStock) : null);
         pool.shownStock = base !== null ? base : (pool.plainStock ?? '-');
       }
-      const totalAvail = Number.isFinite(Number(pool.baseStock)) ? Number(pool.baseStock) : (Number.isFinite(Number(pool.plainStock)) ? Number(pool.plainStock) : null);
-      pool.isCoatedExceeded = totalAvail !== null && pool.totalCoated > totalAvail;
     });
 
     return stats;
@@ -844,9 +847,7 @@ export default function EditLacquerPlan() {
           setGroupPlanIds(loadedGroupIds);
 
           // Stable sort so rows of the same brand are contiguous
-          const sortedPlans = plansToLoad.some(plan => plan.isExcelViewOnly)
-            ? [...plansToLoad]
-            : [...plansToLoad].sort((a, b) => {
+          const sortedPlans = [...plansToLoad].sort((a, b) => {
               const brandA = (a.brandId?._id || a.brandId || '').toString();
               const brandB = (b.brandId?._id || b.brandId || '').toString();
               if (brandA !== brandB) return brandA.localeCompare(brandB);
@@ -909,7 +910,6 @@ export default function EditLacquerPlan() {
               _originalVariantId: persistedVariantId,
               variantName,
               importedVariantName: persistedVariantName || populatedVariantName,
-              isExcelViewOnly: Boolean(plan.isExcelViewOnly),
               _changedFields: [],
               colour: plan.coatingShade || plan.colour || '',
               process: cleanProcess,
@@ -934,9 +934,7 @@ export default function EditLacquerPlan() {
               rejectionQty: plan.coatingRejectedQty || 0,
               qtyEntries: Array.isArray(plan.qtyEntries) ? plan.qtyEntries : [],
               balanceToMake: getBalanceToMake(plan.orderQty, getCoatedQty(plan)),
-              dispatchBalance: plan.isExcelViewOnly
-                ? (plan.dispatchPendingQty !== undefined ? plan.dispatchPendingQty : (plan.dispatchBalance || 0))
-                : Math.max(0, getCoatedQty(plan) - (Number(plan.soldQty) || 0)),
+              dispatchBalance: Math.max(0, getCoatedQty(plan) - (Number(plan.soldQty) || 0)),
               soldQty: plan.soldQty || 0,
               noOfBoxes: plan.noOfBoxes || '',
               remarks: plan.remarks || ''
@@ -1190,10 +1188,6 @@ export default function EditLacquerPlan() {
     if (field === 'companyId') {
       const secId = currentRowTarget.sectionId;
       const sectionRows = rows.filter(row => row.sectionId === secId);
-      if (sectionRows.length && sectionRows.every(row => row.isExcelViewOnly)) {
-        await resolveImportedSectionChange(secId, value, '', 'companyId');
-        return;
-      }
       setRows(prevRows => prevRows.map(r => {
         if (secId && r.sectionId === secId) {
           return {
@@ -1214,10 +1208,6 @@ export default function EditLacquerPlan() {
     if (field === 'brandId') {
       const secId = currentRowTarget.sectionId;
       const sectionRows = rows.filter(row => row.sectionId === secId);
-      if (sectionRows.length && sectionRows.every(row => row.isExcelViewOnly)) {
-        await resolveImportedSectionChange(secId, currentRowTarget.companyId, value, 'brandId');
-        return;
-      }
       setRows(prevRows => prevRows.map(r => {
         if (secId && r.sectionId === secId) {
           return { ...markChanged(r), brandId: value, variantId: [] };
@@ -2232,19 +2222,6 @@ export default function EditLacquerPlan() {
       return Swal.fire('Error', 'Please select Company and Brand for all sections.', 'error');
     }
 
-    for (const pk of Object.keys(poolDerivedStats)) {
-      const pool = poolDerivedStats[pk];
-      if (pool && pool.isCoatedExceeded) {
-        Swal.fire({
-          icon: 'error',
-          title: 'Coating Completed Qty Exceeds Available Stock',
-          text: `Only ${pool.baseStock} bottles available for ${pool.plainBottleName}.`,
-          confirmButtonColor: '#d33'
-        });
-        return;
-      }
-    }
-
     // Validate per-row stock splits for multiple sources / connected bottles
     for (let rIdx = 0; rIdx < rows.length; rIdx++) {
       const r = rows[rIdx];
@@ -2307,11 +2284,6 @@ export default function EditLacquerPlan() {
             return;
           }
 
-          const netPartQty = Math.max(0, partQty - carriedPartQty);
-          if (netPartQty > line.available) {
-            Swal.fire('Error', `Row ${rIdx + 1}: Only ${line.available} bottles available for ${line.label || line.bottleName || line.companyName}`, 'error');
-            return;
-          }
           sum += partQty;
         }
         if (!isUneditedImport && sum !== q) {
@@ -2323,15 +2295,10 @@ export default function EditLacquerPlan() {
         if (sources.length >= 2) {
           let sum = 0;
           for (const sId of sources) {
-            const sAvail = getLiveSourceAvailability(pData, rows, rPk, sId, bottlePerBoxes, poolSourcesMap, rIdx);
             const comp = (companies || []).find(c => (c._id || c)?.toString() === (sId?._id || sId)?.toString());
             const sName = comp?.name || 'Company';
             const compAllocations = alloc.filter(a => (a.companyId?._id || a.companyId)?.toString() === (sId?._id || sId)?.toString());
             const compQty = compAllocations.reduce((acc, a) => acc + (Number(a.qty) || 0), 0);
-            if (compQty > sAvail) {
-              Swal.fire('Error', `Row ${rIdx + 1}: Only ${sAvail} bottles available for ${sName}`, 'error');
-              return;
-            }
             sum += compQty;
           }
           if (!isUneditedImport && sum !== q) {
@@ -2349,7 +2316,6 @@ export default function EditLacquerPlan() {
     const comboSet = new Set();
 
     rows.forEach((row) => {
-      if (row.isExcelViewOnly && row._id && !(row._changedFields || []).length) return;
       if (row.bottleName) {
         const companyName = companyOptions.find(o => o.value === row.companyId)?.label || (companies || []).find(c => c._id === row.companyId)?.name || '';
         const isShreno = companyName.toLowerCase().includes('shreno');
@@ -2372,19 +2338,6 @@ export default function EditLacquerPlan() {
             comboSet.add(comboKey);
 
             const changedFields = row._changedFields || [];
-            if (
-              row.isExcelViewOnly &&
-              row._id &&
-              changedFields.length > 0 &&
-              changedFields.every(fieldName => fieldName === 'variantId')
-            ) {
-              promises.push(API.put(`/lacquer-plan/${row._id}`, {
-                variantOnlyEdit: true,
-                variantId: vid
-              }));
-              return;
-            }
-
             const rowPoolKey = getPoolKey(row.companyId, row.bottleName, bottlePerBoxes);
             const rowShownStock = rowPoolKey && poolDerivedStats[rowPoolKey]
               ? poolDerivedStats[rowPoolKey].shownStock
@@ -2494,11 +2447,6 @@ export default function EditLacquerPlan() {
     if (hasError) return Swal.fire('Error', 'Please fill in all required fields (Bottle Name, Coating Shade, Process, Order Qty, and Variant where applicable) for each entered row.', 'error');
     if (hasDuplicate) return Swal.fire('Error', 'This Bottle Name and Variant/Shade combination is repeated.', 'error');
     if (promises.length === 0) {
-      if (rows.some(row => row.isExcelViewOnly && row._id && !(row._changedFields || []).length)) {
-        Swal.fire('Success', 'Plan group is unchanged.', 'success');
-        navigate('/lacquer-plan');
-        return;
-      }
       return Swal.fire('Error', 'Please ensure at least one valid entry is provided.', 'error');
     }
 
@@ -3337,7 +3285,7 @@ export default function EditLacquerPlan() {
                                                                 onChange={(e) => handleToggleLine(pk, line.key, e.target.checked)}
                                                               />
                                                               <label className="form-check-label small" htmlFor={`edit_line_${index}_${line.key}`}>
-                                                                {line.label}: <b>{line.available}</b>
+                                                                {line.label}: <b>{getLineStockDisplay(line)}</b>
                                                               </label>
                                                             </div>
                                                           );
@@ -3403,10 +3351,9 @@ export default function EditLacquerPlan() {
                                       <td>
                                         <input
                                           type="number"
-                                          className={`form-control form-control-sm shadow-none text-center ${poolInfo && poolInfo.isCoatedExceeded ? 'border-danger bg-danger bg-opacity-10 text-danger fw-bold' : ''}`}
+                                          className="form-control form-control-sm shadow-none text-center"
                                           value={row.coatedQty}
                                           onChange={(e) => handleRowChange(index, 'coatedQty', e.target.value)}
-                                          title={poolInfo && poolInfo.isCoatedExceeded ? `Only ${poolInfo.baseStock} bottles available for ${poolInfo.plainBottleName}` : ''}
                                         />
                                         {(() => {
                                           const pk = getPoolKey(row.companyId, row.bottleName || row.plainBottle, bottlePerBoxes);
@@ -3468,10 +3415,6 @@ export default function EditLacquerPlan() {
                                               errorMsg = `Cannot reduce ${line.label} below carried quantity of ${carriedPartQty}`;
                                             }
 
-                                            const netPartQty = Math.max(0, partQty - carriedPartQty);
-                                            if (netPartQty > line.available && !errorMsg) {
-                                              errorMsg = `Only ${line.available} bottles available for ${line.label}`;
-                                            }
                                           }
                                           const isUneditedImport = (Boolean(row.importedFromId) || Number(row.carriedFromCoatedQty || 0) > 0) && !row.isEditedAfterImport;
                                           if (!errorMsg && allocSum !== reqQty && !isUneditedImport) {
@@ -3528,21 +3471,6 @@ export default function EditLacquerPlan() {
                                               )}
                                             </div>
                                           );
-                                        })()}
-                                        {poolInfo && poolInfo.isCoatedExceeded && (() => {
-                                          const thisRowCoated = poolInfo.rowCoatedByIndex[index] || 0;
-                                          const otherRowsCoated = poolInfo.totalCoated - thisRowCoated;
-                                          const remainingForThisRow = poolInfo.baseStock - otherRowsCoated;
-                                          const thisRowExceeds = thisRowCoated > remainingForThisRow;
-                                          if (thisRowExceeds) {
-                                            return (
-                                              <div className="text-danger fw-bold text-center mt-1" style={{ fontSize: '0.72rem', lineHeight: '1.2' }}>
-                                                <i className="bi bi-exclamation-circle-fill me-1"></i>
-                                                Only {remainingForThisRow} bottles available for {poolInfo.plainBottleName} (after {otherRowsCoated} from other rows).
-                                              </div>
-                                            );
-                                          }
-                                          return null;
                                         })()}
                                       </td>
                                       <td>
