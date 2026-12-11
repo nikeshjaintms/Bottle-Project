@@ -232,6 +232,24 @@ async function getFinancialYearsForModule(moduleName) {
             ]
           }
         },
+        {
+          $unionWith: {
+            coll: require('../models/ShayonaUse').collection.name,
+            pipeline: [
+              { $match: { isDeleted: { $ne: true }, status: 'active', date: { $ne: null } } },
+              { $project: { dateVal: "$date" } }
+            ]
+          }
+        },
+        {
+          $unionWith: {
+            coll: require('../models/SummaryStockEntry').collection.name,
+            pipeline: [
+              { $match: { isDeleted: { $ne: true }, date: { $ne: null } } },
+              { $project: { dateVal: "$date" } }
+            ]
+          }
+        },
         { $match: { dateVal: { $ne: null } } },
         {
           $project: {

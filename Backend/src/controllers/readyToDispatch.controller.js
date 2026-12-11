@@ -1313,10 +1313,6 @@ exports.createFromPlan = async (req, res) => {
       return res.status(400).json({ success: false, message: "Plan row is deleted" });
     }
 
-    if (source === "printing" && planRow.isExcelViewOnly) {
-      return res.status(403).json({ success: false, message: "Excel-imported Printing Plan rows are view-only." });
-    }
-
     if (source === "lacquer" && (planRow.isClosed || planRow.productionStatus === "CLOSED")) {
       return res.status(400).json({
         success: false,

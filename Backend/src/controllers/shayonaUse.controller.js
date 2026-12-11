@@ -93,7 +93,14 @@ async function validateTransferStock({ sourceCompanyId, bottleId, targetDate, de
   }
 
   // 2. Check available stock on targetDate
-  const liveAtDate = await computeLivePlainStock(bottleId, sourceCompanyId, targetDate);
+  const liveAtDate = await computeLivePlainStock(
+    bottleId,
+    sourceCompanyId,
+    targetDate,
+    null,
+    null,
+    { singleBottleOnly: true }
+  );
   const availAtDate = Number(liveAtDate?.available ?? liveAtDate?.plainStock ?? liveAtDate) || 0;
   if (deltaQty > availAtDate) {
     return {
@@ -153,7 +160,14 @@ async function validateTransferStock({ sourceCompanyId, bottleId, targetDate, de
   for (const dateStr of futureDates) {
     if (dateStr <= targetStr) continue;
     const fDate = new Date(dateStr + "T00:00:00.000Z");
-    const liveFuture = await computeLivePlainStock(bottleId, sourceCompanyId, fDate);
+    const liveFuture = await computeLivePlainStock(
+      bottleId,
+      sourceCompanyId,
+      fDate,
+      null,
+      null,
+      { singleBottleOnly: true }
+    );
     const availFuture = Number(liveFuture?.available ?? liveFuture?.plainStock ?? liveFuture) || 0;
     if (availFuture - deltaQty < 0) {
       return {
@@ -168,11 +182,19 @@ async function validateTransferStock({ sourceCompanyId, bottleId, targetDate, de
 
 exports.listShayonaUse = async (req, res) => {
   try {
-    const { companyId, bottleId, page = 1, limit = 10 } = req.query;
+    const { companyId, bottleId, financialYear, page = 1, limit = 10 } = req.query;
     if (!companyId || !mongoose.Types.ObjectId.isValid(companyId)) {
       return res.status(400).json({ success: false, message: "Invalid companyId" });
     }
-    if (!bottleId || !mongoose.Types.ObjectId.isValid(bottleId)) {
+    let bottleFilter = bottleId;
+    if (bottleId && String(bottleId).startsWith("conn_")) {
+      const { getConnectedBottleInfo } = require("../utils/connectedBottlesHelper");
+      const info = await getConnectedBottleInfo(companyId, bottleId);
+      if (!info || !info.bottleIds || info.bottleIds.length === 0) {
+        return res.status(200).json({ success: true, data: { items: [], total: 0, page: 1, limit: 10, hasMore: false } });
+      }
+      bottleFilter = { $in: info.bottleIds };
+    } else if (!bottleId || !mongoose.Types.ObjectId.isValid(bottleId)) {
       return res.status(400).json({ success: false, message: "Invalid bottleId" });
     }
 
@@ -182,10 +204,18 @@ exports.listShayonaUse = async (req, res) => {
 
     const filter = {
       sourceCompanyId: companyId,
-      bottleId,
+      bottleId: bottleFilter,
       isDeleted: { $ne: true },
       status: "active",
     };
+    if (financialYear && !["all", "all years"].includes(String(financialYear).trim().toLowerCase())) {
+      const { getFinancialYearRange } = require("../utils/financialYear");
+      const fyRange = getFinancialYearRange(financialYear);
+      if (!fyRange) {
+        return res.status(400).json({ success: false, message: "Invalid financial year" });
+      }
+      filter.date = { $gte: fyRange.startDate, $lte: fyRange.endDate };
+    }
 
     const [items, total] = await Promise.all([
       ShayonaUse.find(filter)
@@ -227,7 +257,15 @@ exports.createShayonaUse = async (req, res) => {
     if (!sourceCompanyId || !mongoose.Types.ObjectId.isValid(sourceCompanyId)) {
       return res.status(400).json({ success: false, message: "Invalid sourceCompanyId" });
     }
-    if (!bottleId || !mongoose.Types.ObjectId.isValid(bottleId)) {
+    let resolvedBottleId = bottleId;
+    if (bottleId && String(bottleId).startsWith("conn_")) {
+      const { getConnectedBottleInfo } = require("../utils/connectedBottlesHelper");
+      const info = await getConnectedBottleInfo(sourceCompanyId, bottleId);
+      if (!info || !info.primaryBottle) {
+        return res.status(400).json({ success: false, message: "Connected bottle group not found" });
+      }
+      resolvedBottleId = info.primaryBottle._id;
+    } else if (!bottleId || !mongoose.Types.ObjectId.isValid(bottleId)) {
       return res.status(400).json({ success: false, message: "Invalid bottleId" });
     }
 
@@ -247,7 +285,7 @@ exports.createShayonaUse = async (req, res) => {
     const [sourceCompany, shayonaCompany, bottle] = await Promise.all([
       Company.findOne({ _id: sourceCompanyId, isDeleted: { $ne: true } }).lean(),
       findShayonaCompany(),
-      BottlePerBox.findOne({ _id: bottleId, isDeleted: { $ne: true } }).lean(),
+      BottlePerBox.findOne({ _id: resolvedBottleId, isDeleted: { $ne: true } }).lean(),
     ]);
 
     if (!sourceCompany) {

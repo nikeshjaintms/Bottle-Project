@@ -28,6 +28,13 @@ const GUJARATI_PRINTING_HEADER_MAP = {
   'પ્લેઈન / કલરવાળું બોટલ સ્ટોક': { englishHeader: 'Plain/Coloured stock', appProperty: 'plainBottleStock', dataType: 'number', isRequired: false },
   'પ્લેઈન/ કલરવાળું': { englishHeader: 'Plain/Coloured stock', appProperty: 'plainBottleStock', dataType: 'number', isRequired: false },
   '¼l[en/ klrvil&': { englishHeader: 'Plain/Coloured stock', appProperty: 'plainBottleStock', dataType: 'number', isRequired: false },
+  'plain stock': { englishHeader: 'Plain Stock', appProperty: 'plainBottleStock', dataType: 'number', isRequired: false },
+  'plainstock': { englishHeader: 'Plain Stock', appProperty: 'plainBottleStock', dataType: 'number', isRequired: false },
+  'plain bottle stock': { englishHeader: 'Plain Bottle Stock', appProperty: 'plainBottleStock', dataType: 'number', isRequired: false },
+  'plain/coloured stock': { englishHeader: 'Plain/Coloured stock', appProperty: 'plainBottleStock', dataType: 'number', isRequired: false },
+  'plain/colored stock': { englishHeader: 'Plain/Colored stock', appProperty: 'plainBottleStock', dataType: 'number', isRequired: false },
+  'plain/coloured bottle stock': { englishHeader: 'Plain/Coloured stock', appProperty: 'plainBottleStock', dataType: 'number', isRequired: false },
+  'plain/colored bottle stock': { englishHeader: 'Plain/Colored stock', appProperty: 'plainBottleStock', dataType: 'number', isRequired: false },
   
   // Type / Text Color
   'ટાઇપ': { englishHeader: 'Type', appProperty: 'textColor', dataType: 'string', isRequired: false },
@@ -37,11 +44,15 @@ const GUJARATI_PRINTING_HEADER_MAP = {
   'બનાવવાનો ઓર્ડર': { englishHeader: 'Order Qty', appProperty: 'orderQty', dataType: 'number', isRequired: false },
   'bnivvini[ ai[d<r': { englishHeader: 'Order Qty', appProperty: 'orderQty', dataType: 'number', isRequired: false },
   'bnivvini ai[d<r': { englishHeader: 'Order Qty', appProperty: 'orderQty', dataType: 'number', isRequired: false },
+  'order qty': { englishHeader: 'Order Qty', appProperty: 'orderQty', dataType: 'number', isRequired: false },
+  'order quantity': { englishHeader: 'Order Quantity', appProperty: 'orderQty', dataType: 'number', isRequired: false },
   
   // Balance still to be made
   'બનાવવાનો બાકી માલ': { englishHeader: 'Balance still to be made', appProperty: 'balanceToMake', dataType: 'number', isRequired: false },
   'બનાવવાનો બાકી': { englishHeader: 'Balance still to be made', appProperty: 'balanceToMake', dataType: 'number', isRequired: false },
   'bnivvin& bik) b[l[>ºs': { englishHeader: 'Balance still to be made', appProperty: 'balanceToMake', dataType: 'number', isRequired: false },
+  'balance to make': { englishHeader: 'Balance to Make', appProperty: 'balanceToMake', dataType: 'number', isRequired: false },
+  'balance still to be made': { englishHeader: 'Balance still to be made', appProperty: 'balanceToMake', dataType: 'number', isRequired: false },
   
   // Bottle per box
   'બોક્સના પીસ': { englishHeader: 'Bottle per Box', appProperty: 'boxQty', dataType: 'number', isRequired: false },
@@ -57,6 +68,10 @@ const GUJARATI_PRINTING_HEADER_MAP = {
   'તૈયાર થયેલ માલ': { englishHeader: 'Ready printed Qty', appProperty: 'producedQty', dataType: 'number', isRequired: false },
   't{yir yy[l mil': { englishHeader: 'Ready printed Qty', appProperty: 'producedQty', dataType: 'number', isRequired: false },
   't]yir yy[l mil': { englishHeader: 'Ready printed Qty', appProperty: 'producedQty', dataType: 'number', isRequired: false },
+  'produced qty': { englishHeader: 'Produced Qty', appProperty: 'producedQty', dataType: 'number', isRequired: false },
+  'produced quantity': { englishHeader: 'Produced Quantity', appProperty: 'producedQty', dataType: 'number', isRequired: false },
+  'ready printed qty': { englishHeader: 'Ready printed Qty', appProperty: 'producedQty', dataType: 'number', isRequired: false },
+  'ready qty': { englishHeader: 'Ready Qty', appProperty: 'producedQty', dataType: 'number', isRequired: false },
   
   // Dispatch Pending Qty
   'મોકલવાનું બાકી માલ': { englishHeader: 'Dispatch Pending Qty', appProperty: 'dispatchBalance', dataType: 'number', isRequired: false },

@@ -99,7 +99,7 @@ async function getImportMasterBottles(companyId) {
     // 3. Fall back to BottlePerBox for bottles without BottleSpec (generic/plain bottles)
     // These are plain bottles that don't have a design spec for this company.
     // Only include them if they're not already in the company's BottleSpec list.
-    const allBottlePerBox = await BottlePerBox.find({ isDeleted: false }).select('plainBottleName bottleName bottleNames _id').lean();
+    const allBottlePerBox = await BottlePerBox.find({ isDeleted: { $ne: true } }).select('plainBottleName bottleName bottleNames _id').lean();
     
     for (const bottle of allBottlePerBox) {
         const bottleName = bottle.plainBottleName || bottle.bottleName || '';

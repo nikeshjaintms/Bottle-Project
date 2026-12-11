@@ -8,6 +8,7 @@ const seedRBAC = async () => {
       "create-user", "edit-user", "delete-user", "show-user", "sidebar-user", "read-user",
       "sidebar-dashboard", "read-dashboard",
       "sidebar-summary", "read-summary",
+      "create-summary-stock-entry", "edit-summary-stock-entry", "delete-summary-stock-entry", "read-summary-stock-entry", "hide-summary-stock-entry",
       "create-brand", "edit-brand", "delete-brand", "sidebar-brand", "read-brand",
       "create-bottlespec", "edit-bottlespec", "delete-bottlespec", "sidebar-bottlespec", "read-bottlespec", "read-bottlespecdetail",
       "create-variant", "edit-variant", "delete-variant", "sidebar-variant", "read-variant",
@@ -35,7 +36,7 @@ const seedRBAC = async () => {
       "create-incoming", "edit-incoming", "delete-incoming", "sidebar-incoming", "read-incoming",
       "create-shreno-incoming", "edit-shreno-incoming", "delete-shreno-incoming", "sidebar-shreno-incoming", "read-shreno-incoming",
       "create-lacquerplan", "edit-lacquerplan", "delete-lacquerplan", "sidebar-lacquerplan", "read-lacquerplan",
-      "create-printingplan", "edit-printingplan", "delete-printingplan", "sidebar-printingplan", "read-printingplan",
+      "create-printingplan", "edit-printingplan", "delete-printingplan", "sidebar-printingplan", "read-printingplan", "edit-printingplan-colored-stock",
       "create-dispatch", "edit-dispatch", "delete-dispatch", "sidebar-dispatch", "read-dispatch",
       "send-lacquerplan", "send-printingplan",
       "create-ready-to-dispatch", "edit-ready-to-dispatch", "delete-ready-to-dispatch", "sidebar-ready-to-dispatch", "read-ready-to-dispatch",
@@ -76,6 +77,7 @@ const seedRBAC = async () => {
         permissionNames: [
           "sidebar-dashboard", "read-dashboard",
           "sidebar-summary", "read-summary",
+      "create-summary-stock-entry", "edit-summary-stock-entry", "delete-summary-stock-entry", "read-summary-stock-entry", "hide-summary-stock-entry",
           "show-user", "sidebar-user", "read-user",
           "sidebar-unit", "read-unit",
           "create-brand", "edit-brand", "sidebar-brand", "read-brand", "read-company",
@@ -111,6 +113,7 @@ const seedRBAC = async () => {
         permissionNames: [
           "sidebar-dashboard", "read-dashboard",
           "sidebar-summary", "read-summary",
+      "create-summary-stock-entry", "edit-summary-stock-entry", "delete-summary-stock-entry", "read-summary-stock-entry", "hide-summary-stock-entry",
           "sidebar-unit", "read-unit",
           "sidebar-brand", "read-brand", "read-company",
           "sidebar-bottlespec", "read-bottlespec",

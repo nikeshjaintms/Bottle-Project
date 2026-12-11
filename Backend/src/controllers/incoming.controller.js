@@ -517,7 +517,7 @@ exports.getIncomingById = async (req, res) => {
 
 exports.createIncoming = async (req, res) => {
   try {
-    const { date, deliveryNumber, vehicleNo, billToId, items: rawItems, poDate, poNo, poOrderQty } = req.body;
+    const { date, deliveryNumber, vehicleNo, billToId, remark, items: rawItems, poDate, poNo, poOrderQty } = req.body;
     
     let items = [];
     if (rawItems) {
@@ -622,6 +622,7 @@ exports.createIncoming = async (req, res) => {
       documentDate: new Date(date),
       deliveryNumber,
       billToId,
+      remark: String(remark || '').trim(),
       images: imageUrls,
       items,
       createdBy: req.user._id
@@ -865,7 +866,7 @@ exports.reconcileStock = async (req, res) => {
 exports.updateIncoming = async (req, res) => {
   try {
     const { id } = req.params;
-    const { date, deliveryNumber, vehicleNo, billToId, items: rawItems, poDate, poNo, poOrderQty } = req.body;
+    const { date, deliveryNumber, vehicleNo, billToId, remark, items: rawItems, poDate, poNo, poOrderQty } = req.body;
     
     let items = [];
     if (rawItems) {
@@ -913,6 +914,7 @@ exports.updateIncoming = async (req, res) => {
     incoming.deliveryNumber = deliveryNumber;
     incoming.billToId = billToId;
     incoming.items = items;
+    if (remark !== undefined) incoming.remark = String(remark || '').trim();
 
     if (vehicleNo !== undefined) {
       const normalizedVehicleNo = normalizeVehicleNo(vehicleNo);

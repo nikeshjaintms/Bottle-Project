@@ -7,6 +7,7 @@ const LacquerPlan = require("../models/LacquerPlan");
 const PrintingPlan = require("../models/PrintingPlan");
 const PlainBottleStock = require("../models/PlainBottleStock");
 const ShayonaUse = require("../models/ShayonaUse");
+const SummaryStockEntry = require("../models/SummaryStockEntry");
 const Company = require("../models/Company");
 const { getConnectedBottleInfo, buildSourceBottleLines } = require("./connectedBottlesHelper");
 const {
@@ -135,7 +136,31 @@ function inSession(query, session) {
   return session ? query.session(session) : query;
 }
 
-async function getShayonaUseOutTotal(companyId, bottleId, { asOfDate = null, endOfDay = null, session = null } = {}) {
+function isStockMovementAfterOpening(movement, openingDate, openingTime) {
+  if (!openingDate || !openingTime) return true;
+  const movementDate = movement?.planDate ? new Date(movement.planDate) : null;
+  if (!movementDate || Number.isNaN(movementDate.getTime())) return false;
+
+  const openingDay = new Date(openingDate);
+  openingDay.setUTCHours(0, 0, 0, 0);
+  const nextDay = new Date(openingDay);
+  nextDay.setUTCDate(nextDay.getUTCDate() + 1);
+  if (movementDate >= nextDay) return true;
+  if (movementDate < openingDay) {
+    return (movement?.qtyEntries || []).some(entry => {
+      if (entry.isDeleted) return false;
+      const entryChangedAt = entry.updatedAt || entry.createdAt ||
+        (entry._id && mongoose.Types.ObjectId.isValid(entry._id) ? new Date(entry._id.getTimestamp()) : null);
+      return entryChangedAt && new Date(entryChangedAt) > new Date(openingTime);
+    });
+  }
+  const movementChangedAt = movement.updatedAt || movement.createdAt;
+  if (movementDate < openingDay || !movementChangedAt) return false;
+
+  return new Date(movementChangedAt) > new Date(openingTime);
+}
+
+async function getShayonaUseOutTotal(companyId, bottleId, { asOfDate = null, endOfDay = null, importTime = null, session = null } = {}) {
   if (!companyId || !bottleId) return 0;
   const query = {
     sourceCompanyId: companyId,
@@ -147,6 +172,14 @@ async function getShayonaUseOutTotal(companyId, bottleId, { asOfDate = null, end
     query.date = {};
     if (asOfDate) query.date.$gte = asOfDate;
     if (endOfDay) query.date.$lte = endOfDay;
+  }
+  if (importTime && asOfDate) {
+    const nextDay = new Date(asOfDate);
+    nextDay.setUTCDate(nextDay.getUTCDate() + 1);
+    query.$or = [
+      { date: { $gte: nextDay } },
+      { createdAt: { $gt: new Date(importTime) } },
+    ];
   }
   const docs = await inSession(ShayonaUse.find(query).select("qty"), session).lean();
   let total = 0;
@@ -276,6 +309,7 @@ async function deriveRowLines(plan, session = null, isPrinting = false, depth = 
 
   let lines = [];
   const defaultCompId = (plan.canonicalCompanyId || plan.companyId?._id || plan.companyId)?.toString() || null;
+  const defaultBottleId = (plan.plainBottleId?._id || plan.plainBottleId || plan.bottleId?._id || plan.bottleId)?.toString() || null;
   const defaultBottleName = plan.plainBottleName || plan.plainBottle || plan.bottleName || '';
 
   if (!isImported) {
@@ -373,7 +407,7 @@ async function deriveRowLines(plan, session = null, isPrinting = false, depth = 
     } else {
       lines = [{
         companyId: defaultCompId,
-        bottleId: (plan.bottleId?._id || plan.bottleId)?.toString() || null,
+        bottleId: defaultBottleId,
         bottleName: defaultBottleName,
         bottlePerBox: Number(plan.boxQty) || null,
         carriedQty: 0,
@@ -443,7 +477,7 @@ async function deriveRowLines(plan, session = null, isPrinting = false, depth = 
     if (carriedLines.length === 0) {
       carriedLines = [{
         companyId: defaultCompId,
-        bottleId: (plan.bottleId?._id || plan.bottleId)?.toString() || null,
+        bottleId: defaultBottleId,
         bottleName: defaultBottleName,
         bottlePerBox: Number(plan.boxQty) || null,
         carriedQty: totalCarried
@@ -515,7 +549,7 @@ async function deriveRowLines(plan, session = null, isPrinting = false, depth = 
   }
 
   // Ensure bottlePerBox and bottleId are resolved for all lines, and filter out stray bottles outside the row's own bottle/connection group
-  const allowedGroup = await getAllowedBottleGroupSet(defaultCompId, defaultBottleName || plan.bottleId, session);
+  const allowedGroup = await getAllowedBottleGroupSet(defaultCompId, defaultBottleId || defaultBottleName, session);
   const filteredLines = [];
   for (const l of lines) {
     if (!l.bottleId && l.bottleName) {
@@ -544,7 +578,7 @@ async function deriveRowLines(plan, session = null, isPrinting = false, depth = 
 
   if (filteredLines.length === 0 && (reqQty > 0 || totalCarried > 0)) {
     const db = allowedGroup.defaultBottle;
-    const bId = db.bottleId || (plan.bottleId?._id || plan.bottleId)?.toString() || null;
+    const bId = db.bottleId || defaultBottleId;
     const bName = db.bottleName || defaultBottleName;
     const bpb = db.bottlePerBox || Number(plan.boxQty) || null;
     filteredLines.push({
@@ -658,10 +692,116 @@ async function resolveEffectivePlanSplits(plan, session = null, isPrinting = fal
  * Unified helper: returns net allocated plain stock for a given line (memberBottle x companyId)
  * on a single LacquerPlan or PrintingPlan row, deducting only newQty on its own date.
  */
-async function getPlanLineAllocation(plan, memberBottle, companyId = null, isPrinting = false, session = null) {
-  if (!plan || plan.isDeleted || plan.isExcelViewOnly) return 0;
+function getPostOpeningAllocationPlan(plan, isPrinting, openingTimeValue, planDateValue = null) {
+  const openingTime = openingTimeValue ? new Date(openingTimeValue) : null;
+  if (!openingTime || Number.isNaN(openingTime.getTime())) return null;
+  const planDate = planDateValue ? new Date(planDateValue) : (plan.planDate ? new Date(plan.planDate) : null);
+  const openingDay = new Date(openingTime);
+  openingDay.setUTCHours(0, 0, 0, 0);
+  if (planDate && !Number.isNaN(planDate.getTime())) {
+    const planDay = new Date(planDate);
+    planDay.setUTCHours(0, 0, 0, 0);
+    if (planDay >= openingDay) return null;
+  }
 
-  const { lines } = await deriveRowLines(plan, session, isPrinting);
+  const reqQty = Number(isPrinting
+    ? (plan.producedQty !== undefined && plan.producedQty !== null ? plan.producedQty : plan.readyQty)
+    : (plan.coatingCompletedQty !== undefined && plan.coatingCompletedQty !== null ? plan.coatingCompletedQty : plan.coatedQty)) || 0;
+  const carriedQty = Number(isPrinting
+    ? (plan.carriedProducedQty || plan.carriedFromProducedQty)
+    : plan.carriedFromCoatedQty) || 0;
+  const isImported = Boolean(plan.importedFromId) || carriedQty > 0;
+  const activeEntries = (plan.qtyEntries || []).filter(entry => {
+    if (entry.isDeleted) return false;
+    const entryId = entry._id && mongoose.Types.ObjectId.isValid(entry._id)
+      ? new mongoose.Types.ObjectId(entry._id)
+      : null;
+    const entryTime = entry.updatedAt || entry.createdAt ||
+      (entryId ? new Date(entryId.getTimestamp()) : null) ||
+      entry.at;
+    const parsedEntryTime = entryTime ? new Date(entryTime) : null;
+    return parsedEntryTime && !Number.isNaN(parsedEntryTime.getTime()) && parsedEntryTime > openingTime;
+  });
+  const postOpeningQty = activeEntries.reduce((sum, entry) => sum + (Number(entry.qty) || 0), 0);
+  const createdAt = plan.createdAt ? new Date(plan.createdAt) : null;
+  const createdAfterOpening = createdAt && !Number.isNaN(createdAt.getTime()) && createdAt > openingTime;
+  const existingBeforeOpening = createdAt && !Number.isNaN(createdAt.getTime()) && createdAt <= openingTime;
+  const baselineQty = isImported
+    ? carriedQty
+    : (Number.isFinite(Number(plan.appliedStockDeduction)) ? Number(plan.appliedStockDeduction) : 0);
+  const deductionQty = existingBeforeOpening
+    ? (activeEntries.length > 0 ? postOpeningQty : Math.max(0, reqQty - baselineQty))
+    : (createdAfterOpening ? reqQty : postOpeningQty);
+
+  if (deductionQty === reqQty && activeEntries.length === 0) return null;
+
+  let postOpeningAllocations = activeEntries.flatMap(entry =>
+    Array.isArray(entry.stockAllocation) ? entry.stockAllocation : []
+  );
+  if (activeEntries.length === 0 && deductionQty > 0) {
+    const currentAllocations = Array.isArray(plan.stockAllocation) ? plan.stockAllocation : [];
+    const carriedAllocations = Array.isArray(plan.carriedStockAllocation) ? plan.carriedStockAllocation : [];
+    const carriedByLine = new Map();
+    carriedAllocations.forEach(allocation => {
+      const lineKey = (allocation.bottleId?._id || allocation.bottleId)?.toString() ||
+        String(allocation.bottleName || '').trim().toLowerCase();
+      if (lineKey) carriedByLine.set(lineKey, (carriedByLine.get(lineKey) || 0) + (Number(allocation.qty) || 0));
+    });
+    postOpeningAllocations = currentAllocations.map(allocation => {
+      const lineKey = (allocation.bottleId?._id || allocation.bottleId)?.toString() ||
+        String(allocation.bottleName || '').trim().toLowerCase();
+      const carriedForLine = carriedByLine.get(lineKey) || 0;
+      return {
+        ...allocation,
+        qty: isImported
+          ? Math.max(0, (Number(allocation.qty) || 0) - carriedForLine)
+          : (Number(allocation.qty) || 0)
+      };
+    }).filter(allocation => Number(allocation.qty) > 0);
+
+    if (!isImported && postOpeningAllocations.length > 0) {
+      const allocationTotal = postOpeningAllocations.reduce((sum, allocation) => sum + (Number(allocation.qty) || 0), 0);
+      let remaining = deductionQty;
+      postOpeningAllocations = postOpeningAllocations.map((allocation, index) => {
+        const qty = index === postOpeningAllocations.length - 1
+          ? remaining
+          : Math.floor(deductionQty * (Number(allocation.qty) || 0) / allocationTotal);
+        remaining -= qty;
+        return { ...allocation, qty };
+      }).filter(allocation => allocation.qty > 0);
+    }
+  }
+  const postOpeningSplits = postOpeningAllocations.map(allocation => ({
+    bottleId: allocation.bottleId?._id || allocation.bottleId || null,
+    bottleName: allocation.bottleName || '',
+    bottlePerBox: Number(allocation.bottlePerBox) || null,
+    qty: Number(allocation.qty) || 0
+  }));
+
+  return {
+    ...plan,
+    coatingCompletedQty: deductionQty,
+    coatedQty: deductionQty,
+    producedQty: deductionQty,
+    readyQty: deductionQty,
+    stockAllocation: postOpeningAllocations,
+    stockAllocationInitial: [],
+    carriedStockAllocation: [],
+    bottleSplits: postOpeningSplits,
+    importedFromId: null,
+    carriedFromCoatedQty: 0,
+    carriedProducedQty: 0,
+    carriedFromProducedQty: 0,
+    qtyEntries: []
+  };
+}
+
+async function getPlanLineAllocation(plan, memberBottle, companyId = null, isPrinting = false, session = null, options = {}) {
+  if (!plan || plan.isDeleted) return 0;
+
+  const allocationPlan = getPostOpeningAllocationPlan(plan, isPrinting, options.openingTime, options.planDate) || plan;
+
+  const { lines } = await deriveRowLines(allocationPlan, session, isPrinting);
   const mId = memberBottle?._id ? memberBottle._id.toString() : '';
   const mName = (memberBottle?.plainBottleName || memberBottle?.bottleName || '').trim().toLowerCase();
   const cIdTarget = companyId ? (companyId._id || companyId).toString() : null;
@@ -754,7 +894,7 @@ function escapeRegex(str) {
   return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-const { getOrLoadMaster, invalidateStockCache } = require("./erpCache");
+const { getOrLoadMaster, invalidateStockCache, getStockVersion } = require("./erpCache");
 
 async function getCompaniesCached() {
   return getOrLoadMaster("companies:full", () =>
@@ -795,6 +935,11 @@ async function getBottlePerBoxIndex() {
  */
 async function resolveBottlePerBoxDoc(bottleIdOrName, session = null) {
   if (!bottleIdOrName) return null;
+  if (typeof bottleIdOrName === 'string' && bottleIdOrName.startsWith('conn_')) {
+    const { getConnectedBottleInfo } = require("./connectedBottlesHelper");
+    const info = await getConnectedBottleInfo(null, bottleIdOrName, session);
+    if (info && info.primaryBottle) return info.primaryBottle;
+  }
   if (typeof bottleIdOrName === 'object' && bottleIdOrName._id) {
     if (bottleIdOrName.bottleName || bottleIdOrName.plainBottleName) {
       return bottleIdOrName;
@@ -881,8 +1026,19 @@ function buildBottleRegexes(bp) {
     bottleRegexes,
     bottleMatchCondition: {
       $or: [
+        { plainBottleId: bp._id },
+        { bottleId: bp._id },
+        { "stockAllocation.bottleId": bp._id },
+        { "stockAllocationInitial.bottleId": bp._id },
+        { "qtyEntries.bottleId": bp._id },
+        { "qtyEntries.stockAllocation.bottleId": bp._id },
         { bottleName: { $in: bottleRegexes } },
-        { plainBottle: { $in: bottleRegexes } }
+        { plainBottle: { $in: bottleRegexes } },
+        { plainBottleName: { $in: bottleRegexes } },
+        { "stockAllocation.bottleName": { $in: bottleRegexes } },
+        { "stockAllocationInitial.bottleName": { $in: bottleRegexes } },
+        { "qtyEntries.bottleName": { $in: bottleRegexes } },
+        { "qtyEntries.stockAllocation.bottleName": { $in: bottleRegexes } },
       ]
     }
   };
@@ -897,7 +1053,7 @@ async function recomputePlainStock(bottleIdOrName, companyId = null, userId = nu
   if (!bottleIdOrName) return null;
 
   if (reqCache && reqCache.stockCache) {
-    const cacheKey = `${companyId}:${bottleIdOrName}`;
+    const cacheKey = `${getStockVersion()}:${companyId}:${bottleIdOrName}`;
     if (reqCache.stockCache[cacheKey]) {
       return reqCache.stockCache[cacheKey];
     }
@@ -932,6 +1088,7 @@ async function recomputePlainStock(bottleIdOrName, companyId = null, userId = nu
 
   const asOfDate = activeOpening ? new Date(activeOpening.asOfDate) : null;
   if (asOfDate) asOfDate.setUTCHours(0, 0, 0, 0);
+  const importTime = activeOpening ? (activeOpening.importedAt || activeOpening.updatedAt || activeOpening.createdAt) : null;
 
   let trackingStartDate = asOfDate;
   if (!activeOpening) {
@@ -952,7 +1109,7 @@ async function recomputePlainStock(bottleIdOrName, companyId = null, userId = nu
         noTrackingStart: true
       };
       if (reqCache && reqCache.stockCache) {
-        const cacheKey = `${resolvedCompanyId}:${bottleIdOrName}`;
+        const cacheKey = `${getStockVersion()}:${resolvedCompanyId}:${bottleIdOrName}`;
         reqCache.stockCache[cacheKey] = result;
       }
       return result;
@@ -969,7 +1126,6 @@ async function recomputePlainStock(bottleIdOrName, companyId = null, userId = nu
     incomingQuery.billToId = resolvedCompanyId;
   }
   if (asOfDate) {
-    const importTime = activeOpening ? (activeOpening.importedAt || activeOpening.updatedAt || activeOpening.createdAt) : null;
     if (importTime) {
       incomingQuery.createdAt = { $gt: new Date(importTime) };
     } else {
@@ -986,6 +1142,29 @@ async function recomputePlainStock(bottleIdOrName, companyId = null, userId = nu
     }
   }
 
+  // 1b. Σ Plain Bottle Stock entries from SummaryStockEntry (>= asOfDate if activeOpening)
+  const plainStockQuery = {
+    type: "plain_stock",
+    bottleId: bp._id,
+    isDeleted: { $ne: true }
+  };
+  if (resolvedCompanyId) {
+    plainStockQuery.companyId = resolvedCompanyId;
+  }
+  if (asOfDate) {
+    if (importTime) {
+      plainStockQuery.createdAt = { $gt: new Date(importTime) };
+    } else {
+      plainStockQuery.date = { $gte: asOfDate };
+    }
+  }
+  const plainStockEntries = await inSession(SummaryStockEntry.find(plainStockQuery), session).lean();
+  let totalPlainStockQty = 0;
+  for (const entry of plainStockEntries) {
+    totalPlainStockQty += Number(entry.qty) || 0;
+  }
+  totalIncoming += totalPlainStockQty;
+
   // 2. Σ coating completed (from non-deleted LacquerPlan, >= asOfDate if activeOpening)
   const andLacquer = [bottleMatchCondition];
   if (resolvedCompanyId) {
@@ -1001,12 +1180,11 @@ async function recomputePlainStock(bottleIdOrName, companyId = null, userId = nu
       ]
     });
   }
-  if (trackingStartDate) {
+  if (trackingStartDate && !activeOpening) {
     andLacquer.push({ planDate: { $gte: trackingStartDate } });
   }
   const lacquerQuery = {
     isDeleted: { $ne: true },
-    isExcelViewOnly: { $ne: true },
     $and: andLacquer
   };
 
@@ -1015,7 +1193,7 @@ async function recomputePlainStock(bottleIdOrName, companyId = null, userId = nu
   let totalCoatingRejected = 0;
   for (const lp of lacquerPlans) {
     totalCoatingRejected += getStockRejectionQtyForCompany(lp, resolvedCompanyId);
-    totalCoatingCompleted += await getPlanLineAllocation(lp, bp, resolvedCompanyId, false, session);
+    totalCoatingCompleted += await getPlanLineAllocation(lp, bp, resolvedCompanyId, false, session, { openingTime: importTime });
   }
 
   // 3. Σ Ready of PLAIN printing rows (from non-deleted PrintingPlan, >= asOfDate if activeOpening)
@@ -1036,12 +1214,11 @@ async function recomputePlainStock(bottleIdOrName, companyId = null, userId = nu
       ]
     });
   }
-  if (trackingStartDate) {
+  if (trackingStartDate && !activeOpening) {
     andPrinting.push({ planDate: { $gte: trackingStartDate } });
   }
   const printingQuery = {
     isDeleted: { $ne: true },
-    isExcelViewOnly: { $ne: true },
     $and: andPrinting
   };
 
@@ -1050,7 +1227,7 @@ async function recomputePlainStock(bottleIdOrName, companyId = null, userId = nu
   let totalPlainPrintingRejected = 0;
   for (const pp of printingPlans) {
     totalPlainPrintingRejected += getPrintingReadyRejectionQtyForCompany(pp, resolvedCompanyId);
-    totalPlainPrintingReady += await getPlanLineAllocation(pp, bp, resolvedCompanyId, true, session);
+    totalPlainPrintingReady += await getPlanLineAllocation(pp, bp, resolvedCompanyId, true, session, { openingTime: importTime });
   }
 
   // 4. Formula Value: active opening qty + non-imported incoming - plan consumption - shayonaUseOut
@@ -1096,7 +1273,7 @@ async function recomputePlainStock(bottleIdOrName, companyId = null, userId = nu
   };
 
   if (reqCache && reqCache.stockCache) {
-    const cacheKey = `${resolvedCompanyId}:${bottleIdOrName}`;
+    const cacheKey = `${getStockVersion()}:${resolvedCompanyId}:${bottleIdOrName}`;
     reqCache.stockCache[cacheKey] = result;
   }
 
@@ -1190,7 +1367,7 @@ async function computeLivePlainStock(bottleIdOrName, companyIdOrSources = null, 
       if (srcObjectId) incomingQuery.billToId = srcObjectId;
       if (endOfDay) incomingQuery.documentDate = { $lte: endOfDay };
       const incomingDocs = canUseIncomingBatch({ stockContext: options.stockContext, companyId: srcObjectId, bottleId: bp._id, session })
-      ? options.stockContext.get('incomingStockDocs').filter(doc => {
+        ? options.stockContext.get('incomingStockDocs').filter(doc => {
           if (srcObjectId && String(doc.billToId) !== String(srcObjectId)) return false;
           if (!doc.items?.some(it => it.bottleId && String(it.bottleId) === String(bp._id))) return false;
           if (asOfDate) {
@@ -1206,8 +1383,8 @@ async function computeLivePlainStock(bottleIdOrName, companyIdOrSources = null, 
           }
           return true;
         })
-      : await inSession(Incoming.find(incomingQuery), session).lean();
-    const incomings = incomingDocs;
+        : await inSession(Incoming.find(incomingQuery), session).lean();
+      const incomings = incomingDocs;
       let totalIncoming = 0;
       for (const inc of incomings) {
         for (const item of (inc.items || [])) {
@@ -1216,6 +1393,22 @@ async function computeLivePlainStock(bottleIdOrName, companyIdOrSources = null, 
           }
         }
       }
+
+      // Include Plain Bottle Stock entries from SummaryStockEntry
+      const plainStockQuery = {
+        type: "plain_stock",
+        bottleId: bp._id,
+        isDeleted: { $ne: true }
+      };
+      if (srcObjectId) plainStockQuery.companyId = srcObjectId;
+      if (endOfDay) plainStockQuery.date = { $lte: endOfDay };
+      const plainStockEntries = await inSession(SummaryStockEntry.find(plainStockQuery), session).lean();
+      let totalPlainStockQty = 0;
+      for (const entry of plainStockEntries) {
+        totalPlainStockQty += Number(entry.qty) || 0;
+      }
+      totalIncoming += totalPlainStockQty;
+
       let priorCoatingCompleted = 0;
       let sameDayCoated = 0;
       let priorCoatingRejected = 0;
@@ -1236,36 +1429,36 @@ async function computeLivePlainStock(bottleIdOrName, companyIdOrSources = null, 
         });
       }
       if (startOfDay && endOfDay) {
-        const priorQuery = { isDeleted: { $ne: true }, isExcelViewOnly: { $ne: true }, $and: [...andBase, { planDate: { $lt: startOfDay } }] };
+        const priorQuery = { isDeleted: { $ne: true }, $and: [...andBase, { planDate: { $lt: startOfDay } }] };
         if (excludeIds.length > 0) priorQuery._id = { $nin: excludeIds };
         const priorPlans = await inSession(LacquerPlan.find(priorQuery), session).lean();
         for (const lp of priorPlans) {
           priorCoatingRejected += getStockRejectionQtyForCompany(lp, srcObjectId, bp);
-          priorCoatingCompleted += await getPlanLineAllocation(lp, bp, srcObjectId, false, session);
+          priorCoatingCompleted += await getPlanLineAllocation(lp, bp, srcObjectId, false, session, { openingTime: importTime });
         }
-        const sameDayQuery = { isDeleted: { $ne: true }, isExcelViewOnly: { $ne: true }, $and: [...andBase, { planDate: { $gte: startOfDay, $lte: endOfDay } }] };
+        const sameDayQuery = { isDeleted: { $ne: true }, $and: [...andBase, { planDate: { $gte: startOfDay, $lte: endOfDay } }] };
         if (excludeIds.length > 0) sameDayQuery._id = { $nin: excludeIds };
         const sameDayPlans = await inSession(LacquerPlan.find(sameDayQuery), session).lean();
         for (const lp of sameDayPlans) {
           sameDayCoatingRejected += getStockRejectionQtyForCompany(lp, srcObjectId, bp);
-          const coated = await getPlanLineAllocation(lp, bp, srcObjectId, false, session);
+          const coated = await getPlanLineAllocation(lp, bp, srcObjectId, false, session, { openingTime: importTime });
           allSameDayCoated += coated;
           const isExcluded = excludeIds.some(id => id.toString() === lp._id.toString());
           if (!isExcluded) sameDayCoated += coated;
         }
       } else {
-        const allLacquerQuery = { isDeleted: { $ne: true }, isExcelViewOnly: { $ne: true }, $and: [...andBase] };
+        const allLacquerQuery = { isDeleted: { $ne: true }, $and: [...andBase] };
         if (endOfDay) allLacquerQuery.$and.push({ planDate: { $lte: endOfDay } });
         if (excludeIds.length > 0) allLacquerQuery._id = { $nin: excludeIds };
         const batchedLacquerDocsAll = canUsePlanBatch({ stockContext: options.stockContext, companyId: srcObjectId, key: 'lacquerPlanDocs', session })
-        ? options.stockContext.get('lacquerPlanDocs')
-        : null;
-      const allPlans = batchedLacquerDocsAll
-        ? batchedLacquerDocsAll.filter(d => matchesBatchedPlan(d, { srcObjectId, bp, minDate: effectiveLpStartDate, maxDate: endOfDay, excludeIds }))
-        : await inSession(LacquerPlan.find(allLacquerQuery), session).lean();
+          ? options.stockContext.get('lacquerPlanDocs')
+          : null;
+        const allPlans = batchedLacquerDocsAll
+          ? batchedLacquerDocsAll.filter(d => matchesBatchedPlan(d, { srcObjectId, bp, minDate: effectiveLpStartDate, maxDate: endOfDay, excludeIds }))
+          : await inSession(LacquerPlan.find(allLacquerQuery), session).lean();
         for (const lp of allPlans) {
           priorCoatingRejected += getStockRejectionQtyForCompany(lp, srcObjectId, bp);
-          priorCoatingCompleted += await getPlanLineAllocation(lp, bp, srcObjectId, false, session);
+          priorCoatingCompleted += await getPlanLineAllocation(lp, bp, srcObjectId, false, session, { openingTime: importTime });
         }
       }
       let priorPlainPrintingReady = 0;
@@ -1274,36 +1467,36 @@ async function computeLivePlainStock(bottleIdOrName, companyIdOrSources = null, 
       let sameDayPlainPrintingRejected = 0;
       let allSameDayPlainPrintingReady = 0;
       if (startOfDay && endOfDay) {
-        const priorPrintingQuery = { isDeleted: { $ne: true }, isExcelViewOnly: { $ne: true }, coatingShade: { $regex: /^PLAIN$/i }, $and: [...andBase, { planDate: { $lt: startOfDay } }] };
+        const priorPrintingQuery = { isDeleted: { $ne: true }, coatingShade: { $regex: /^PLAIN$/i }, $and: [...andBase, { planDate: { $lt: startOfDay } }] };
         if (excludeIds.length > 0) priorPrintingQuery._id = { $nin: excludeIds };
         const priorPrintingPlans = await inSession(PrintingPlan.find(priorPrintingQuery), session).lean();
         for (const pp of priorPrintingPlans) {
           priorPlainPrintingRejected += getPrintingReadyRejectionQtyForCompany(pp, srcObjectId, bp);
-          priorPlainPrintingReady += await getPlanLineAllocation(pp, bp, srcObjectId, true, session);
+          priorPlainPrintingReady += await getPlanLineAllocation(pp, bp, srcObjectId, true, session, { openingTime: importTime });
         }
-        const sameDayPrintingQuery = { isDeleted: { $ne: true }, isExcelViewOnly: { $ne: true }, coatingShade: { $regex: /^PLAIN$/i }, $and: [...andBase, { planDate: { $gte: startOfDay, $lte: endOfDay } }] };
+        const sameDayPrintingQuery = { isDeleted: { $ne: true }, coatingShade: { $regex: /^PLAIN$/i }, $and: [...andBase, { planDate: { $gte: startOfDay, $lte: endOfDay } }] };
         if (excludeIds.length > 0) sameDayPrintingQuery._id = { $nin: excludeIds };
         const sameDayPrintingPlans = await inSession(PrintingPlan.find(sameDayPrintingQuery), session).lean();
         for (const pp of sameDayPrintingPlans) {
           sameDayPlainPrintingRejected += getPrintingReadyRejectionQtyForCompany(pp, srcObjectId, bp);
-          const ready = await getPlanLineAllocation(pp, bp, srcObjectId, true, session);
+          const ready = await getPlanLineAllocation(pp, bp, srcObjectId, true, session, { openingTime: importTime });
           allSameDayPlainPrintingReady += ready;
           const isExcluded = excludeIds.some(id => id.toString() === pp._id.toString());
           if (!isExcluded) sameDayPlainPrintingReady += ready;
         }
       } else {
-        const allPrintingQuery = { isDeleted: { $ne: true }, isExcelViewOnly: { $ne: true }, coatingShade: { $regex: /^PLAIN$/i }, $and: [...andBase] };
+        const allPrintingQuery = { isDeleted: { $ne: true }, coatingShade: { $regex: /^PLAIN$/i }, $and: [...andBase] };
         if (endOfDay) allPrintingQuery.$and.push({ planDate: { $lte: endOfDay } });
         if (excludeIds.length > 0) allPrintingQuery._id = { $nin: excludeIds };
         const batchedPrintingDocsAll = canUsePlanBatch({ stockContext: options.stockContext, companyId: srcObjectId, key: 'printingPlanDocs', session })
-        ? options.stockContext.get('printingPlanDocs')
-        : null;
-      const allPrintingPlans = batchedPrintingDocsAll
-        ? batchedPrintingDocsAll.filter(d => matchesBatchedPlan(d, { srcObjectId, bp, minDate: effectivePpStartDate, maxDate: endOfDay, excludeIds, isPrinting: true }))
-        : await inSession(PrintingPlan.find(allPrintingQuery), session).lean();
+          ? options.stockContext.get('printingPlanDocs')
+          : null;
+        const allPrintingPlans = batchedPrintingDocsAll
+          ? batchedPrintingDocsAll.filter(d => matchesBatchedPlan(d, { srcObjectId, bp, minDate: effectivePpStartDate, maxDate: endOfDay, excludeIds, isPrinting: true }))
+          : await inSession(PrintingPlan.find(allPrintingQuery), session).lean();
         for (const pp of allPrintingPlans) {
           priorPlainPrintingRejected += getPrintingReadyRejectionQtyForCompany(pp, srcObjectId, bp);
-          priorPlainPrintingReady += await getPlanLineAllocation(pp, bp, srcObjectId, true, session);
+          priorPlainPrintingReady += await getPlanLineAllocation(pp, bp, srcObjectId, true, session, { openingTime: importTime });
         }
       }
       const shayonaUseOut = await getShayonaUseOutTotal(srcObjectId, bp._id, { asOfDate: null, endOfDay, session });
@@ -1313,9 +1506,10 @@ async function computeLivePlainStock(bottleIdOrName, companyIdOrSources = null, 
       return { companyId: srcObjectId, companyName, openingStock, available, remaining, sameDayCoated, sameDayPrinted: sameDayPlainPrintingReady };
     }
 
-    // Check active OpeningStock for this company & bottle
-    // Check active OpeningStock for this company & bottle
-    const activeOpening = await resolveActiveOpeningStock(srcObjectId, bp, session, options);
+    // Check active OpeningStock for this company & bottle, then apply a newer manual baseline.
+    let activeOpening = await resolveActiveOpeningStock(srcObjectId, bp, session, options);
+    const manualPlainOpening = await resolveManualPlainStockOpening(srcObjectId, bp, endOfDay, session);
+    if (manualPlainOpening) activeOpening = manualPlainOpening;
 
     const asOfDate = activeOpening ? new Date(activeOpening.asOfDate) : null;
     if (asOfDate) asOfDate.setUTCHours(0, 0, 0, 0);
@@ -1336,6 +1530,9 @@ async function computeLivePlainStock(bottleIdOrName, companyIdOrSources = null, 
           sameDayPrinted: 0,
           activeOpeningQty: null,
           asOfDate: null,
+          openingImportTime: activeOpening
+            ? (activeOpening.importedAt || activeOpening.updatedAt || activeOpening.createdAt || null)
+            : null,
           isPriorToOpening: false,
           hasTrackingStart: false,
           noTrackingStart: true
@@ -1394,21 +1591,21 @@ async function computeLivePlainStock(bottleIdOrName, companyIdOrSources = null, 
 
     const incomingDocs = canUseIncomingBatch({ stockContext: options.stockContext, companyId: srcObjectId, bottleId: bp._id, session })
       ? options.stockContext.get('incomingStockDocs').filter(doc => {
-          if (srcObjectId && String(doc.billToId) !== String(srcObjectId)) return false;
-          if (!doc.items?.some(it => it.bottleId && String(it.bottleId) === String(bp._id))) return false;
-          if (asOfDate) {
-            if (importTime) {
-              if (!doc.createdAt || new Date(doc.createdAt) <= new Date(importTime)) return false;
-              if (endOfDay && doc.documentDate && new Date(doc.documentDate) > endOfDay) return false;
-            } else {
-              if (!doc.documentDate || new Date(doc.documentDate) < asOfDate) return false;
-              if (endOfDay && new Date(doc.documentDate) > endOfDay) return false;
-            }
-          } else if (endOfDay) {
-            if (doc.documentDate && new Date(doc.documentDate) > endOfDay) return false;
+        if (srcObjectId && String(doc.billToId) !== String(srcObjectId)) return false;
+        if (!doc.items?.some(it => it.bottleId && String(it.bottleId) === String(bp._id))) return false;
+        if (asOfDate) {
+          if (importTime) {
+            if (!doc.createdAt || new Date(doc.createdAt) <= new Date(importTime)) return false;
+            if (endOfDay && doc.documentDate && new Date(doc.documentDate) > endOfDay) return false;
+          } else {
+            if (!doc.documentDate || new Date(doc.documentDate) < asOfDate) return false;
+            if (endOfDay && new Date(doc.documentDate) > endOfDay) return false;
           }
-          return true;
-        })
+        } else if (endOfDay) {
+          if (doc.documentDate && new Date(doc.documentDate) > endOfDay) return false;
+        }
+        return true;
+      })
       : await inSession(Incoming.find(incomingQuery), session).lean();
     const incomings = incomingDocs;
     let totalIncoming = 0;
@@ -1419,6 +1616,45 @@ async function computeLivePlainStock(bottleIdOrName, companyIdOrSources = null, 
         }
       }
     }
+
+    // 1b. Σ Plain Bottle Stock entries from SummaryStockEntry (≥ asOfDate if activeOpening, or created after opening import)
+    const plainStockQuery = {
+      type: "plain_stock",
+      bottleId: bp._id,
+      isDeleted: { $ne: true }
+    };
+    if (srcObjectId) {
+      plainStockQuery.companyId = srcObjectId;
+    }
+    if (asOfDate) {
+      if (manualPlainOpening?.entryId) {
+        const sameDayAfterEdit = { date: asOfDate };
+        if (importTime) sameDayAfterEdit.createdAt = { $gt: new Date(importTime) };
+        const laterDay = { date: { $gt: asOfDate } };
+        if (endOfDay) laterDay.date.$lte = endOfDay;
+        plainStockQuery.$and = [
+          { _id: { $ne: manualPlainOpening.entryId } },
+          { $or: [laterDay, sameDayAfterEdit] }
+        ];
+      } else if (importTime) {
+        plainStockQuery.createdAt = { $gt: new Date(importTime) };
+        if (endOfDay) {
+          plainStockQuery.date = { $lte: endOfDay };
+        }
+      } else {
+        plainStockQuery.date = { $gte: asOfDate };
+        if (endOfDay) plainStockQuery.date.$lte = endOfDay;
+      }
+    } else if (endOfDay) {
+      plainStockQuery.date = { $lte: endOfDay };
+    }
+
+    const plainStockEntries = await inSession(SummaryStockEntry.find(plainStockQuery), session).lean();
+    let totalPlainStockQty = 0;
+    for (const entry of plainStockEntries) {
+      totalPlainStockQty += Number(entry.qty) || 0;
+    }
+    totalIncoming += totalPlainStockQty;
 
     // 2. Lacquer Plan coating completed:
     let priorCoatingCompleted = 0;
@@ -1447,60 +1683,59 @@ async function computeLivePlainStock(bottleIdOrName, companyIdOrSources = null, 
     if (startOfDay && endOfDay) {
       // Prior plans: < startOfDay (and >= effectiveLpStartDate)
       const priorLpConds = [...andBase, { planDate: { $lt: startOfDay } }];
-      if (effectiveLpStartDate) {
+      if (effectiveLpStartDate && !activeOpening) {
         priorLpConds.push({ planDate: { $gte: effectiveLpStartDate } });
       }
       const priorQuery = {
         isDeleted: { $ne: true },
-        isExcelViewOnly: { $ne: true },
         $and: priorLpConds
       };
       if (excludeIds.length > 0) priorQuery._id = { $nin: excludeIds };
 
-function matchesBatchedPlan(doc, { srcObjectId, bp, minDate, maxDate, ltDate, excludeIds, isPrinting = false }) {
-  if (!doc || doc.isDeleted === true || doc.isExcelViewOnly === true) return false;
-  if (isPrinting && !/^PLAIN$/i.test(String(doc.coatingShade || '').trim())) return false;
-  if (excludeIds && excludeIds.length > 0 && excludeIds.some(id => String(id) === String(doc._id))) return false;
-  const pDate = doc.planDate ? new Date(doc.planDate) : null;
-  if (minDate && (!pDate || pDate < minDate)) return false;
-  if (maxDate && (!pDate || pDate > maxDate)) return false;
-  if (ltDate && (!pDate || pDate >= ltDate)) return false;
-  if (srcObjectId) {
-    const sid = String(srcObjectId);
-    const hasAlloc = (doc.stockAllocation || []).some(a => String(a?.companyId?._id || a?.companyId || '') === sid);
-    const noAlloc = !Array.isArray(doc.stockAllocation) || doc.stockAllocation.length === 0;
-    const hasPrimaryOrSource = String(doc.canonicalCompanyId || '') === sid ||
-      String(doc.companyId || '') === sid ||
-      (doc.stockSources || []).some(s => String(s?._id || s) === sid);
-    if (!hasAlloc && !(noAlloc && hasPrimaryOrSource)) return false;
-  }
-  const bIdStr = String(bp._id);
-  const bNames = [bp.plainBottleName, bp.bottleName, ...(bp.bottleNames || [])].filter(Boolean).map(n => String(n).trim().toLowerCase());
-  const matchesBottle = String(doc.plainBottleId || doc.bottleId || '') === bIdStr ||
-    bNames.includes(String(doc.plainBottle || doc.plainBottleName || doc.bottleName || '').trim().toLowerCase()) ||
-    (doc.stockAllocation || []).some(a => String(a?.bottleId?._id || a?.bottleId || '') === bIdStr) ||
-    (doc.stockAllocationInitial || []).some(a => String(a?.bottleId?._id || a?.bottleId || '') === bIdStr);
-  return matchesBottle;
-}
+      function matchesBatchedPlan(doc, { srcObjectId, bp, minDate, maxDate, ltDate, excludeIds, isPrinting = false }) {
+        if (!doc || doc.isDeleted === true) return false;
+        if (isPrinting && !/^PLAIN$/i.test(String(doc.coatingShade || '').trim())) return false;
+        if (excludeIds && excludeIds.length > 0 && excludeIds.some(id => String(id) === String(doc._id))) return false;
+        const pDate = doc.planDate ? new Date(doc.planDate) : null;
+        if (minDate && (!pDate || pDate < minDate)) return false;
+        if (maxDate && (!pDate || pDate > maxDate)) return false;
+        if (ltDate && (!pDate || pDate >= ltDate)) return false;
+        if (srcObjectId) {
+          const sid = String(srcObjectId);
+          const hasAlloc = (doc.stockAllocation || []).some(a => String(a?.companyId?._id || a?.companyId || '') === sid);
+          const noAlloc = !Array.isArray(doc.stockAllocation) || doc.stockAllocation.length === 0;
+          const hasPrimaryOrSource = String(doc.canonicalCompanyId || '') === sid ||
+            String(doc.companyId || '') === sid ||
+            (doc.stockSources || []).some(s => String(s?._id || s) === sid);
+          if (!hasAlloc && !(noAlloc && hasPrimaryOrSource)) return false;
+        }
+        const bIdStr = String(bp._id);
+        const bNames = [bp.plainBottleName, bp.bottleName, ...(bp.bottleNames || [])].filter(Boolean).map(n => String(n).trim().toLowerCase());
+        const matchesBottle = String(doc.plainBottleId || doc.bottleId || '') === bIdStr ||
+          bNames.includes(String(doc.plainBottle || doc.plainBottleName || doc.bottleName || '').trim().toLowerCase()) ||
+          (doc.stockAllocation || []).some(a => String(a?.bottleId?._id || a?.bottleId || '') === bIdStr) ||
+          (doc.stockAllocationInitial || []).some(a => String(a?.bottleId?._id || a?.bottleId || '') === bIdStr);
+        return matchesBottle;
+      }
 
       const batchedLacquerDocs = canUsePlanBatch({ stockContext: options.stockContext, companyId: srcObjectId, key: 'lacquerPlanDocs', session })
         ? options.stockContext.get('lacquerPlanDocs')
         : null;
-      const priorPlans = (!effectiveLpStartDate || startOfDay > effectiveLpStartDate)
+      const priorPlans = (!effectiveLpStartDate || Boolean(activeOpening) || startOfDay > effectiveLpStartDate)
         ? (batchedLacquerDocs
-          ? batchedLacquerDocs.filter(d => matchesBatchedPlan(d, { srcObjectId, bp, minDate: effectiveLpStartDate, ltDate: startOfDay, excludeIds }))
+          ? batchedLacquerDocs.filter(d => matchesBatchedPlan(d, { srcObjectId, bp, minDate: activeOpening ? null : effectiveLpStartDate, ltDate: startOfDay, excludeIds }))
           : await inSession(LacquerPlan.find(priorQuery), session).lean())
         : [];
       for (const lp of priorPlans) {
+        if (!isStockMovementAfterOpening(lp, asOfDate, importTime)) continue;
         priorCoatingRejected += getStockRejectionQtyForCompany(lp, srcObjectId, bp);
-        priorCoatingCompleted += await getPlanLineAllocation(lp, bp, srcObjectId, false, session);
+        priorCoatingCompleted += await getPlanLineAllocation(lp, bp, srcObjectId, false, session, { openingTime: importTime });
       }
 
       // Same-day plans: between startOfDay and endOfDay
       const sameDayMinDate = effectiveLpStartDate && effectiveLpStartDate > startOfDay ? effectiveLpStartDate : startOfDay;
       const sameDayQuery = {
         isDeleted: { $ne: true },
-        isExcelViewOnly: { $ne: true },
         $and: [...andBase, { planDate: { $gte: sameDayMinDate, $lte: endOfDay } }]
       };
       if (excludeIds.length > 0) sameDayQuery._id = { $nin: excludeIds };
@@ -1511,7 +1746,8 @@ function matchesBatchedPlan(doc, { srcObjectId, bp, minDate, maxDate, ltDate, ex
           : await inSession(LacquerPlan.find(sameDayQuery), session).lean())
         : [];
       for (const lp of sameDayPlans) {
-        const coated = await getPlanLineAllocation(lp, bp, srcObjectId, false, session);
+        if (!isStockMovementAfterOpening(lp, asOfDate, importTime)) continue;
+        const coated = await getPlanLineAllocation(lp, bp, srcObjectId, false, session, { openingTime: importTime });
         allSameDayCoated += coated;
         const isExcluded = excludeIds.some(id => id.toString() === lp._id.toString());
         if (!isExcluded) {
@@ -1522,13 +1758,12 @@ function matchesBatchedPlan(doc, { srcObjectId, bp, minDate, maxDate, ltDate, ex
     } else {
       // All-time cumulative
       const allLpConds = [...andBase];
-      if (effectiveLpStartDate) allLpConds.push({ planDate: { $gte: effectiveLpStartDate } });
+      if (effectiveLpStartDate && !activeOpening) allLpConds.push({ planDate: { $gte: effectiveLpStartDate } });
       if (endOfDay) allLpConds.push({ planDate: { $lte: endOfDay } });
       if (excludeIds.length > 0) allLpConds.push({ _id: { $nin: excludeIds } });
 
       const allLacquerQuery = {
         isDeleted: { $ne: true },
-        isExcelViewOnly: { $ne: true },
         $and: allLpConds
       };
 
@@ -1536,11 +1771,12 @@ function matchesBatchedPlan(doc, { srcObjectId, bp, minDate, maxDate, ltDate, ex
         ? options.stockContext.get('lacquerPlanDocs')
         : null;
       const allPlans = batchedLacquerDocsAll
-        ? batchedLacquerDocsAll.filter(d => matchesBatchedPlan(d, { srcObjectId, bp, minDate: effectiveLpStartDate, maxDate: endOfDay, excludeIds }))
+        ? batchedLacquerDocsAll.filter(d => matchesBatchedPlan(d, { srcObjectId, bp, minDate: activeOpening ? null : effectiveLpStartDate, maxDate: endOfDay, excludeIds }))
         : await inSession(LacquerPlan.find(allLacquerQuery), session).lean();
       for (const lp of allPlans) {
+        if (!isStockMovementAfterOpening(lp, asOfDate, importTime)) continue;
         priorCoatingRejected += getStockRejectionQtyForCompany(lp, srcObjectId, bp);
-        priorCoatingCompleted += await getPlanLineAllocation(lp, bp, srcObjectId, false, session);
+        priorCoatingCompleted += await getPlanLineAllocation(lp, bp, srcObjectId, false, session, { openingTime: importTime });
       }
     }
 
@@ -1553,12 +1789,11 @@ function matchesBatchedPlan(doc, { srcObjectId, bp, minDate, maxDate, ltDate, ex
 
     if (startOfDay && endOfDay) {
       const priorPpConds = [...andBase, { planDate: { $lt: startOfDay } }];
-      if (effectiveLpStartDate) {
+      if (effectiveLpStartDate && !activeOpening) {
         priorPpConds.push({ planDate: { $gte: effectiveLpStartDate } });
       }
       const priorPrintingQuery = {
         isDeleted: { $ne: true },
-        isExcelViewOnly: { $ne: true },
         coatingShade: { $regex: /^PLAIN$/i },
         $and: priorPpConds
       };
@@ -1567,20 +1802,20 @@ function matchesBatchedPlan(doc, { srcObjectId, bp, minDate, maxDate, ltDate, ex
       const batchedPrintingDocs = canUsePlanBatch({ stockContext: options.stockContext, companyId: srcObjectId, key: 'printingPlanDocs', session })
         ? options.stockContext.get('printingPlanDocs')
         : null;
-      const priorPrintingPlans = (!effectiveLpStartDate || startOfDay > effectiveLpStartDate)
+      const priorPrintingPlans = (!effectiveLpStartDate || Boolean(activeOpening) || startOfDay > effectiveLpStartDate)
         ? (batchedPrintingDocs
-          ? batchedPrintingDocs.filter(d => matchesBatchedPlan(d, { srcObjectId, bp, minDate: effectiveLpStartDate, ltDate: startOfDay, excludeIds, isPrinting: true }))
+          ? batchedPrintingDocs.filter(d => matchesBatchedPlan(d, { srcObjectId, bp, minDate: activeOpening ? null : effectiveLpStartDate, ltDate: startOfDay, excludeIds, isPrinting: true }))
           : await inSession(PrintingPlan.find(priorPrintingQuery), session).lean())
         : [];
       for (const pp of priorPrintingPlans) {
+        if (!isStockMovementAfterOpening(pp, asOfDate, importTime)) continue;
         priorPlainPrintingRejected += getPrintingReadyRejectionQtyForCompany(pp, srcObjectId, bp);
-        priorPlainPrintingReady += await getPlanLineAllocation(pp, bp, srcObjectId, true, session);
+        priorPlainPrintingReady += await getPlanLineAllocation(pp, bp, srcObjectId, true, session, { openingTime: importTime });
       }
 
       const sameDayMinDate = effectiveLpStartDate && effectiveLpStartDate > startOfDay ? effectiveLpStartDate : startOfDay;
       const sameDayPrintingQuery = {
         isDeleted: { $ne: true },
-        isExcelViewOnly: { $ne: true },
         coatingShade: { $regex: /^PLAIN$/i },
         $and: [...andBase, { planDate: { $gte: sameDayMinDate, $lte: endOfDay } }]
       };
@@ -1592,7 +1827,8 @@ function matchesBatchedPlan(doc, { srcObjectId, bp, minDate, maxDate, ltDate, ex
           : await inSession(PrintingPlan.find(sameDayPrintingQuery), session).lean())
         : [];
       for (const pp of sameDayPrintingPlans) {
-        const ready = await getPlanLineAllocation(pp, bp, srcObjectId, true, session);
+        if (!isStockMovementAfterOpening(pp, asOfDate, importTime)) continue;
+        const ready = await getPlanLineAllocation(pp, bp, srcObjectId, true, session, { openingTime: importTime });
         allSameDayPlainPrintingReady += ready;
         const isExcluded = excludeIds.some(id => id.toString() === pp._id.toString());
         if (!isExcluded) {
@@ -1602,13 +1838,12 @@ function matchesBatchedPlan(doc, { srcObjectId, bp, minDate, maxDate, ltDate, ex
       }
     } else {
       const allPpConds = [...andBase];
-      if (effectiveLpStartDate) allPpConds.push({ planDate: { $gte: effectiveLpStartDate } });
+      if (effectiveLpStartDate && !activeOpening) allPpConds.push({ planDate: { $gte: effectiveLpStartDate } });
       if (endOfDay) allPpConds.push({ planDate: { $lte: endOfDay } });
       if (excludeIds.length > 0) allPpConds.push({ _id: { $nin: excludeIds } });
 
       const allPrintingQuery = {
         isDeleted: { $ne: true },
-        isExcelViewOnly: { $ne: true },
         coatingShade: { $regex: /^PLAIN$/i },
         $and: allPpConds
       };
@@ -1617,15 +1852,16 @@ function matchesBatchedPlan(doc, { srcObjectId, bp, minDate, maxDate, ltDate, ex
         ? options.stockContext.get('printingPlanDocs')
         : null;
       const allPrintingPlans = batchedPrintingDocsAll
-        ? batchedPrintingDocsAll.filter(d => matchesBatchedPlan(d, { srcObjectId, bp, minDate: effectivePpStartDate, maxDate: endOfDay, excludeIds, isPrinting: true }))
+        ? batchedPrintingDocsAll.filter(d => matchesBatchedPlan(d, { srcObjectId, bp, minDate: activeOpening ? null : effectivePpStartDate, maxDate: endOfDay, excludeIds, isPrinting: true }))
         : await inSession(PrintingPlan.find(allPrintingQuery), session).lean();
       for (const pp of allPrintingPlans) {
+        if (!isStockMovementAfterOpening(pp, asOfDate, importTime)) continue;
         priorPlainPrintingRejected += getPrintingReadyRejectionQtyForCompany(pp, srcObjectId, bp);
-        priorPlainPrintingReady += await getPlanLineAllocation(pp, bp, srcObjectId, true, session);
+        priorPlainPrintingReady += await getPlanLineAllocation(pp, bp, srcObjectId, true, session, { openingTime: importTime });
       }
     }
 
-    const shayonaUseOut = await getShayonaUseOutTotal(srcObjectId, bp._id, { asOfDate, endOfDay, session });
+    const shayonaUseOut = await getShayonaUseOutTotal(srcObjectId, bp._id, { asOfDate, endOfDay, importTime, session });
     const baseOpening = activeOpening ? Number(activeOpening.qty) || 0 : 0;
     const openingStock = baseOpening + totalIncoming - shayonaUseOut - priorCoatingCompleted - priorCoatingRejected - priorPlainPrintingReady - priorPlainPrintingRejected;
     const available = openingStock - sameDayCoated - sameDayCoatingRejected - sameDayPlainPrintingReady - sameDayPlainPrintingRejected;
@@ -1641,6 +1877,9 @@ function matchesBatchedPlan(doc, { srcObjectId, bp, minDate, maxDate, ltDate, ex
       sameDayPrinted: sameDayPlainPrintingReady,
       activeOpeningQty: activeOpening ? activeOpening.qty : null,
       asOfDate: activeOpening ? asOfDate : null,
+      openingImportTime: activeOpening
+        ? (activeOpening.importedAt || activeOpening.updatedAt || activeOpening.createdAt || null)
+        : null,
       isPriorToOpening: Boolean(activeOpening && endOfDay && endOfDay < asOfDate),
       hasTrackingStart: true,
       noTrackingStart: false
@@ -1668,7 +1907,7 @@ function matchesBatchedPlan(doc, { srcObjectId, bp, minDate, maxDate, ltDate, ex
       if (srcObjectId) incomingQuery.billToId = srcObjectId;
       if (endOfDay) incomingQuery.documentDate = { $lte: endOfDay };
       const incomingDocs = canUseIncomingBatch({ stockContext: options.stockContext, companyId: srcObjectId, bottleId: bp._id, session })
-      ? options.stockContext.get('incomingStockDocs').filter(doc => {
+        ? options.stockContext.get('incomingStockDocs').filter(doc => {
           if (srcObjectId && String(doc.billToId) !== String(srcObjectId)) return false;
           if (!doc.items?.some(it => it.bottleId && String(it.bottleId) === String(bMember._id))) return false;
           if (asOfDate) {
@@ -1684,8 +1923,8 @@ function matchesBatchedPlan(doc, { srcObjectId, bp, minDate, maxDate, ltDate, ex
           }
           return true;
         })
-      : await inSession(Incoming.find(incomingQuery), session).lean();
-    const incomings = incomingDocs;
+        : await inSession(Incoming.find(incomingQuery), session).lean();
+      const incomings = incomingDocs;
       let totalIncoming = 0;
       for (const inc of incomings) {
         for (const item of (inc.items || [])) {
@@ -1707,17 +1946,17 @@ function matchesBatchedPlan(doc, { srcObjectId, bp, minDate, maxDate, ltDate, ex
         { 'stockAllocation.bottleName': new RegExp('^' + escapeRegex(bMember.plainBottleName || bMember.bottleName) + '$', 'i') }
       ];
       if (startOfDay && endOfDay) {
-        const priorLpQuery = { isDeleted: { $ne: true }, isExcelViewOnly: { $ne: true }, $or: lpQueryOr, planDate: { $lt: startOfDay } };
+        const priorLpQuery = { isDeleted: { $ne: true }, $or: lpQueryOr, planDate: { $lt: startOfDay } };
         if (excludeIds.length > 0) priorLpQuery._id = { $nin: excludeIds };
         const priorPlans = await inSession(LacquerPlan.find(priorLpQuery), session).lean();
         for (const lp of priorPlans) {
           priorCoatingRejected += getStockRejectionQtyForCompany(lp, srcObjectId, bMember);
-          priorCoatingCompleted += await getPlanLineAllocation(lp, bMember, srcObjectId, false, session);
+          priorCoatingCompleted += await getPlanLineAllocation(lp, bMember, srcObjectId, false, session, { openingTime: importTime });
         }
-        const sameDayLpQuery = { isDeleted: { $ne: true }, isExcelViewOnly: { $ne: true }, $or: lpQueryOr, planDate: { $gte: startOfDay, $lte: endOfDay } };
+        const sameDayLpQuery = { isDeleted: { $ne: true }, $or: lpQueryOr, planDate: { $gte: startOfDay, $lte: endOfDay } };
         const sameDayPlans = await inSession(LacquerPlan.find(sameDayLpQuery), session).lean();
         for (const lp of sameDayPlans) {
-          const coated = await getPlanLineAllocation(lp, bMember, srcObjectId, false, session);
+          const coated = await getPlanLineAllocation(lp, bMember, srcObjectId, false, session, { openingTime: importTime });
           allSameDayCoated += coated;
           const isExcluded = excludeIds.some(id => id.toString() === lp._id.toString());
           if (!isExcluded) {
@@ -1726,13 +1965,13 @@ function matchesBatchedPlan(doc, { srcObjectId, bp, minDate, maxDate, ltDate, ex
           }
         }
       } else {
-        const allLpQuery = { isDeleted: { $ne: true }, isExcelViewOnly: { $ne: true }, $or: lpQueryOr };
+        const allLpQuery = { isDeleted: { $ne: true }, $or: lpQueryOr };
         if (endOfDay) allLpQuery.planDate = { $lte: endOfDay };
         if (excludeIds.length > 0) allLpQuery._id = { $nin: excludeIds };
         const allPlans = await inSession(LacquerPlan.find(allLpQuery), session).lean();
         for (const lp of allPlans) {
           priorCoatingRejected += getStockRejectionQtyForCompany(lp, srcObjectId, bMember);
-          priorCoatingCompleted += await getPlanLineAllocation(lp, bMember, srcObjectId, false, session);
+          priorCoatingCompleted += await getPlanLineAllocation(lp, bMember, srcObjectId, false, session, { openingTime: importTime });
         }
       }
       let priorPlainPrintingReady = 0;
@@ -1748,30 +1987,30 @@ function matchesBatchedPlan(doc, { srcObjectId, bp, minDate, maxDate, ltDate, ex
         { 'stockAllocation.bottleName': new RegExp('^' + escapeRegex(bMember.plainBottleName || bMember.bottleName) + '$', 'i') }
       ];
       if (startOfDay && endOfDay) {
-        const priorPpQuery = { isDeleted: { $ne: true }, isExcelViewOnly: { $ne: true }, coatingShade: { $regex: /^PLAIN$/i }, $or: ppQueryOr, planDate: { $lt: startOfDay } };
+        const priorPpQuery = { isDeleted: { $ne: true }, coatingShade: { $regex: /^PLAIN$/i }, $or: ppQueryOr, planDate: { $lt: startOfDay } };
         if (excludeIds.length > 0) priorPpQuery._id = { $nin: excludeIds };
         const priorPrintingPlans = await inSession(PrintingPlan.find(priorPpQuery), session).lean();
         for (const pp of priorPrintingPlans) {
           priorPlainPrintingRejected += getPrintingReadyRejectionQtyForCompany(pp, srcObjectId, bMember);
-          priorPlainPrintingReady += await getPlanLineAllocation(pp, bMember, srcObjectId, true, session);
+          priorPlainPrintingReady += await getPlanLineAllocation(pp, bMember, srcObjectId, true, session, { openingTime: importTime });
         }
-        const sameDayPpQuery = { isDeleted: { $ne: true }, isExcelViewOnly: { $ne: true }, coatingShade: { $regex: /^PLAIN$/i }, $or: ppQueryOr, planDate: { $gte: startOfDay, $lte: endOfDay } };
+        const sameDayPpQuery = { isDeleted: { $ne: true }, coatingShade: { $regex: /^PLAIN$/i }, $or: ppQueryOr, planDate: { $gte: startOfDay, $lte: endOfDay } };
         const sameDayPrintingPlans = await inSession(PrintingPlan.find(sameDayPpQuery), session).lean();
         for (const pp of sameDayPrintingPlans) {
           sameDayPlainPrintingRejected += getPrintingReadyRejectionQtyForCompany(pp, srcObjectId, bMember);
-          const ready = await getPlanLineAllocation(pp, bMember, srcObjectId, true, session);
+          const ready = await getPlanLineAllocation(pp, bMember, srcObjectId, true, session, { openingTime: importTime });
           allSameDayPlainPrintingReady += ready;
           const isExcluded = excludeIds.some(id => id.toString() === pp._id.toString());
           if (!isExcluded) sameDayPlainPrintingReady += ready;
         }
       } else {
-        const allPpQuery = { isDeleted: { $ne: true }, isExcelViewOnly: { $ne: true }, coatingShade: { $regex: /^PLAIN$/i }, $or: ppQueryOr };
+        const allPpQuery = { isDeleted: { $ne: true }, coatingShade: { $regex: /^PLAIN$/i }, $or: ppQueryOr };
         if (endOfDay) allPpQuery.planDate = { $lte: endOfDay };
         if (excludeIds.length > 0) allPpQuery._id = { $nin: excludeIds };
         const allPrintingPlans = await inSession(PrintingPlan.find(allPpQuery), session).lean();
         for (const pp of allPrintingPlans) {
           priorPlainPrintingRejected += getPrintingReadyRejectionQtyForCompany(pp, srcObjectId, bMember);
-          priorPlainPrintingReady += await getPlanLineAllocation(pp, bMember, srcObjectId, true, session);
+          priorPlainPrintingReady += await getPlanLineAllocation(pp, bMember, srcObjectId, true, session, { openingTime: importTime });
         }
       }
       const shayonaUseOut = await getShayonaUseOutTotal(srcObjectId, bp._id, { asOfDate: null, endOfDay, session });
@@ -1791,8 +2030,10 @@ function matchesBatchedPlan(doc, { srcObjectId, bp, minDate, maxDate, ltDate, ex
       };
     }
 
-    // Check active OpeningStock for this company & member bottle
-    const activeOpening = await resolveActiveOpeningStock(srcObjectId, bMember, session, options);
+    // Check active OpeningStock for this company & member, then apply a newer manual baseline.
+    let activeOpening = await resolveActiveOpeningStock(srcObjectId, bMember, session, options);
+    const manualPlainOpening = await resolveManualPlainStockOpening(srcObjectId, bMember, endOfDay, session);
+    if (manualPlainOpening) activeOpening = manualPlainOpening;
 
     const asOfDate = activeOpening ? new Date(activeOpening.asOfDate) : null;
     if (asOfDate) asOfDate.setUTCHours(0, 0, 0, 0);
@@ -1816,6 +2057,9 @@ function matchesBatchedPlan(doc, { srcObjectId, bp, minDate, maxDate, ltDate, ex
           sameDayPrinted: 0,
           activeOpeningQty: null,
           asOfDate: null,
+          openingImportTime: activeOpening
+            ? (activeOpening.importedAt || activeOpening.updatedAt || activeOpening.createdAt || null)
+            : null,
           isPriorToOpening: false,
           hasTrackingStart: false,
           noTrackingStart: true
@@ -1873,21 +2117,21 @@ function matchesBatchedPlan(doc, { srcObjectId, bp, minDate, maxDate, ltDate, ex
 
     const incomingDocs = canUseIncomingBatch({ stockContext: options.stockContext, companyId: srcObjectId, bottleId: bp._id, session })
       ? options.stockContext.get('incomingStockDocs').filter(doc => {
-          if (srcObjectId && String(doc.billToId) !== String(srcObjectId)) return false;
-          if (!doc.items?.some(it => it.bottleId && String(it.bottleId) === String(bMember._id))) return false;
-          if (asOfDate) {
-            if (importTime) {
-              if (!doc.createdAt || new Date(doc.createdAt) <= new Date(importTime)) return false;
-              if (endOfDay && doc.documentDate && new Date(doc.documentDate) > endOfDay) return false;
-            } else {
-              if (!doc.documentDate || new Date(doc.documentDate) < asOfDate) return false;
-              if (endOfDay && new Date(doc.documentDate) > endOfDay) return false;
-            }
-          } else if (endOfDay) {
-            if (doc.documentDate && new Date(doc.documentDate) > endOfDay) return false;
+        if (srcObjectId && String(doc.billToId) !== String(srcObjectId)) return false;
+        if (!doc.items?.some(it => it.bottleId && String(it.bottleId) === String(bMember._id))) return false;
+        if (asOfDate) {
+          if (importTime) {
+            if (!doc.createdAt || new Date(doc.createdAt) <= new Date(importTime)) return false;
+            if (endOfDay && doc.documentDate && new Date(doc.documentDate) > endOfDay) return false;
+          } else {
+            if (!doc.documentDate || new Date(doc.documentDate) < asOfDate) return false;
+            if (endOfDay && new Date(doc.documentDate) > endOfDay) return false;
           }
-          return true;
-        })
+        } else if (endOfDay) {
+          if (doc.documentDate && new Date(doc.documentDate) > endOfDay) return false;
+        }
+        return true;
+      })
       : await inSession(Incoming.find(incomingQuery), session).lean();
     const incomings = incomingDocs;
     let totalIncoming = 0;
@@ -1897,6 +2141,37 @@ function matchesBatchedPlan(doc, { srcObjectId, bp, minDate, maxDate, ltDate, ex
           totalIncoming += Number(item.totalQty) || (Number(item.qty) * Number(item.box || 1)) || 0;
         }
       }
+    }
+
+    const plainStockQuery = {
+      type: "plain_stock",
+      bottleId: bMember._id,
+      isDeleted: { $ne: true }
+    };
+    if (srcObjectId) plainStockQuery.companyId = srcObjectId;
+    if (asOfDate) {
+      if (manualPlainOpening?.entryId) {
+        const sameDayAfterEdit = { date: asOfDate };
+        if (importTime) sameDayAfterEdit.createdAt = { $gt: new Date(importTime) };
+        const laterDay = { date: { $gt: asOfDate } };
+        if (endOfDay) laterDay.date.$lte = endOfDay;
+        plainStockQuery.$and = [
+          { _id: { $ne: manualPlainOpening.entryId } },
+          { $or: [laterDay, sameDayAfterEdit] }
+        ];
+      } else if (importTime) {
+        plainStockQuery.createdAt = { $gt: new Date(importTime) };
+        if (endOfDay) plainStockQuery.date = { $lte: endOfDay };
+      } else {
+        plainStockQuery.date = { $gte: asOfDate };
+        if (endOfDay) plainStockQuery.date.$lte = endOfDay;
+      }
+    } else if (endOfDay) {
+      plainStockQuery.date = { $lte: endOfDay };
+    }
+    const plainStockEntries = await inSession(SummaryStockEntry.find(plainStockQuery), session).lean();
+    for (const entry of plainStockEntries) {
+      totalIncoming += Number(entry.qty) || 0;
     }
 
     let priorCoatingCompleted = 0;
@@ -1922,7 +2197,6 @@ function matchesBatchedPlan(doc, { srcObjectId, bp, minDate, maxDate, ltDate, ex
       }
       const priorLpQuery = {
         isDeleted: { $ne: true },
-        isExcelViewOnly: { $ne: true },
         $and: priorLpConds
       };
       if (excludeIds.length > 0) priorLpQuery._id = { $nin: excludeIds };
@@ -1930,14 +2204,14 @@ function matchesBatchedPlan(doc, { srcObjectId, bp, minDate, maxDate, ltDate, ex
         ? await inSession(LacquerPlan.find(priorLpQuery), session).lean()
         : [];
       for (const lp of priorPlans) {
+        if (!isStockMovementAfterOpening(lp, asOfDate, importTime)) continue;
         priorCoatingRejected += getStockRejectionQtyForCompany(lp, srcObjectId, bMember);
-        priorCoatingCompleted += await getPlanLineAllocation(lp, bMember, srcObjectId, false, session);
+        priorCoatingCompleted += await getPlanLineAllocation(lp, bMember, srcObjectId, false, session, { openingTime: importTime });
       }
 
       const sameDayMinDate = effectiveLpStartDate && effectiveLpStartDate > startOfDay ? effectiveLpStartDate : startOfDay;
       const sameDayLpQuery = {
         isDeleted: { $ne: true },
-        isExcelViewOnly: { $ne: true },
         $or: lpQueryOr,
         planDate: { $gte: sameDayMinDate, $lte: endOfDay }
       };
@@ -1945,7 +2219,8 @@ function matchesBatchedPlan(doc, { srcObjectId, bp, minDate, maxDate, ltDate, ex
         ? await inSession(LacquerPlan.find(sameDayLpQuery), session).lean()
         : [];
       for (const lp of sameDayPlans) {
-        const coated = await getPlanLineAllocation(lp, bMember, srcObjectId, false, session);
+        if (!isStockMovementAfterOpening(lp, asOfDate, importTime)) continue;
+        const coated = await getPlanLineAllocation(lp, bMember, srcObjectId, false, session, { openingTime: importTime });
         allSameDayCoated += coated;
         const isExcluded = excludeIds.some(id => id.toString() === lp._id.toString());
         if (!isExcluded) {
@@ -1961,13 +2236,13 @@ function matchesBatchedPlan(doc, { srcObjectId, bp, minDate, maxDate, ltDate, ex
 
       const allLpQuery = {
         isDeleted: { $ne: true },
-        isExcelViewOnly: { $ne: true },
         $and: allLpConds
       };
       const allPlans = await inSession(LacquerPlan.find(allLpQuery), session).lean();
       for (const lp of allPlans) {
+        if (!isStockMovementAfterOpening(lp, asOfDate, importTime)) continue;
         priorCoatingRejected += getStockRejectionQtyForCompany(lp, srcObjectId, bMember);
-        priorCoatingCompleted += await getPlanLineAllocation(lp, bMember, srcObjectId, false, session);
+        priorCoatingCompleted += await getPlanLineAllocation(lp, bMember, srcObjectId, false, session, { openingTime: importTime });
       }
     }
 
@@ -1996,7 +2271,6 @@ function matchesBatchedPlan(doc, { srcObjectId, bp, minDate, maxDate, ltDate, ex
       }
       const priorPpQuery = {
         isDeleted: { $ne: true },
-        isExcelViewOnly: { $ne: true },
         $and: priorPpConds
       };
       if (excludeIds.length > 0) priorPpQuery._id = { $nin: excludeIds };
@@ -2004,14 +2278,14 @@ function matchesBatchedPlan(doc, { srcObjectId, bp, minDate, maxDate, ltDate, ex
         ? await inSession(PrintingPlan.find(priorPpQuery), session).lean()
         : [];
       for (const pp of priorPrintingPlans) {
+        if (!isStockMovementAfterOpening(pp, asOfDate, importTime)) continue;
         priorPlainPrintingRejected += getPrintingReadyRejectionQtyForCompany(pp, srcObjectId, bMember);
-        priorPlainPrintingReady += await getPlanLineAllocation(pp, bMember, srcObjectId, true, session);
+        priorPlainPrintingReady += await getPlanLineAllocation(pp, bMember, srcObjectId, true, session, { openingTime: importTime });
       }
 
       const sameDayMinDate = effectiveLpStartDate && effectiveLpStartDate > startOfDay ? effectiveLpStartDate : startOfDay;
       const sameDayPpQuery = {
         isDeleted: { $ne: true },
-        isExcelViewOnly: { $ne: true },
         coatingShade: { $regex: /^PLAIN$/i },
         $or: ppQueryOr,
         planDate: { $gte: sameDayMinDate, $lte: endOfDay }
@@ -2020,8 +2294,9 @@ function matchesBatchedPlan(doc, { srcObjectId, bp, minDate, maxDate, ltDate, ex
         ? await inSession(PrintingPlan.find(sameDayPpQuery), session).lean()
         : [];
       for (const pp of sameDayPrintingPlans) {
+        if (!isStockMovementAfterOpening(pp, asOfDate, importTime)) continue;
         sameDayPlainPrintingRejected += getPrintingReadyRejectionQtyForCompany(pp, srcObjectId, bMember);
-        const ready = await getPlanLineAllocation(pp, bMember, srcObjectId, true, session);
+        const ready = await getPlanLineAllocation(pp, bMember, srcObjectId, true, session, { openingTime: importTime });
         allSameDayPlainPrintingReady += ready;
         const isExcluded = excludeIds.some(id => id.toString() === pp._id.toString());
         if (!isExcluded) {
@@ -2039,17 +2314,17 @@ function matchesBatchedPlan(doc, { srcObjectId, bp, minDate, maxDate, ltDate, ex
 
       const allPpQuery = {
         isDeleted: { $ne: true },
-        isExcelViewOnly: { $ne: true },
         $and: allPpConds
       };
       const allPrintingPlans = await inSession(PrintingPlan.find(allPpQuery), session).lean();
       for (const pp of allPrintingPlans) {
+        if (!isStockMovementAfterOpening(pp, asOfDate, importTime)) continue;
         priorPlainPrintingRejected += getPrintingReadyRejectionQtyForCompany(pp, srcObjectId, bMember);
-        priorPlainPrintingReady += await getPlanLineAllocation(pp, bMember, srcObjectId, true, session);
+        priorPlainPrintingReady += await getPlanLineAllocation(pp, bMember, srcObjectId, true, session, { openingTime: importTime });
       }
     }
 
-    const shayonaUseOut = await getShayonaUseOutTotal(srcObjectId, bp._id, { asOfDate, endOfDay, session });
+    const shayonaUseOut = await getShayonaUseOutTotal(srcObjectId, bMember._id, { asOfDate, endOfDay, importTime, session });
     const baseOpening = activeOpening ? Number(activeOpening.qty) || 0 : 0;
     const openingStock = baseOpening + totalIncoming - shayonaUseOut - priorCoatingCompleted - priorCoatingRejected - priorPlainPrintingReady - priorPlainPrintingRejected;
     const available = openingStock - sameDayCoated - sameDayCoatingRejected - sameDayPlainPrintingReady - sameDayPlainPrintingRejected;
@@ -2067,6 +2342,7 @@ function matchesBatchedPlan(doc, { srcObjectId, bp, minDate, maxDate, ltDate, ex
       sameDayPrinted: sameDayPlainPrintingReady,
       activeOpeningQty: activeOpening ? activeOpening.qty : null,
       asOfDate: activeOpening ? asOfDate : null,
+      openingImportTime: importTime || null,
       isPriorToOpening: Boolean(activeOpening && endOfDay && endOfDay < asOfDate),
       hasTrackingStart: true,
       noTrackingStart: false
@@ -2087,17 +2363,25 @@ function matchesBatchedPlan(doc, { srcObjectId, bp, minDate, maxDate, ltDate, ex
     if (endOfDay) {
       incQuery.$or = [{ documentDate: { $lte: endOfDay } }, { date: { $lte: endOfDay } }];
     }
-    const [incBottleIds, opBottleIds] = await Promise.all([
+    const [incBottleIds, opBottleIds, manualBottleIds] = await Promise.all([
       inSession(Incoming.distinct('items.bottleId', incQuery), session),
       inSession(OpeningStock.distinct('bottleId', {
         company: companyObjId,
         bottleId: candidateIds.length === 1 ? candidateIds[0] : { $in: candidateIds },
         isActive: true
+      }), session),
+      inSession(SummaryStockEntry.distinct('bottleId', {
+        type: 'plain_stock',
+        companyId: companyObjId,
+        bottleId: candidateIds.length === 1 ? candidateIds[0] : { $in: candidateIds },
+        isDeleted: { $ne: true },
+        ...(endOfDay ? { date: { $lte: endOfDay } } : {})
       }), session)
     ]);
     const matchedIdSet = new Set([
       ...(incBottleIds || []).map(id => id.toString()),
-      ...(opBottleIds || []).map(id => id.toString())
+      ...(opBottleIds || []).map(id => id.toString()),
+      ...(manualBottleIds || []).map(id => id.toString())
     ]);
     return candidateBottles.filter(b => matchedIdSet.has(b._id.toString()));
   }
@@ -2108,13 +2392,15 @@ function matchesBatchedPlan(doc, { srcObjectId, bp, minDate, maxDate, ltDate, ex
 
     const isOrderOwner = !targetCompanyId || (srcObjectId && srcObjectId.toString() === targetCompanyId.toString());
     let srcPoolBottles = [bp];
-    if (isOrderOwner) {
+    if (options.singleBottleOnly) {
+      srcPoolBottles = [bp];
+    } else if (isOrderOwner) {
       srcPoolBottles = hasConnections ? poolBottles : [bp];
     } else if (srcObjectId) {
       const matched = await getCompanyBottlesWithRecords(srcObjectId, poolBottles);
       srcPoolBottles = matched;
     }
-    const srcHasConn = hasConnections || srcPoolBottles.length > 1;
+    const srcHasConn = !options.singleBottleOnly && (hasConnections || srcPoolBottles.length > 1);
 
     if (srcHasConn) {
       let srcOpening = 0;
@@ -2149,6 +2435,7 @@ function matchesBatchedPlan(doc, { srcObjectId, bp, minDate, maxDate, ltDate, ex
           remaining: srcRemaining,
           sameDayCoated: srcSameDayCoated,
           sameDayPrinted: srcSameDayPrinted,
+          openingImportTime: bottleBreakdown.find(item => item.openingImportTime)?.openingImportTime || null,
           bottleBreakdown
         });
       }
@@ -2162,6 +2449,7 @@ function matchesBatchedPlan(doc, { srcObjectId, bp, minDate, maxDate, ltDate, ex
       if (srcObjectId) {
         sourcesBreakdown.push({
           ...sRes,
+          openingImportTime: sRes.openingImportTime || sRes.asOfDate || null,
           bottleBreakdown: [{
             bottleId: bp._id,
             bottleName: bp.plainBottleName || bp.bottleName,
@@ -2261,6 +2549,7 @@ function matchesBatchedPlan(doc, { srcObjectId, bp, minDate, maxDate, ltDate, ex
     : [];
   const resObj = {
     openingStock: combinedOpening,
+    openingImportTime: sourcesBreakdown.find(source => source.openingImportTime)?.openingImportTime || null,
     plainStock: combinedAvailable,
     available: combinedAvailable,
     remaining: combinedRemaining,
@@ -2379,8 +2668,8 @@ async function replayStockAllocations(bottleRef, startDate, extraCompanyIds = []
 
     // 1. Fetch future plans (>= startCutoff)
     const [futureLacquer, futurePrinting] = await Promise.all([
-      inSession(LacquerPlan.find({ isDeleted: false, isExcelViewOnly: { $ne: true }, $and: [bottleMatchCondition, { planDate: { $gte: startCutoff } }] }), session).lean(),
-      inSession(PrintingPlan.find({ isDeleted: false, isExcelViewOnly: { $ne: true }, coatingShade: { $regex: /^PLAIN$/i }, $and: [bottleMatchCondition, { planDate: { $gte: startCutoff } }] }), session).lean()
+      inSession(LacquerPlan.find({ isDeleted: false, $and: [bottleMatchCondition, { planDate: { $gte: startCutoff } }] }), session).lean(),
+      inSession(PrintingPlan.find({ isDeleted: false, coatingShade: { $regex: /^PLAIN$/i }, $and: [bottleMatchCondition, { planDate: { $gte: startCutoff } }] }), session).lean()
     ]);
 
     // 2. Identify all involved company IDs
@@ -2431,7 +2720,6 @@ async function replayStockAllocations(bottleRef, startDate, extraCompanyIds = []
     const [priorLacquer, priorPrinting] = await Promise.all([
       inSession(LacquerPlan.find({
         isDeleted: false,
-        isExcelViewOnly: { $ne: true },
         $and: [
           bottleMatchCondition,
           { planDate: { $lt: startCutoff } },
@@ -2450,7 +2738,6 @@ async function replayStockAllocations(bottleRef, startDate, extraCompanyIds = []
       }), session).lean(),
       inSession(PrintingPlan.find({
         isDeleted: false,
-        isExcelViewOnly: { $ne: true },
         coatingShade: { $regex: /^PLAIN$/i },
         $and: [
           bottleMatchCondition,
@@ -2818,7 +3105,6 @@ async function reconcileAllActiveStock(options = {}) {
 
     const lacquers = await LacquerPlan.find({
       isDeleted: false,
-      isExcelViewOnly: { $ne: true },
       $or: [
         { updatedAt: { $gte: cutoffDate } },
         { createdAt: { $gte: cutoffDate } }
@@ -2834,7 +3120,6 @@ async function reconcileAllActiveStock(options = {}) {
 
     const printings = await PrintingPlan.find({
       isDeleted: false,
-      isExcelViewOnly: { $ne: true },
       $or: [
         { updatedAt: { $gte: cutoffDate } },
         { createdAt: { $gte: cutoffDate } }
@@ -3054,7 +3339,7 @@ async function validateStockAllocation(planDate, bottleRef, companyId, stockSour
   let stockRes;
   if (!session && !excludedPlanId) {
     const dateKey = planDate ? new Date(planDate).toISOString().slice(0, 10) : '';
-    const sKey = `livePlain:${bp._id}:${sources.slice().sort().join(',')}:${dateKey}:${options.processType || ''}:${options.useResolvedBottleDoc ? '1' : '0'}`;
+    const sKey = `livePlain:${getStockVersion()}:${bp._id}:${sources.slice().sort().join(',')}:${dateKey}:${options.processType || ''}:${options.useResolvedBottleDoc ? '1' : '0'}`;
     if (options.stockContext && options.stockContext.has(sKey)) {
       stockRes = options.stockContext.get(sKey);
     } else {
@@ -3092,8 +3377,8 @@ async function validateStockAllocation(planDate, bottleRef, companyId, stockSour
   const reqQty = Number(requestedQty) || 0;
   let finalAllocation = [];
 
-  // If date is before opening stock date or line has no tracking start, no stock warnings or availability blocks apply
-  if (stockRes.isPriorToOpening || stockRes.noTrackingStart) {
+  // Dates before the opening stock date remain exempt; an untracked source has zero available stock.
+  if (stockRes.isPriorToOpening) {
     const defaultAlloc = userAllocation && Array.isArray(userAllocation) && userAllocation.length > 0
       ? userAllocation.map(a => ({
         companyId: a.companyId,
@@ -3167,7 +3452,7 @@ async function validateStockAllocation(planDate, bottleRef, companyId, stockSour
           throw new Error(`Cannot reduce ${lineAvail ? lineAvail.label : compName} below carried quantity of ${carriedLinePart} (entered ${q})`);
         }
         const netLineToCheck = Math.max(0, q - carriedLinePart);
-        if (!lineAvail?.noTrackingStart && netLineToCheck > 0 && netLineToCheck > lineAvailable) {
+        if (netLineToCheck > 0 && netLineToCheck > lineAvailable) {
           throw new Error(`Only ${Math.max(0, lineAvailable)} bottles available from ${lineAvail ? lineAvail.label : compName} (requested ${netLineToCheck})`);
         }
         sum += q;
@@ -3227,7 +3512,7 @@ async function validateStockAllocation(planDate, bottleRef, companyId, stockSour
         throw new Error(`Cannot reduce ${label} below carried quantity of ${carriedLinePart} (entered ${q})`);
       }
       const netToCheck = Math.max(0, q - carriedLinePart);
-      if (!lineAvail?.noTrackingStart && netToCheck > 0 && netToCheck > avail) {
+      if (netToCheck > 0 && netToCheck > avail) {
         throw new Error(`Only ${Math.max(0, avail)} bottles available from ${label} (requested ${netToCheck})`);
       }
       sum += q;
@@ -3423,13 +3708,19 @@ const getStockAllocationLineKey = allocation => {
   return companyId && bottleId ? `${companyId}_${bottleId}` : "";
 };
 
-const getSelectedStockAllocations = row => [
-  ...(Array.isArray(row?.stockAllocation) ? row.stockAllocation : []),
-  ...(Array.isArray(row?.stockAllocationInitial) ? row.stockAllocationInitial : []),
-  ...(Array.isArray(row?.qtyEntries) ? row.qtyEntries.flatMap(entry =>
-    Array.isArray(entry?.stockAllocation) ? entry.stockAllocation : []
-  ) : [])
-];
+const getSelectedStockAllocations = row => {
+  const currentAllocations = Array.isArray(row?.stockAllocation) ? row.stockAllocation : [];
+  const initialAllocations = Array.isArray(row?.stockAllocationInitial) ? row.stockAllocationInitial : [];
+  const entryAllocations = Array.isArray(row?.qtyEntries)
+    ? row.qtyEntries.flatMap(entry => Array.isArray(entry?.stockAllocation) ? entry.stockAllocation : [])
+    : [];
+
+  return [
+    ...(currentAllocations.length > 0 ? currentAllocations : initialAllocations),
+    ...(currentAllocations.length > 0 || initialAllocations.length > 0 ? [] : entryAllocations),
+    ...(Array.isArray(row?.carriedStockAllocation) ? row.carriedStockAllocation : [])
+  ];
+};
 
 async function computeSelectedPlainStock(
   bottle,
@@ -3493,7 +3784,8 @@ async function computeSelectedPlainStock(
 
       for (const line of stockLines) {
         const lineSourceId = normalizeStockId(line?.companyId);
-        if (rowSources.has(lineSourceId) || lineSourceId === ownerId) {
+        const sourceMatches = rowSources.has(lineSourceId) || lineSourceId === ownerId;
+        if (sourceMatches && (line?.isDefault || !line?.isConnected)) {
           if (line?.key) selectedLineKeys.add(String(line.key));
         }
       }
@@ -3550,6 +3842,9 @@ async function computeSelectedPlainStock(
   return {
     stock,
     sourceIds,
+    openingImportTime: stock?.openingImportTime ||
+      stock?.sources?.find(source => source.openingImportTime)?.openingImportTime ||
+      null,
     selectedLines,
     selectedLineKeys: Array.from(selectedLineKeys),
     plainStock: selectedStock.plainStock,
@@ -3614,7 +3909,7 @@ async function computePlanBottleBreakdowns(rows, {
 
   // 1. Derive lines for all rows
   const derivedPlans = await Promise.all(plans.map(async r => {
-    if (!r || r.isExcelViewOnly || (plainOnly && normalizeBottleBreakdownName(r.coatingShade) !== "PLAIN")) {
+    if (!r || (plainOnly && normalizeBottleBreakdownName(r.coatingShade) !== "PLAIN")) {
       return null;
     }
     const isRowPrinting = Boolean(
@@ -3629,7 +3924,7 @@ async function computePlanBottleBreakdowns(rows, {
   const groups = new Map();
   for (let idx = 0; idx < plans.length; idx++) {
     const r = plans[idx];
-    if (!r || r.isExcelViewOnly || (plainOnly && normalizeBottleBreakdownName(r.coatingShade) !== "PLAIN")) {
+    if (!r || (plainOnly && normalizeBottleBreakdownName(r.coatingShade) !== "PLAIN")) {
       continue;
     }
     const compId = r.canonicalCompanyId || r.companyId?._id || r.companyId;
@@ -3833,7 +4128,8 @@ async function deductDraftQuantitiesFromLines(lines = [], draftRows = [], {
   quantitySelector,
   rejectionSelector,
   isPrinting = false,
-  session = null
+  session = null,
+  openingTime = null
 } = {}) {
   const getRej = rejectionSelector || (row => {
     if (row.rejectionQty !== undefined && row.rejectionQty !== null && row.rejectionQty !== '') return Number(row.rejectionQty) || 0;
@@ -3854,9 +4150,23 @@ async function deductDraftQuantitiesFromLines(lines = [], draftRows = [], {
   const deductionByLineKey = new Map();
 
   for (const r of (draftRows || [])) {
+    if (openingTime && r.draftKey === undefined) {
+      const rowDate = r.planDate ? new Date(r.planDate) : null;
+      const openingDay = new Date(openingTime);
+      openingDay.setUTCHours(0, 0, 0, 0);
+      if (rowDate && !Number.isNaN(rowDate.getTime())) {
+        rowDate.setUTCHours(0, 0, 0, 0);
+        if (rowDate >= openingDay) continue;
+      }
+    }
+
     // Unified line derivation: every row has lines[] = { carriedQty, newQty, totalQty }
     let rowLines = [];
-    if (Array.isArray(r.lines) && r.lines.length > 0 && r.lines.some(l => l.newQty !== undefined)) {
+    const postOpeningPlan = getPostOpeningAllocationPlan(r, isPrinting, openingTime, r.planDate);
+    if (postOpeningPlan) {
+      const derived = await deriveRowLines(postOpeningPlan, session, isPrinting);
+      rowLines = derived?.lines || [];
+    } else if (Array.isArray(r.lines) && r.lines.length > 0 && r.lines.some(l => l.newQty !== undefined)) {
       rowLines = r.lines;
     } else {
       const derived = await deriveRowLines(r, session, isPrinting);
@@ -3864,10 +4174,9 @@ async function deductDraftQuantitiesFromLines(lines = [], draftRows = [], {
     }
 
     if (rowLines && rowLines.length > 0) {
+      const netQtyByLineKey = new Map();
       for (const rl of rowLines) {
         const netQty = Number(rl.newQty) || 0;
-        if (netQty <= 0) continue;
-
         const matched = clonedLines.find(l =>
           (rl.key && l.key === rl.key) ||
           (String(rl.companyId) === String(l.companyId) &&
@@ -3876,6 +4185,11 @@ async function deductDraftQuantitiesFromLines(lines = [], draftRows = [], {
         );
         const lKey = matched ? matched.key : (clonedLines.find(l => l.isDefault)?.key || clonedLines[0]?.key);
         if (lKey) {
+          netQtyByLineKey.set(lKey, (netQtyByLineKey.get(lKey) || 0) + netQty);
+        }
+      }
+      for (const [lKey, netQty] of netQtyByLineKey) {
+        if (netQty !== 0) {
           deductionByLineKey.set(lKey, (deductionByLineKey.get(lKey) || 0) + netQty);
         }
       }
@@ -3979,6 +4293,7 @@ function evaluateStockWarning({
   availableStock = null,
   skipWarning = false,
   completedLabel = "Coating completed",
+  requirementLabel = "Total order",
   stockLabel = "Plain stock",
   sourceMessage = ""
 } = {}) {
@@ -3990,7 +4305,7 @@ function evaluateStockWarning({
   const stockWarning = !skipWarning && available !== null && need > available;
   const shortBy = stockWarning ? Math.max(0, need - available) : 0;
   const warningMessage = stockWarning
-    ? `Total order: ${totalOrder} · ${completedLabel}: ${completed} · Need: ${need} · ${stockLabel}: ${available} · Short by: ${shortBy}${sourceMessage ? ` · Sources: ${sourceMessage}` : ""}`
+    ? `${requirementLabel}: ${totalOrder}${completedLabel ? ` · ${completedLabel}: ${completed}` : ""} · Need: ${need} · ${stockLabel}: ${available} · Short by: ${shortBy}${sourceMessage ? ` · Sources: ${sourceMessage}` : ""}`
     : "";
 
   return {
@@ -4082,6 +4397,8 @@ async function loadIncomingStockBatch(stockKeys = [], { session = null } = {}) {
 
 function canUseIncomingBatch({ stockContext, companyId, bottleId, session }) {
   if (session || !stockContext || typeof stockContext.get !== 'function') return false;
+  const contextStockVersion = stockContext.get('stockVersion');
+  if (contextStockVersion !== undefined && contextStockVersion !== getStockVersion()) return false;
   if (!stockContext.get('incomingStockDocs')) return false;
   const cov = stockContext.get('incomingStockCoverage');
   if (!cov || !cov.complete) return false;
@@ -4091,6 +4408,8 @@ function canUseIncomingBatch({ stockContext, companyId, bottleId, session }) {
 
 function canUsePlanBatch({ stockContext, companyId, key, session }) {
   if (session || !stockContext || typeof stockContext.get !== 'function') return false;
+  const contextStockVersion = stockContext.get('stockVersion');
+  if (contextStockVersion !== undefined && contextStockVersion !== getStockVersion()) return false;
   if (!stockContext.get(key)) return false;
   const cov = stockContext.get('planBatchCoverage');
   if (!cov || !cov.complete || !companyId) return false;
@@ -4102,7 +4421,9 @@ async function resolveActiveOpeningStock(companyId, bottle, session = null, opti
   const canonicalName = bottle.plainBottleName || bottle.bottleName;
   const key = `${String(companyId)}:${String(bottle._id)}`;
   const opBatchMap = options.openingStockMap || (options.stockContext && typeof options.stockContext.get === 'function' ? options.stockContext.get('openingStockMap') : null);
-  if (!session && opBatchMap && opBatchMap.has(key)) {
+  const contextStockVersion = options.stockContext?.get?.('stockVersion');
+  const openingBatchIsCurrent = contextStockVersion === undefined || contextStockVersion === getStockVersion();
+  if (!session && openingBatchIsCurrent && opBatchMap && opBatchMap.has(key)) {
     return opBatchMap.get(key);
   }
   return inSession(OpeningStock.findOne({
@@ -4113,6 +4434,30 @@ async function resolveActiveOpeningStock(companyId, bottle, session = null, opti
     ],
     isActive: true
   }), session).lean();
+}
+
+async function resolveManualPlainStockOpening(companyId, bottle, endOfDay, session = null) {
+  if (!companyId || !bottle?._id) return null;
+  const filter = {
+    type: "plain_stock",
+    companyId,
+    bottleId: bottle._id,
+    isDeleted: { $ne: true },
+  };
+  if (endOfDay) filter.date = { $lte: endOfDay };
+
+  const entry = await inSession(
+    SummaryStockEntry.findOne(filter).sort({ date: -1, updatedAt: -1, createdAt: -1 }),
+    session
+  ).lean();
+  if (!entry) return null;
+
+  return {
+    entryId: entry._id,
+    qty: Number(entry.allocatedQty ?? entry.qty) || 0,
+    asOfDate: entry.date,
+    importedAt: entry.updatedAt || entry.createdAt,
+  };
 }
 
 /**
@@ -4203,6 +4548,8 @@ module.exports = {
   getPrintingReadyRejectionAllocations,
   getStockRejectionQtyForCompany,
   getPrintingReadyRejectionQtyForCompany,
+  isStockMovementAfterOpening,
+  resolveManualPlainStockOpening,
   reconcileAllActiveStock,
   evaluateStockWarning,
   loadIncomingStockBatch,

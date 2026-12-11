@@ -12,12 +12,13 @@ const PrintingColor = require('../models/PrintingColor');
 const Variant = require('../models/Variant');
 const PlainBottleStock = require('../models/PlainBottleStock');
 const { resolveBottleAndShade } = require('../utils/bottleShadeParser');
-const { recomputePlainStock } = require('../utils/stockRecompute');
+const { recomputePlainStock, replayStockAllocations, computeLivePlainStock } = require('../utils/stockRecompute');
 const {
     buildLacquerPrintingIdentity,
     getLacquerPrintingDayRange
 } = require('../utils/lacquerPrintingIdentity');
 const { isPrintingProcess } = require('../utils/processRouting');
+const { resolvePlanVariants } = require('../utils/variantLinkingHelper');
 const {
     calculateBalanceToMake,
     getCoatingCompletedQty
@@ -68,7 +69,6 @@ const linkImportedPrintingPlan = async plan => {
         lacquerPlanId: lacquerPlan._id,
         _id: { $ne: plan._id },
         isDeleted: { $ne: true },
-        isExcelViewOnly: { $ne: true }
     });
     if (alreadyLinked) return 'unmatched';
 
@@ -182,9 +182,11 @@ exports.importPreview = async (req, res) => {
             return String(str).toUpperCase().replace(/[^A-Z0-9]/g, '');
         };
         allBottles.forEach(b => {
-            const namesToMap = (b.bottleNames && b.bottleNames.length > 0)
-                ? b.bottleNames
-                : [b.bottleName, b.plainBottleName].filter(Boolean);
+            const namesToMap = Array.from(new Set([
+                b.bottleName,
+                b.plainBottleName,
+                ...(b.bottleNames || [])
+            ].filter(Boolean)));
 
             const stock = allPlainStocks.find(s => String(s.bottleId) === String(b._id));
 
@@ -689,7 +691,7 @@ exports.importPreview = async (req, res) => {
 
 
                     // Extract values safely with merged-cell support
-                    const getMergedValue = (propKey) => {
+                    const getMergedValue = (propKey, allowMerge = true) => {
                         let colIndex = colMap[propKey];
                         if (colIndex === undefined || colIndex === null) return null;
 
@@ -697,7 +699,7 @@ exports.importPreview = async (req, res) => {
                             return row[colIndex];
                         }
 
-                        if (sheet['!merges']) {
+                        if (allowMerge && sheet['!merges']) {
                             for (let merge of sheet['!merges']) {
                                 if (colIndex >= merge.s.c && colIndex <= merge.e.c) {
                                     if (i >= merge.s.r && i <= merge.e.r) {
@@ -828,7 +830,13 @@ exports.importPreview = async (req, res) => {
                             // so that the parser can inherit it.
                             let parseVal = ownBottleValue || '';
 
-                            const res = resolveBottleAndShade(parseVal, activeGroup, activeShade, matchBottleNameFromMaster);
+                            const res = resolveBottleAndShade(
+                                parseVal,
+                                activeGroup,
+                                activeShade,
+                                matchBottleNameFromMaster,
+                                masterShadesSet
+                            );
 
                             rowBottle = res.bottleName;
                             rowShade = res.coatingShade;
@@ -969,14 +977,18 @@ exports.importPreview = async (req, res) => {
                             });
                         }
 
-                        const getNum = (prop) => {
-                            const val = getMergedValue(prop);
+                        const getNum = (prop, allowMerge = true) => {
+                            const val = getMergedValue(prop, allowMerge);
                             if (val === null || val === undefined || val === '') return null;
                             const num = parseFloat(val);
                             return isNaN(num) ? null : num;
                         };
 
-                        let plainBottleStock = getNum('plainBottleStock');
+                        // Determine if this is a PLAIN coating shade (which uses merged stock values)
+                        // Non-PLAIN shades (TR.RED, TR.BROWN, etc.) use only explicit cell values
+                        const isPlainShade = coatingShade && String(coatingShade).trim().toUpperCase() === 'PLAIN';
+                        
+                        let plainBottleStock = getNum('plainBottleStock', isPlainShade);
                         let boxQty = getNum('boxQty');
 
                         // Fallback to Master exactly like Lacquer Plan
@@ -1004,6 +1016,18 @@ exports.importPreview = async (req, res) => {
                         const isPlainCoating = normalizedCoatingShade === 'PLAIN';
                         const stockCellIsMerged = stockSource === 'MERGED_CELL';
                         const stockGroupAllowed = isPlainCoating && stockCellIsMerged;
+                        const stockMerge = stockCellIsMerged
+                            ? (sheet['!merges'] || []).find(merge =>
+                                colMap['plainBottleStock'] !== undefined &&
+                                colMap['plainBottleStock'] >= merge.s.c &&
+                                colMap['plainBottleStock'] <= merge.e.c &&
+                                i >= merge.s.r &&
+                                i <= merge.e.r
+                            )
+                            : null;
+                        if (stockGroupAllowed && stockMerge && i !== stockMerge.s.r) {
+                            plainBottleStock = null;
+                        }
 
                         console.log("[PRINTING STOCK GROUP DEBUG]", {
                             excelRow: i + 1,
@@ -1011,7 +1035,7 @@ exports.importPreview = async (req, res) => {
                             coatingShade: coatingShade,
                             normalizedCoatingShade,
                             isPlainCoating,
-                            rawStock: getMergedValue('plainBottleStock'),
+                            rawStock: getMergedValue('plainBottleStock', true), // Always log the merged value for debug
                             normalizedStock: plainBottleStock,
                             stockCellIsMerged,
                             stockMergeRange: null, // Just placeholder
@@ -1026,6 +1050,11 @@ exports.importPreview = async (req, res) => {
                         let noOfBoxes = getNum('noOfBoxes');
                         let readyBoxes = getNum('readyBoxes');
                         let balanceToMake = getNum('balanceToMake');
+                        if (isPlainCoating && orderQty !== null) {
+                            balanceToMake = calculateBalanceToMake(orderQty, producedQty);
+                        } else if (balanceToMake === null && orderQty !== null) {
+                            balanceToMake = calculateBalanceToMake(orderQty, producedQty);
+                        }
 
                         const compNameStr = currentCompany ? currentCompany.name : 'Unknown';
                         let effectiveParentIdx = parentRowIdx;
@@ -1036,6 +1065,7 @@ exports.importPreview = async (req, res) => {
 
                         const record = {
                             sourceGroupId,
+                            groupId: isPlainCoating ? sourceGroupId : null,
                             excelRowNumber: i + 1,
                             company: compNameStr,
                             companyId: currentCompany ? currentCompany._id : null,
@@ -1167,6 +1197,47 @@ exports.importPreview = async (req, res) => {
         const dates = Object.values(dateMap);
         dates.sort((a, b) => new Date(a.date) - new Date(b.date));
 
+        // Pre-fetch live stock for PLAIN shades in preview
+        const liveStockByBottle = new Map();
+        for (const r of allRows) {
+            const isPlainCoating = (r.coatingShade || '').trim().toUpperCase() === 'PLAIN';
+            if (isPlainCoating && r.bottleName && r.companyId) {
+                const stockDate = r.date ? new Date(r.date).toISOString().slice(0, 10) : new Date().toISOString().slice(0, 10);
+                const cacheKey = `${r.bottleName}|${r.companyId}|${stockDate}`;
+                if (!liveStockByBottle.has(cacheKey)) {
+                    try {
+                        const liveStock = await computeLivePlainStock(
+                            r.bottleName,
+                            [r.companyId],
+                            r.date || new Date(),
+                            null,
+                            null,
+                            { includeNonSupplierSources: true, useResolvedBottleDoc: true, allowMissingBottle: true }
+                        );
+                        const availableQty = Number(liveStock?.available ?? liveStock?.plainStock ?? liveStock) || 0;
+                        liveStockByBottle.set(cacheKey, availableQty);
+                    } catch (err) {
+                        console.warn(`Failed to fetch live plain stock for ${r.bottleName}/${r.companyId}:`, err.message);
+                        liveStockByBottle.set(cacheKey, 0);
+                    }
+                }
+            }
+        }
+        
+        // Enhance rows with live stock for PLAIN shades
+        for (const r of allRows) {
+            const isPlainCoating = (r.coatingShade || '').trim().toUpperCase() === 'PLAIN';
+            if (isPlainCoating && r.bottleName && r.companyId) {
+                const stockDate = r.date ? new Date(r.date).toISOString().slice(0, 10) : new Date().toISOString().slice(0, 10);
+                const cacheKey = `${r.bottleName}|${r.companyId}|${stockDate}`;
+                const liveStock = liveStockByBottle.get(cacheKey);
+                if (liveStock !== undefined) {
+                    r.plainBottleStock = liveStock;
+                    r.livePlainStock = liveStock;
+                }
+            }
+        }
+
         // Fetch existing counts for each date
         for (const d of dates) {
             if (d.date !== 'Unknown Date') {
@@ -1220,6 +1291,7 @@ exports.commitImport = async (req, res) => {
         let totalSkipped = 0;
         const syncSummary = { linked: 0, unmatched: 0, ambiguous: 0, historyConflict: 0 };
         const importedResults = [];
+        const unresolvedVariants = [];
 
         for (const item of datesToImport) {
             const { date, rows, replaceExisting } = item;
@@ -1250,14 +1322,15 @@ exports.commitImport = async (req, res) => {
             const existingExcelRows = await PrintingPlan.find({
                 planDate: { $gte: startOfDay, $lte: endOfDay },
                 isDeleted: { $ne: true },
-                isExcelViewOnly: { $ne: true },
                 originalImportedValues: { $exists: true, $ne: null }
             }).select('companyId bottleName printingToBeDone coatingShade orderQty originalImportedValues').lean();
 
             const existingCounts = new Map();
-            for (const ex of existingExcelRows) {
-                const sig = makeImportSig(ex, ex.originalImportedValues);
-                existingCounts.set(sig, (existingCounts.get(sig) || 0) + 1);
+            if (!replaceExisting) {
+                for (const ex of existingExcelRows) {
+                    const sig = makeImportSig(ex, ex.originalImportedValues);
+                    existingCounts.set(sig, (existingCounts.get(sig) || 0) + 1);
+                }
             }
             let dateSkipped = 0;
 
@@ -1291,10 +1364,61 @@ exports.commitImport = async (req, res) => {
             // Pre-fetch brands
             const companyIds = [...new Set(validRows.map(r => r.companyId).filter(Boolean))];
             const allBrands = await Brand.find({ companyId: { $in: companyIds } });
+            const brandsByRow = validRows.map(p => allBrands.find(b =>
+                String(b.name || '').trim().toUpperCase() === String(p.brandName || '').trim().toUpperCase() &&
+                String(b.companyId || '') === String(p.companyId || '')
+            ) || null);
+            const variantResolutions = await resolvePlanVariants(validRows.map((p, index) => ({
+                ...p,
+                brandId: brandsByRow[index]?._id || null,
+                variantId: null
+            })));
+            validRows.forEach((row, rowIndex) => {
+                if (variantResolutions[rowIndex]?.resolvedVariantId) return;
+                unresolvedVariants.push({
+                    date,
+                    rowNumber: row.excelRowNumber,
+                    companyName: row.companyName || '',
+                    brandName: row.brandName || '',
+                    bottleName: row.bottleName || '',
+                    typedVariantName: row.printingToBeDone || '',
+                    coatingShade: row.coatingShade || '',
+                    reason: variantResolutions[rowIndex]?.variantResolutionReason || 'not_in_master'
+                });
+            });
 
             const newPlans = [];
             const newComponents = [];
+            
+            // Pre-fetch live stock for all PLAIN shade entries
+            const plainStockByBottle = new Map();
             for (const p of validRows) {
+                const isPlainCoating = (p.coatingShade || '').trim().toUpperCase() === 'PLAIN';
+                if (isPlainCoating && p.bottleName && p.companyId) {
+                    const stockDate = p.date ? new Date(p.date).toISOString().slice(0, 10) : new Date().toISOString().slice(0, 10);
+                    const cacheKey = `${p.bottleName}|${p.companyId}|${stockDate}`;
+                    if (!plainStockByBottle.has(cacheKey)) {
+                        try {
+                            const liveStock = await computeLivePlainStock(
+                                p.bottleName,
+                                [p.companyId],
+                                p.date || new Date(),
+                                null,
+                                null,
+                                { includeNonSupplierSources: true, useResolvedBottleDoc: true, allowMissingBottle: true }
+                            );
+                            const availableQty = Number(liveStock?.available ?? liveStock?.plainStock ?? liveStock) || 0;
+                            plainStockByBottle.set(cacheKey, availableQty);
+                        } catch (err) {
+                            console.warn(`Failed to fetch live plain stock for ${p.bottleName}/${p.companyId}:`, err.message);
+                            plainStockByBottle.set(cacheKey, 0);
+                        }
+                    }
+                }
+            }
+            
+            for (let rowIndex = 0; rowIndex < validRows.length; rowIndex++) {
+                const p = validRows[rowIndex];
                 const sig = makeImportSig(p, {
                     plainBottleStock: p.plainBottleStock,
                     producedQty: p.producedQty,
@@ -1315,18 +1439,38 @@ exports.commitImport = async (req, res) => {
                     continue;
                 }
                 const planId = new mongoose.Types.ObjectId();
+                
+                // Determine actual stock to use: live stock for PLAIN, Excel value for others
+                const isPlainCoating = (p.coatingShade || '').trim().toUpperCase() === 'PLAIN';
+                let effectiveStock = p.plainBottleStock;
+                if (isPlainCoating && p.bottleName && p.companyId) {
+                    const stockDate = p.date ? new Date(p.date).toISOString().slice(0, 10) : new Date().toISOString().slice(0, 10);
+                    const cacheKey = `${p.bottleName}|${p.companyId}|${stockDate}`;
+                    effectiveStock = plainStockByBottle.get(cacheKey) ?? p.plainBottleStock;
+                }
+                
                 const planToSave = new PrintingPlan({
                     _id: planId,
                     planDate: p.date,
                     sourceGroupId: p.sourceGroupId,
+                    groupId: p.groupId || null,
                     companyId: p.companyId,
                     bottleName: p.bottleName,
                     brandName: p.brandName,
+                    variantId: variantResolutions[rowIndex]?.resolvedVariantId
+                        ? new mongoose.Types.ObjectId(variantResolutions[rowIndex].resolvedVariantId)
+                        : undefined,
                     printingToBeDone: p.printingToBeDone,
                     textColor: p.textColor,
                     coatingShade: p.coatingShade,
-                    plainBottleStock: p.plainBottleStock,
-                    importedStock: (p.plainBottleStock !== null && p.plainBottleStock !== undefined && Number(p.plainBottleStock) > 0) ? Number(p.plainBottleStock) : null,
+                    plainBottleStock: isPlainCoating ? null : effectiveStock,
+                    // For PLAIN shades: do NOT store importedStock to force dynamic calculation
+                    // For non-PLAIN: store Excel value for independent stock tracking
+                    importedStock: (isPlainCoating
+                        ? null
+                        : (effectiveStock !== null && effectiveStock !== undefined && Number.isFinite(Number(effectiveStock)) && Number(effectiveStock) >= 0)
+                            ? Number(effectiveStock)
+                            : null),
                     orderQty: p.orderQty,
                     balanceToMake: p.balanceToMake,
                     producedQty: p.producedQty,
@@ -1353,17 +1497,11 @@ exports.commitImport = async (req, res) => {
                       textColor: p.textColor,
                       coatingShade: p.coatingShade
                     },
+                    appliedStockDeduction: 0,
                     isEditedAfterImport: false
                 });
 
-                if (p.companyId) {
-                    const normalizedBrandName = String(p.brandName || '').trim().toUpperCase();
-                    const brand = allBrands.find(b =>
-                        String(b.name || '').trim().toUpperCase() === normalizedBrandName &&
-                        b.companyId.toString() === p.companyId
-                    );
-                    if (brand) planToSave.brandId = brand._id;
-                }
+                if (brandsByRow[rowIndex]) planToSave.brandId = brandsByRow[rowIndex]._id;
 
                 if (p.sourceGroupId && String(p.sourceGroupId).toUpperCase().includes('SHRENO')) {
                     console.log("[SHRENO DB PRINT VALUE]", {
@@ -1394,17 +1532,40 @@ exports.commitImport = async (req, res) => {
                     await PrintingPlanComponent.insertMany(newComponents);
                 }
 
+                // Resolve and populate bottleId for each imported plan
+                const { resolveBottlePerBoxDoc } = require("../utils/stockRecompute");
+                for (const plan of insertedPlans) {
+                    if (plan.bottleName && !plan.plainBottleId && !plan.bottleId) {
+                        try {
+                            const resolvedBottle = await resolveBottlePerBoxDoc(plan.bottleName);
+                            if (resolvedBottle) {
+                                plan.plainBottleId = resolvedBottle._id;
+                                plan.bottleId = resolvedBottle._id;
+                                await plan.save();
+                            }
+                        } catch (err) {
+                            console.error(`Failed to resolve bottle "${plan.bottleName}" for plan ${plan._id}:`, err.message);
+                        }
+                    }
+                }
+
                 for (const plan of insertedPlans) {
                     const result = await linkImportedPrintingPlan(plan);
                     syncSummary[result] += 1;
                 }
-                
-                // Sync plain stock deduction for PLAIN shade rows
+
                 for (const plan of insertedPlans) {
-                  const isPlainShade = (plan.coatingShade || "").trim().toUpperCase() === "PLAIN";
-                  if (isPlainShade && plan.bottleName && plan.companyId) {
-                    await recomputePlainStock(plan.bottleName, plan.companyId, req.user?._id);
-                  }
+                    if ((plan.coatingShade || '').trim().toUpperCase() === 'PLAIN' && plan.bottleName && plan.companyId) {
+                        await replayStockAllocations(
+                            plan.bottleName,
+                            plan.planDate,
+                            [plan.companyId, ...(plan.stockSources || [])],
+                            req.user?._id,
+                            null,
+                            { useResolvedBottleDoc: true }
+                        );
+                        await recomputePlainStock(plan.bottleName, plan.companyId, req.user?._id);
+                    }
                 }
                 
                 totalImported += newPlans.length;
@@ -1418,7 +1579,7 @@ exports.commitImport = async (req, res) => {
         return res.status(200).json({
             success: true,
             message: `Imported ${totalImported} rows, skipped ${totalSkipped} already imported. ${syncMessage}`,
-            data: { totalImported, totalSkipped, importedResults, syncSummary }
+            data: { totalImported, totalSkipped, importedResults, syncSummary, unresolvedVariants }
         });
     } catch (error) {
         res.status(500).json({ success: false, message: error.message });

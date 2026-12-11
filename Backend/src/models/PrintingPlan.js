@@ -30,9 +30,24 @@ const printingPlanSchema = new mongoose.Schema({
     type: mongoose.Schema.Types.ObjectId,
     ref: "BottleSpec"
   },
+  plainBottleId: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: "BottlePerBox",
+    default: null
+  },
+  bottleId: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: "BottlePerBox",
+    default: null
+  },
   companyId: {
     type: mongoose.Schema.Types.ObjectId,
     ref: "Company"
+  },
+  canonicalCompanyId: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: "Company",
+    default: null
   },
   brandId: {
     type: mongoose.Schema.Types.ObjectId,
@@ -40,6 +55,11 @@ const printingPlanSchema = new mongoose.Schema({
   },
   brandName: {
     type: String
+  },
+  variantId: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: "Variant",
+    default: null
   },
   coatingShade: {
     type: String
@@ -172,6 +192,10 @@ const printingPlanSchema = new mongoose.Schema({
     type: Number,
     default: 0
   },
+  dispatchPendingQty: {
+    type: Number,
+    default: 0
+  },
   soldQty: {
     type: Number,
     default: 0
@@ -213,10 +237,6 @@ const printingPlanSchema = new mongoose.Schema({
     default: 0
   },
   isEditedAfterImport: {
-    type: Boolean,
-    default: false
-  },
-  isExcelViewOnly: {
     type: Boolean,
     default: false
   },

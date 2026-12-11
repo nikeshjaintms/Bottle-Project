@@ -32,6 +32,16 @@ const usersData = [
     email: "operator3@gmail.com",
     password: "operator123",
     role: "operator"
+  },
+  {
+    email: "testuser-with-perm@test.com",
+    password: "password123",
+    role: "manager"
+  },
+  {
+    email: "testuser-no-perm@test.com",
+    password: "password123",
+    role: "operator"
   }
 ];
 

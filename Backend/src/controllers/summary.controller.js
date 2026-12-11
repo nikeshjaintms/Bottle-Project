@@ -394,6 +394,7 @@ async function computeSummaryIncomingData({ companyId, bottleId, fromDate, toDat
         poNo: inc.poNo || "-",
         poDate: inc.poDate || null,
         poOrderQty,
+        remark: inc.remark || "",
         bottleId: resolved.bottleId,
         bottleName: resolved.bottleName,
         box: Number(item.box) || 0,
@@ -884,6 +885,7 @@ exports.getIncomingPaginated = async (req, res) => {
         poNo: inc.poNo || "-",
         poDate: inc.poDate || null,
         poOrderQty: Number(inc.poOrderQty) || null,
+        remark: inc.remark || "",
         bottleId: resolved.bottleId,
         bottleName: resolved.bottleName,
         box: Number(item.box) || 0,
@@ -2663,14 +2665,21 @@ exports.getLiveStock = async (req, res) => {
           });
         }
 
-        const asOfDate = toDate ? new Date(toDate) : new Date();
-        if (Number.isNaN(asOfDate.getTime())) {
+        const asOfDate = toDate ? new Date(toDate) : null;
+        if (toDate && Number.isNaN(asOfDate.getTime())) {
           return res.status(400).json({ success: false, message: "toDate must be a valid date." });
         }
 
         const members = (connection.bottles || []).filter(bottle => bottle && !bottle.isDeleted);
         const memberStocks = await Promise.all(members.map(async (bottle) => {
-          const stock = await computeLivePlainStock(bottle._id, companyObjectId, asOfDate);
+          const stock = await computeLivePlainStock(
+            bottle._id,
+            companyObjectId,
+            asOfDate,
+            null,
+            null,
+            { singleBottleOnly: true }
+          );
           const totalAvailable = Number(stock?.available ?? stock?.plainStock ?? stock) || 0;
           const bottlePerBox = Number(bottle.bottlePerBox);
           const availableBoxes = Number.isFinite(bottlePerBox) && bottlePerBox > 0
@@ -2808,18 +2817,22 @@ exports.getLiveStock = async (req, res) => {
 
     const printingPlans = await PrintingPlan.find({
       isDeleted: { $ne: true },
-      isExcelViewOnly: { $ne: true },
       companyId: companyObjectId,
       bottleName: { $in: bottleRegexes }
     }).select("planDate").lean();
-    const asOfDate = toDate
-      ? new Date(toDate)
-      : new Date();
-    if (Number.isNaN(asOfDate.getTime())) {
+    const asOfDate = toDate ? new Date(toDate) : null;
+    if (toDate && Number.isNaN(asOfDate.getTime())) {
       return res.status(400).json({ success: false, message: "toDate must be a valid date." });
     }
     const stockCompanyId = companyObjectId;
-    const stock = await computeLivePlainStock(bp._id, stockCompanyId, asOfDate);
+    const stock = await computeLivePlainStock(
+      bp._id,
+      stockCompanyId,
+      asOfDate,
+      null,
+      null,
+      { singleBottleOnly: true }
+    );
     const totalAvailable = Number(stock?.available ?? stock?.plainStock ?? stock) || 0;
     const bottlePerBox = Number(bp.bottlePerBox);
     const availableBoxes = Number.isFinite(bottlePerBox) && bottlePerBox > 0
@@ -2843,6 +2856,203 @@ exports.getLiveStock = async (req, res) => {
   }
 };
 
+async function computeLiveStockForBottles(companyId, bottleIds, asOfDate) {
+  const stockResults = await Promise.all(
+    bottleIds.map((id) =>
+      computeLivePlainStock(id, companyId, asOfDate, null, null, { singleBottleOnly: true })
+    )
+  );
+  return stockResults.reduce(
+    (total, stock) => total + (Number(stock?.available ?? stock?.plainStock ?? stock) || 0),
+    0
+  );
+}
+
+/**
+ * Compute live totalIncoming, totalDispatch, and readyToDispatch for a company & bottle group.
+ */
+async function computeLiveSummaryMovements(companyId, targetBottleIds, financialYear, targetBottleNames = []) {
+  if (!targetBottleIds || targetBottleIds.length === 0) {
+    return { totalIncoming: 0, totalDispatch: 0, readyToDispatch: 0 };
+  }
+  const Dispatch = require("../models/Dispatch");
+  const ReadyToDispatch = require("../models/ReadyToDispatch");
+  const { normalizeBottleName } = require("../utils/computePlainBottleKeys");
+  const bottleNames = [...new Set((targetBottleNames || []).filter(Boolean).map(String))];
+  const normalizedBottleNames = new Set(bottleNames.map(normalizeBottleName));
+  const bottleNameRegexes = bottleNames.map(name =>
+    new RegExp(`^${String(name).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "i")
+  );
+  const matchingSpecs = bottleNameRegexes.length > 0
+    ? await BottleSpec.find({ bottleName: { $in: bottleNameRegexes }, isDeleted: { $ne: true } }).select("_id").lean()
+    : [];
+  const targetBottleRefIds = [...targetBottleIds, ...matchingSpecs.map((spec) => spec._id)];
+  const targetBottleIdSet = new Set(targetBottleRefIds.map((id) => String(id?._id || id)));
+  const fyFilter = {};
+  if (financialYear && /^\d{4}-\d{4}$/.test(financialYear)) {
+    const [startY, endY] = financialYear.split("-").map(Number);
+    fyFilter.$gte = new Date(Date.UTC(startY, 3, 1, 0, 0, 0, 0));
+    fyFilter.$lte = new Date(Date.UTC(endY, 2, 31, 23, 59, 59, 999));
+  }
+  const incMatch = { billToId: companyId, isDeleted: { $ne: true }, "items.bottleId": { $in: targetBottleRefIds } };
+  if (Object.keys(fyFilter).length) incMatch.documentDate = fyFilter;
+  const dispatchBottleConditions = [{ "items.bottleId": { $in: targetBottleRefIds } }];
+  if (bottleNameRegexes.length > 0) {
+    dispatchBottleConditions.push({ "items.productName": { $in: bottleNameRegexes } });
+  }
+  if (normalizedBottleNames.size > 0) {
+    dispatchBottleConditions.push({ plainBottleKeys: { $in: [...normalizedBottleNames] } });
+  }
+  const dispMatch = {
+    isDeleted: { $ne: true },
+    $and: [
+      { $or: [{ companyId }, { billToId: companyId }] },
+      { $or: dispatchBottleConditions },
+    ],
+  };
+  if (Object.keys(fyFilter).length) dispMatch.dispatchDate = fyFilter;
+  const rtdMatch = { companyId, isDeleted: { $ne: true }, bottleId: { $in: targetBottleIds } };
+  if (Object.keys(fyFilter).length) rtdMatch.date = fyFilter;
+
+  const [incDocs, dispDocs, rtdDocs] = await Promise.all([
+    Incoming.find(incMatch).select("items").lean(),
+    Dispatch.find(dispMatch).select("items").lean(),
+    ReadyToDispatch.find(rtdMatch).select("totalQty qty").lean(),
+  ]);
+  const totalIncoming = incDocs.reduce(
+    (s, d) =>
+      s +
+      (d.items || [])
+        .filter((it) => {
+          const itemBottleId = it.bottleId?._id || it.bottleId;
+          return itemBottleId && targetBottleIdSet.has(String(itemBottleId));
+        })
+        .reduce((a, it) => a + (Number(it.totalQty) || (Number(it.qty) * Number(it.box || 1)) || 0), 0),
+    0
+  );
+  const totalDispatch = dispDocs.reduce((sum, doc) => {
+    const matchedItems = (doc.items || []).filter((item) => {
+      const itemBottleId = item.bottleId?._id || item.bottleId;
+      if (itemBottleId && targetBottleIdSet.has(String(itemBottleId))) return true;
+      const itemBottleName = item.plainBottleName || item.bottleName || item.productName || "";
+      return normalizedBottleNames.has(normalizeBottleName(itemBottleName));
+    });
+    return sum + matchedItems.reduce(
+      (itemSum, item) => itemSum + (Number(item.totalQty) || (Number(item.qty) * Number(item.box || 1)) || 0),
+      0
+    );
+  }, 0);
+  const readyToDispatch = rtdDocs.reduce(
+    (s, d) => s + (Number(d.totalQty) || Number(d.qty) || 0),
+    0
+  );
+  return { totalIncoming, totalDispatch, readyToDispatch };
+}
+
+/**
+ * Compute manual SummaryStockEntry rejections and plan rejections (Lacquer -> Plain, Printing -> Process).
+ */
+async function computeLiveRejections(companyId, targetBottleIds, targetNames, financialYear, afterDate = null) {
+  if (!targetBottleIds || targetBottleIds.length === 0) {
+    return {
+      manualPlainRejection: 0,
+      lacquerPlanRejection: 0,
+      manualProcessRejection: 0,
+      printingPlanRejection: 0,
+    };
+  }
+  const SummaryStockEntry = require("../models/SummaryStockEntry");
+  const LacquerPlan = require("../models/LacquerPlan");
+  const PrintingPlan = require("../models/PrintingPlan");
+  const {
+    getStockRejectionQtyForCompany,
+    getPrintingReadyRejectionAllocations,
+  } = require("../utils/stockRecompute");
+
+  const { getFinancialYearRange } = require("../utils/financialYear");
+  const fyRange = getFinancialYearRange(financialYear);
+  const endOfSnapshot = afterDate ? new Date(afterDate) : null;
+  if (endOfSnapshot) endOfSnapshot.setUTCHours(23, 59, 59, 999);
+  const rejectionDateFilter = {};
+  if (endOfSnapshot) rejectionDateFilter.$gt = endOfSnapshot;
+  if (fyRange) rejectionDateFilter.$lte = fyRange.endDate;
+  const rejectionDateRange = Object.keys(rejectionDateFilter).length ? rejectionDateFilter : null;
+
+  const entryMatch = {
+    companyId,
+    bottleId: { $in: targetBottleIds },
+    isDeleted: { $ne: true },
+    type: { $in: ["plain_rejection", "process_rejection"] },
+  };
+  if (fyRange) {
+    entryMatch.date = { $gte: fyRange.startDate, $lte: fyRange.endDate };
+  }
+
+  const lacquerMatch = {
+    isDeleted: { $ne: true },
+    $or: [
+      { companyId },
+      { canonicalCompanyId: companyId },
+      { stockSources: companyId },
+      { "stockAllocation.companyId": companyId },
+    ],
+  };
+  if (rejectionDateRange) lacquerMatch.planDate = rejectionDateRange;
+
+  const printingMatch = {
+    isDeleted: { $ne: true },
+    $or: [
+      { companyId },
+      { canonicalCompanyId: companyId },
+      { stockSources: companyId },
+      { "stockAllocation.companyId": companyId },
+    ],
+  };
+  if (rejectionDateRange) printingMatch.planDate = rejectionDateRange;
+
+  const [entries, lacquerPlans, printingPlans] = await Promise.all([
+    SummaryStockEntry.find(entryMatch).select("type qty").lean(),
+    LacquerPlan.find(lacquerMatch).select("companyId canonicalCompanyId plainBottleId bottleId plainBottleName plainBottle bottleName boxQty stockAllocation qtyEntries").lean(),
+    PrintingPlan.find(printingMatch).select("companyId canonicalCompanyId plainBottleId bottleId plainBottleName plainBottle bottleName boxQty coatingShade stockAllocation qtyEntries").lean(),
+  ]);
+
+  let manualPlainRejection = 0;
+  let manualProcessRejection = 0;
+  for (const e of entries) {
+    if (e.type === "plain_rejection") manualPlainRejection += Number(e.qty) || 0;
+    else if (e.type === "process_rejection") manualProcessRejection += Number(e.qty) || 0;
+  }
+
+  const bottleRef = {
+    _id: targetBottleIds[0],
+    bottleNames: targetNames || [],
+  };
+
+  let lacquerPlanRejection = 0;
+  for (const plan of lacquerPlans) {
+    lacquerPlanRejection += getStockRejectionQtyForCompany(plan, companyId, bottleRef);
+  }
+
+  let printingPlanRejection = 0;
+  const companyIdStr = String(companyId);
+  const targetIdSet = new Set(targetBottleIds.map((id) => String(id)));
+  for (const plan of printingPlans) {
+    const allocs = getPrintingReadyRejectionAllocations(plan);
+    for (const a of allocs) {
+      if (String(a.companyId) !== companyIdStr) continue;
+      if (a.bottleId && !targetIdSet.has(String(a.bottleId))) continue;
+      printingPlanRejection += Number(a.qty) || 0;
+    }
+  }
+
+  return {
+    manualPlainRejection,
+    lacquerPlanRejection,
+    manualProcessRejection,
+    printingPlanRejection,
+  };
+}
+
 /**
  * GET /api/summary/company/:companyId/bottle/:bottleId/stock-positions
  * Get stock positions for a specific bottle
@@ -2850,7 +3060,7 @@ exports.getLiveStock = async (req, res) => {
 exports.getBottleStockPositions = async (req, res) => {
   try {
     const { companyId, bottleId } = req.params;
-    const { financialYear } = req.query;
+    const { financialYear, toDate } = req.query;
 
     if (!companyId || !mongoose.Types.ObjectId.isValid(companyId)) {
       return res.status(400).json({ success: false, message: "Invalid companyId" });
@@ -2860,23 +3070,52 @@ exports.getBottleStockPositions = async (req, res) => {
     if (!company) {
       return res.status(404).json({ success: false, message: "Company not found" });
     }
+    const stockAsOfDate = toDate ? new Date(toDate) : null;
+    if (toDate && Number.isNaN(stockAsOfDate.getTime())) {
+      return res.status(400).json({ success: false, message: "toDate must be a valid date." });
+    }
+    const { getFinancialYearRange } = require("../utils/financialYear");
+    const selectedFYRange = getFinancialYearRange(financialYear);
 
     // 1. Resolve connected bottles if any
-    const { getConnectedBottleInfo } = require('../utils/connectedBottlesHelper');
-    const connectedInfo = await getConnectedBottleInfo(companyId, bottleId);
-    const targetBottleIds = (connectedInfo && connectedInfo.bottleIds && connectedInfo.bottleIds.length > 0)
-      ? connectedInfo.bottleIds
-      : (mongoose.Types.ObjectId.isValid(bottleId) ? [new mongoose.Types.ObjectId(bottleId)] : []);
+    const BottleConnection = require("../models/BottleConnection");
+    const bottleRefId = String(bottleId).replace(/^conn_/, "");
+    let connection = null;
+    if (mongoose.Types.ObjectId.isValid(bottleRefId)) {
+      connection = await BottleConnection.findOne({
+        _id: bottleRefId,
+        isDeleted: { $ne: true },
+      }).populate("bottles").lean();
+      if (!connection) {
+        connection = await BottleConnection.findOne({
+          bottles: new mongoose.Types.ObjectId(bottleRefId),
+          isDeleted: { $ne: true },
+        }).populate("bottles").lean();
+      }
+    }
+    const connectedMembers = (connection?.bottles || []).filter((bottle) => bottle && !bottle.isDeleted);
+    const selectedBottle = connectedMembers.find((bottle) => String(bottle._id) === bottleRefId);
+    const isConnectionSelection = Boolean(
+      connectedMembers.length > 1 && (String(bottleId).startsWith("conn_") || !selectedBottle)
+    );
+    const selectedBottleMembers = isConnectionSelection
+      ? connectedMembers
+      : (selectedBottle ? [selectedBottle] : []);
+    const targetBottleIds = selectedBottleMembers.length > 0
+      ? selectedBottleMembers.map((bottle) => bottle._id)
+      : (mongoose.Types.ObjectId.isValid(bottleRefId) ? [new mongoose.Types.ObjectId(bottleRefId)] : []);
+    const targetBottleNames = Array.from(new Set(selectedBottleMembers.flatMap((bottle) => [
+      bottle.plainBottleName,
+      bottle.bottleName,
+      ...(bottle.bottleNames || [])
+    ].filter(Boolean))));
 
     // 2. Check for active OpeningStock for this bottle or connected group (include BottleSpec IDs for legacy rows)
     const OpeningStock = require("../models/OpeningStock");
     let activeOpenings = [];
     if (targetBottleIds.length > 0) {
-      const targetNames = (connectedInfo && connectedInfo.bottleNames && connectedInfo.bottleNames.length > 0)
-        ? connectedInfo.bottleNames
-        : [];
-      const matchingSpecs = targetNames.length > 0
-        ? await BottleSpec.find({ bottleName: { $in: targetNames }, isDeleted: { $ne: true } }).select('_id').lean()
+      const matchingSpecs = targetBottleNames.length > 0
+        ? await BottleSpec.find({ bottleName: { $in: targetBottleNames }, isDeleted: { $ne: true } }).select('_id').lean()
         : [];
       const lookupIds = [...targetBottleIds, ...matchingSpecs.map(s => s._id)];
       activeOpenings = await OpeningStock.find({
@@ -2887,7 +3126,7 @@ exports.getBottleStockPositions = async (req, res) => {
     }
 
     if (activeOpenings.length > 0) {
-      // Show imported values for all stock block lines (summed over connected group)
+      // Show imported values for all selected bottle lines.
       let totalIncoming = 0;
       let totalDispatch = 0;
       let coated = 0;
@@ -2915,48 +3154,43 @@ exports.getBottleStockPositions = async (req, res) => {
         }
       }
 
-      // PLAIN BOTTLE AVL = live plain stock from shared function as of today
-      const liveStockRes = await computeLivePlainStock(bottleId, companyId, new Date());
-      const liveQty = Number(liveStockRes?.available ?? liveStockRes?.plainStock ?? liveStockRes) || 0;
+      const liveQty = await computeLiveStockForBottles(companyId, targetBottleIds, stockAsOfDate);
 
       if (totalIncoming === 0 || totalDispatch === 0 || readyToDispatch === 0 || financialYear) {
-        const Dispatch = require("../models/Dispatch");
-        const ReadyToDispatch = require("../models/ReadyToDispatch");
-        const fyFilter = {};
-        if (financialYear && /^\d{4}-\d{4}$/.test(financialYear)) {
-          const [startY, endY] = financialYear.split("-").map(Number);
-          fyFilter.$gte = new Date(Date.UTC(startY, 3, 1, 0, 0, 0, 0));
-          fyFilter.$lte = new Date(Date.UTC(endY, 2, 31, 23, 59, 59, 999));
-        }
-        const incMatch = { billToId: companyId, isDeleted: { $ne: true }, "items.bottleId": { $in: targetBottleIds } };
-        if (Object.keys(fyFilter).length) incMatch.documentDate = fyFilter;
-        const dispMatch = { $or: [{ companyId }, { billToId: companyId }], isDeleted: { $ne: true }, bottleId: { $in: targetBottleIds } };
-        if (Object.keys(fyFilter).length) dispMatch.dispatchDate = fyFilter;
-        const rtdMatch = { companyId, isDeleted: { $ne: true }, bottleId: { $in: targetBottleIds } };
-        if (Object.keys(fyFilter).length) rtdMatch.date = fyFilter;
-
-        const [incDocs, dispDocs, rtdDocs] = await Promise.all([
-          Incoming.find(incMatch).select("items").lean(),
-          Dispatch.find(dispMatch).select("totalQty qty box").lean(),
-          ReadyToDispatch.find(rtdMatch).select("totalQty qty").lean(),
-        ]);
-        const calcInc = incDocs.reduce((s, d) => s + (d.items || []).filter(it => targetBottleIds.some(id => String(id) === String(it.bottleId))).reduce((a, it) => a + (Number(it.totalQty) || (Number(it.qty) * Number(it.box || 1)) || 0), 0), 0);
-        const calcDisp = dispDocs.reduce((s, d) => s + (Number(d.totalQty) || (Number(d.qty) * Number(d.box || 1)) || 0), 0);
-        const calcRtd = rtdDocs.reduce((s, d) => s + (Number(d.totalQty) || Number(d.qty) || 0), 0);
-        if (totalIncoming === 0 || financialYear) totalIncoming = calcInc;
-        if (totalDispatch === 0 || financialYear) totalDispatch = calcDisp;
-        if (readyToDispatch === 0 || financialYear) readyToDispatch = calcRtd;
+        const liveMovements = await computeLiveSummaryMovements(
+          companyId,
+          targetBottleIds,
+          financialYear,
+          targetBottleNames
+        );
+        if (totalIncoming === 0 || financialYear) totalIncoming = liveMovements.totalIncoming;
+        if (totalDispatch === 0 || financialYear) totalDispatch = liveMovements.totalDispatch;
+        if (readyToDispatch === 0 || financialYear) readyToDispatch = liveMovements.readyToDispatch;
       }
 
-      const ShayonaUse = require("../models/ShayonaUse");
-      const shayonaUseDocs = await ShayonaUse.find({
-        sourceCompanyId: companyId,
-        bottleId: { $in: targetBottleIds },
-        isDeleted: { $ne: true },
-        status: "active",
-      }).select("qty").lean();
+      const shayonaUseMatch = {
+          sourceCompanyId: companyId,
+          bottleId: { $in: targetBottleIds },
+          isDeleted: { $ne: true },
+          status: "active",
+      };
+      const endOfSnapshot = latestAsOf ? new Date(latestAsOf) : null;
+      if (endOfSnapshot) endOfSnapshot.setUTCHours(23, 59, 59, 999);
+      const shayonaUseDateRange = {};
+      if (endOfSnapshot) shayonaUseDateRange.$gt = endOfSnapshot;
+      if (selectedFYRange) shayonaUseDateRange.$lte = selectedFYRange.endDate;
+      if (Object.keys(shayonaUseDateRange).length) shayonaUseMatch.date = shayonaUseDateRange;
+      const [shayonaUseDocs, liveRejections] = await Promise.all([
+        require("../models/ShayonaUse").find(shayonaUseMatch).select("qty").lean(),
+        computeLiveRejections(companyId, targetBottleIds, targetBottleNames, financialYear, latestAsOf),
+      ]);
       const dynamicShayonaUse = shayonaUseDocs.reduce((sum, d) => sum + (Number(d.qty) || 0), 0);
       shayonaUse += dynamicShayonaUse;
+
+      const snapshotPlainRej = plainRejectionBroken;
+      const snapshotProcessRej = processRejectionBroken;
+      plainRejectionBroken += liveRejections.manualPlainRejection + liveRejections.lacquerPlanRejection;
+      processRejectionBroken += liveRejections.manualProcessRejection + liveRejections.printingPlanRejection;
 
       const asOfFormatted = latestAsOf ? new Date(latestAsOf).toISOString().split('T')[0] : null;
 
@@ -2978,35 +3212,53 @@ exports.getBottleStockPositions = async (req, res) => {
             sample,
             plainRejectionBroken,
             processRejectionBroken
+          },
+          stock_positions_breakdown: {
+            plainRejectionBroken: {
+              snapshot: snapshotPlainRej,
+              manual: liveRejections.manualPlainRejection,
+              fromPlans: liveRejections.lacquerPlanRejection,
+            },
+            processRejectionBroken: {
+              snapshot: snapshotProcessRej,
+              manual: liveRejections.manualProcessRejection,
+              fromPlans: liveRejections.printingPlanRejection,
+            },
           }
         }
       });
     }
 
     // Bottles without an import: live stock from shared function (non-imported incoming - consumption)
-    const liveStockRes = await computeLivePlainStock(bottleId, companyId, new Date());
-    const liveQty = Number(liveStockRes?.available ?? liveStockRes?.plainStock ?? liveStockRes) || 0;
-
-    const ShayonaUse = require("../models/ShayonaUse");
-    const shayonaUseDocs = await ShayonaUse.find({
+    const shayonaUseMatch = {
       sourceCompanyId: companyId,
       bottleId: { $in: targetBottleIds },
       isDeleted: { $ne: true },
       status: "active",
-    }).select("qty").lean();
+    };
+    if (selectedFYRange) shayonaUseMatch.date = { $lte: selectedFYRange.endDate };
+    const [liveQty, liveMovements, shayonaUseDocs, liveRejections] = await Promise.all([
+      computeLiveStockForBottles(companyId, targetBottleIds, stockAsOfDate),
+      computeLiveSummaryMovements(companyId, targetBottleIds, financialYear, targetBottleNames),
+      require("../models/ShayonaUse").find(shayonaUseMatch).select("qty").lean(),
+      computeLiveRejections(companyId, targetBottleIds, targetBottleNames, financialYear),
+    ]);
     const dynamicShayonaUse = shayonaUseDocs.reduce((sum, d) => sum + (Number(d.qty) || 0), 0);
 
+    const savedPos = company.bottle_stock_positions?.[bottleId] || {};
+    const savedPlainRej = savedPos.plainRejectionBroken || 0;
+    const savedProcessRej = savedPos.processRejectionBroken || 0;
     const bottleStockPos = {
-      totalIncoming: company.bottle_stock_positions?.[bottleId]?.totalIncoming || 0,
-      totalDispatch: company.bottle_stock_positions?.[bottleId]?.totalDispatch || 0,
-      coated: company.bottle_stock_positions?.[bottleId]?.coated || 0,
-      readyToDispatch: company.bottle_stock_positions?.[bottleId]?.readyToDispatch || 0,
-      pendingOrders: company.bottle_stock_positions?.[bottleId]?.pendingOrders || 0,
-      shayonaUse: (company.bottle_stock_positions?.[bottleId]?.shayonaUse || 0) + dynamicShayonaUse,
+      totalIncoming: (!financialYear && savedPos.totalIncoming) ? savedPos.totalIncoming : liveMovements.totalIncoming,
+      totalDispatch: (!financialYear && savedPos.totalDispatch) ? savedPos.totalDispatch : liveMovements.totalDispatch,
+      coated: savedPos.coated || 0,
+      readyToDispatch: (!financialYear && savedPos.readyToDispatch) ? savedPos.readyToDispatch : liveMovements.readyToDispatch,
+      pendingOrders: savedPos.pendingOrders || 0,
+      shayonaUse: (savedPos.shayonaUse || 0) + dynamicShayonaUse,
       plainBottleAvailable: liveQty,
-      sample: company.bottle_stock_positions?.[bottleId]?.sample || 0,
-      plainRejectionBroken: company.bottle_stock_positions?.[bottleId]?.plainRejectionBroken || 0,
-      processRejectionBroken: company.bottle_stock_positions?.[bottleId]?.processRejectionBroken || 0
+      sample: savedPos.sample || 0,
+      plainRejectionBroken: savedPlainRej + liveRejections.manualPlainRejection + liveRejections.lacquerPlanRejection,
+      processRejectionBroken: savedProcessRej + liveRejections.manualProcessRejection + liveRejections.printingPlanRejection
     };
 
     res.status(200).json({
@@ -3016,7 +3268,19 @@ exports.getBottleStockPositions = async (req, res) => {
         bottleId,
         asOfDate: null,
         hasImportedSnapshot: false,
-        stock_positions: bottleStockPos
+        stock_positions: bottleStockPos,
+        stock_positions_breakdown: {
+          plainRejectionBroken: {
+            snapshot: savedPlainRej,
+            manual: liveRejections.manualPlainRejection,
+            fromPlans: liveRejections.lacquerPlanRejection,
+          },
+          processRejectionBroken: {
+            snapshot: savedProcessRej,
+            manual: liveRejections.manualProcessRejection,
+            fromPlans: liveRejections.printingPlanRejection,
+          },
+        }
       }
     });
   } catch (error) {

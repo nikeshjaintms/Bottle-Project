@@ -334,6 +334,80 @@ async function buildImportedChainMap(plans, planType = "LacquerPlan") {
   return { allChainIds: Array.from(allIdSet), chainIdsByPlan };
 }
 
+async function buildPairedPlanChainMap(plans, planType, chainIdsByPlan) {
+  const pairedChainIdsByPlan = new Map();
+  const sourceIds = [...new Set(
+    Array.from(chainIdsByPlan.values()).flat().filter((id) => mongoose.Types.ObjectId.isValid(id))
+  )];
+  if (!sourceIds.length) return { pairedChainIdsByPlan, allPairedChainIds: [] };
+
+  const PrintingPlan = mongoose.model("PrintingPlan");
+  const LacquerPlan = mongoose.model("LacquerPlan");
+  const sourceObjectIds = sourceIds.map((id) => new mongoose.Types.ObjectId(id));
+
+  if (planType === "LacquerPlan") {
+    const pairedPlans = await PrintingPlan.find({
+      lacquerPlanId: { $in: sourceObjectIds },
+      isDeleted: { $ne: true },
+    }).select("_id lacquerPlanId importedFromId").lean();
+    if (!pairedPlans.length) return { pairedChainIdsByPlan, allPairedChainIds: [] };
+
+    const { chainIdsByPlan: pairedChains } = await buildImportedChainMap(pairedPlans, "PrintingPlan");
+    const pairsBySource = new Map();
+    for (const pairedPlan of pairedPlans) {
+      const sourceId = pairedPlan.lacquerPlanId?.toString();
+      if (!sourceId) continue;
+      const ids = pairsBySource.get(sourceId) || [];
+      ids.push(...(pairedChains.get(pairedPlan._id.toString()) || [pairedPlan._id.toString()]));
+      pairsBySource.set(sourceId, ids);
+    }
+
+    for (const plan of plans) {
+      const ids = new Set();
+      for (const sourceId of chainIdsByPlan.get(plan._id.toString()) || []) {
+        for (const pairedId of pairsBySource.get(sourceId) || []) ids.add(pairedId);
+      }
+      pairedChainIdsByPlan.set(plan._id.toString(), [...ids]);
+    }
+  } else {
+    const sourcePlans = await PrintingPlan.find({ _id: { $in: sourceObjectIds } })
+      .select("_id lacquerPlanId")
+      .lean();
+    const lacquerIds = [...new Set(sourcePlans
+      .map((plan) => plan.lacquerPlanId?.toString())
+      .filter((id) => id && mongoose.Types.ObjectId.isValid(id)))];
+    if (!lacquerIds.length) return { pairedChainIdsByPlan, allPairedChainIds: [] };
+
+    const pairedPlans = await LacquerPlan.find({
+      _id: { $in: lacquerIds.map((id) => new mongoose.Types.ObjectId(id)) },
+      isDeleted: { $ne: true },
+    }).select("_id importedFromId process").lean();
+    const coatingPlans = pairedPlans.filter(
+      (plan) => String(plan.process || "").trim().toUpperCase() === "C"
+    );
+    if (!coatingPlans.length) return { pairedChainIdsByPlan, allPairedChainIds: [] };
+
+    const { chainIdsByPlan: pairedChains } = await buildImportedChainMap(coatingPlans, "LacquerPlan");
+    const sourceById = new Map(sourcePlans.map((plan) => [plan._id.toString(), plan]));
+    const coatingIds = new Set(coatingPlans.map((plan) => plan._id.toString()));
+
+    for (const plan of plans) {
+      const ids = new Set();
+      for (const sourceId of chainIdsByPlan.get(plan._id.toString()) || []) {
+        const pairedId = sourceById.get(sourceId)?.lacquerPlanId?.toString();
+        if (!pairedId || !coatingIds.has(pairedId)) continue;
+        for (const chainId of pairedChains.get(pairedId) || [pairedId]) ids.add(chainId);
+      }
+      pairedChainIdsByPlan.set(plan._id.toString(), [...ids]);
+    }
+  }
+
+  const allPairedChainIds = [...new Set(
+    Array.from(pairedChainIdsByPlan.values()).flat()
+  )];
+  return { pairedChainIdsByPlan, allPairedChainIds };
+}
+
 /**
  * Enrich plan documents with soldQty, dispatchPendingQty, soldBreakdown, pendingBreakdown.
  * - LacquerPlan: process C only (other processes get 0).
@@ -345,7 +419,12 @@ async function attachChallanSoldAndPending(plans, planType = "LacquerPlan", excl
   if (!list.length) return plans;
 
   const { allChainIds, chainIdsByPlan } = await buildImportedChainMap(list, planType);
-  const soldMaps = await getActiveChallanItemsForPlans(allChainIds, excludeChallanId, asOfDate);
+  const { pairedChainIdsByPlan, allPairedChainIds } = await buildPairedPlanChainMap(list, planType, chainIdsByPlan);
+  const soldMaps = await getActiveChallanItemsForPlans(
+    [...new Set([...allChainIds, ...allPairedChainIds])],
+    excludeChallanId,
+    asOfDate
+  );
 
   // Load bottlePerBox masters
   const masters = await BottlePerBox.find({ isDeleted: { $ne: true } })
@@ -505,13 +584,18 @@ async function attachChallanSoldAndPending(plans, planType = "LacquerPlan", excl
 
     for (const b of bottles) {
       const chainIds = chainIdsByPlan.get(p._id?.toString()) || [p._id?.toString()].filter(Boolean);
+      const pairedChainIds = pairedChainIdsByPlan.get(p._id?.toString()) || [];
       const bpbMaster = b.bottlePerBox > 0 ? b.bottlePerBox : 0;
-      let soldPieces = 0;
-      for (const cid of chainIds) {
+      const getChainSoldPieces = (ids) => ids.reduce((total, cid) => {
         const soldData = getSoldStats(soldMaps, cid, b.bottleId, b.bottleName);
         const unit = bpbMaster > 0 ? bpbMaster : 1;
-        soldPieces += soldData.pieces > 0 ? soldData.pieces : (soldData.boxes * unit + soldData.loose);
-      }
+        return total + (soldData.pieces > 0 ? soldData.pieces : (soldData.boxes * unit + soldData.loose));
+      }, 0);
+      const directSoldPieces = getChainSoldPieces(chainIds);
+      const pairedSoldPieces = getChainSoldPieces(pairedChainIds);
+      const soldPieces = planType === "LacquerPlan"
+        ? (pairedSoldPieces > 0 ? pairedSoldPieces : directSoldPieces)
+        : (directSoldPieces > 0 ? directSoldPieces : pairedSoldPieces);
 
       const soldBoxes = bpbMaster > 0 ? Math.floor(soldPieces / bpbMaster) : 0;
       const soldLoose = bpbMaster > 0 ? (soldPieces % bpbMaster) : soldPieces;
@@ -579,7 +663,6 @@ async function getReadyPlanRowsForCompany(companyId, excludeChallanId = null) {
     LacquerPlan.find({
       companyId: cid,
       isDeleted: { $ne: true },
-      isExcelViewOnly: { $ne: true },
       process: "C",
     })
       .populate("brandId", "name")
@@ -589,7 +672,6 @@ async function getReadyPlanRowsForCompany(companyId, excludeChallanId = null) {
     PrintingPlan.find({
       companyId: cid,
       isDeleted: { $ne: true },
-      isExcelViewOnly: { $ne: true },
     })
       .populate("brandId", "name")
       .sort({ planDate: -1, createdAt: -1 })
@@ -1102,8 +1184,8 @@ async function getAvailableQuantityForChallanLine({
   const cId = new mongoose.Types.ObjectId(companyId);
 
   const [printingCandidates, lacquerCandidates] = await Promise.all([
-    PrintingPlan.find({ companyId: cId, isDeleted: { $ne: true }, isExcelViewOnly: { $ne: true } }).sort({ planDate: 1, createdAt: 1 }).lean(),
-    LacquerPlan.find({ companyId: cId, isDeleted: { $ne: true }, isExcelViewOnly: { $ne: true }, process: "C" }).sort({ planDate: 1, createdAt: 1 }).lean(),
+    PrintingPlan.find({ companyId: cId, isDeleted: { $ne: true } }).sort({ planDate: 1, createdAt: 1 }).lean(),
+    LacquerPlan.find({ companyId: cId, isDeleted: { $ne: true }, process: "C" }).sort({ planDate: 1, createdAt: 1 }).lean(),
   ]);
 
   // Carry rule: exclude rows that have an active descendant in importedFromId
@@ -1541,7 +1623,7 @@ async function linkChallanItemsToPlans(items, companyId, excludeChallanId = null
  * This stores the calculated values so they are available without re-calculation.
  * Called after challan/dispatch create/edit/delete operations.
  */
-async function updatePlanSoldAndPending(planIds, planType = "PrintingPlan") {
+async function updatePlanSoldAndPending(planIds, planType = "PrintingPlan", updatePairedPlans = true) {
   if (!planIds || !planIds.length) return;
 
   const validIds = planIds
@@ -1571,6 +1653,40 @@ async function updatePlanSoldAndPending(planIds, planType = "PrintingPlan") {
     };
 
     await PlanModel.updateOne({ _id: plan._id }, { $set: updateData });
+  }
+
+  if (!updatePairedPlans) return;
+
+  let pairedPlanIds = [];
+  let pairedPlanType;
+  if (planType === "LacquerPlan") {
+    const PrintingPlan = mongoose.model("PrintingPlan");
+    const pairedPlans = await PrintingPlan.find({
+      lacquerPlanId: { $in: validIds },
+      isDeleted: { $ne: true },
+    }).select("_id").lean();
+    pairedPlanIds = pairedPlans.map((plan) => plan._id);
+    pairedPlanType = "PrintingPlan";
+  } else {
+    const LacquerPlan = mongoose.model("LacquerPlan");
+    const pairedIds = plans
+      .map((plan) => plan.lacquerPlanId?.toString())
+      .filter((id) => id && mongoose.Types.ObjectId.isValid(id))
+      .map((id) => new mongoose.Types.ObjectId(id));
+    if (pairedIds.length) {
+      const pairedPlans = await LacquerPlan.find({
+        _id: { $in: pairedIds },
+        isDeleted: { $ne: true },
+      }).select("_id process").lean();
+      pairedPlanIds = pairedPlans
+        .filter((plan) => String(plan.process || "").trim().toUpperCase() === "C")
+        .map((plan) => plan._id);
+    }
+    pairedPlanType = "LacquerPlan";
+  }
+
+  if (pairedPlanIds.length) {
+    await updatePlanSoldAndPending(pairedPlanIds, pairedPlanType, false);
   }
 }
 

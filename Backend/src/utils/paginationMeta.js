@@ -6,11 +6,7 @@ const Variant = require('../models/Variant');
 const LacquerPlan = require('../models/LacquerPlan');
 const { resolveCanonicalPlainBottle, normalizeBottleName: normalizeBottleCanonical } = require('./lacquerGroupKey');
 
-const PAGINATION_META_VERSION = 1;
-
-function isExcelViewOnlyPlan(plan) {
-  return Boolean(plan && plan.isExcelViewOnly === true);
-}
+const PAGINATION_META_VERSION = 2;
 
 /**
  * Load master-data lookup maps once per batch/request for paginationMeta generation.
@@ -177,7 +173,7 @@ async function buildLacquerPaginationMeta(plan, ctx) {
   const canonicalBottleNormalized = normalizeBottleCanonical(canonicalBottle);
   const dateStr = plan.planDate ? new Date(plan.planDate).toISOString().split('T')[0] : '';
   const blockCompStr = String(canonicalCompanyId || plan.companyName || 'UNASSIGNED').trim();
-  const poolKey = `${dateStr}__${blockCompStr}__${canonicalBottleNormalized}${isExcelViewOnlyPlan(plan) ? '__excel' : ''}`;
+  const poolKey = `${dateStr}__${blockCompStr}__${canonicalBottleNormalized}`;
 
   return {
     version: PAGINATION_META_VERSION,

@@ -24,7 +24,38 @@ function normalizeCoatingShade(rawShade) {
     return s || null;
 }
 
-function resolveBottleAndShade(rawProduct, activeBottleGroup, activeCoatingShade, matchBottleNameFromMaster) {
+function normalizeComparisonText(value) {
+    return String(value || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+}
+
+function findExplicitBottleShadeSplit(rawText, knownCoatingShades = new Set()) {
+    const normalizedKnownShades = new Set(
+        Array.from(knownCoatingShades)
+            .map(normalizeComparisonText)
+            .filter(Boolean)
+    );
+    normalizedKnownShades.add(normalizeComparisonText('PLAIN'));
+
+    const separatorRegex = /(?:\s*[–—-]\s*)/g;
+    let match;
+    let lastSplit = null;
+    while ((match = separatorRegex.exec(rawText)) !== null) {
+        const bottleText = rawText.slice(0, match.index).trim();
+        const shadeText = rawText.slice(match.index + match[0].length).trim();
+        if (bottleText && normalizedKnownShades.has(normalizeComparisonText(shadeText))) {
+            lastSplit = { bottleText, shadeText };
+        }
+    }
+    return lastSplit;
+}
+
+function resolveBottleAndShade(
+    rawProduct,
+    activeBottleGroup,
+    activeCoatingShade,
+    matchBottleNameFromMaster,
+    knownCoatingShades = new Set()
+) {
     let ownBottleValue = rawProduct !== undefined && rawProduct !== null ? String(rawProduct).trim() : '';
     
     let printingSuffix = null;
@@ -49,14 +80,29 @@ function resolveBottleAndShade(rawProduct, activeBottleGroup, activeCoatingShade
     let resolutionMethod = 'UNRESOLVED';
     let matchedBottleMaster = 'MISSING';
     let rowBottle = 'MISSING';
+
+    const explicitSplit = findExplicitBottleShadeSplit(productTextWithoutVariant, knownCoatingShades);
+    if (explicitSplit) {
+        const splitMatch = matchBottleNameFromMaster(explicitSplit.bottleText);
+        if (splitMatch && splitMatch.bottleName && splitMatch.bottleName !== 'MISSING' && splitMatch.bottleName !== '*') {
+            resolutionMethod = 'MASTER_MATCH';
+            matchedBottleMaster = splitMatch.bottleName;
+            rowBottle = splitMatch.bottleName;
+            productTextWithoutVariant = explicitSplit.bottleText;
+            printingSuffix = printingSuffix || null;
+        }
+    }
     
     // 1. Exact / Longest Bottle Master Match
-    if (productTextWithoutVariant) {
+    if (resolutionMethod === 'UNRESOLVED' && productTextWithoutVariant) {
         let match = matchBottleNameFromMaster(productTextWithoutVariant);
         if (match && match.bottleName && match.bottleName !== 'MISSING' && match.bottleName !== '*') {
-            resolutionMethod = 'MASTER_MATCH';
-            matchedBottleMaster = match.bottleName;
-            rowBottle = match.bottleName;
+            const isWholeMaster = normalizeComparisonText(productTextWithoutVariant) === normalizeComparisonText(match.bottleName);
+            if (isWholeMaster || !match.shade) {
+                resolutionMethod = 'MASTER_MATCH';
+                matchedBottleMaster = match.bottleName;
+                rowBottle = match.bottleName;
+            }
         }
     }
     
@@ -123,7 +169,7 @@ function resolveBottleAndShade(rawProduct, activeBottleGroup, activeCoatingShade
         }
     }
     
-    let rawShade = remainingAfterBottle || null;
+    let rawShade = explicitSplit ? explicitSplit.shadeText : (remainingAfterBottle || null);
     let normalizedShade = normalizeCoatingShade(rawShade);
     
     // Failsafe validation

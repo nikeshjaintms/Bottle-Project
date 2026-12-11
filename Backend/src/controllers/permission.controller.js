@@ -14,7 +14,12 @@ exports.createPermission = async (req, res) => {
 // Get All Permissions
 exports.getAllPermissions = async (req, res) => {
   try {
-    const permissions = await Permission.find({ isDeleted: { $ne: true } });
+    const filter = { isDeleted: { $ne: true } };
+    const search = (req.query.search || "").trim();
+    if (search) {
+      filter.name = { $regex: search.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), $options: "i" };
+    }
+    const permissions = await Permission.find(filter);
     res.status(200).json({ success: true, data: permissions });
   } catch (error) {
     res.status(400).json({ success: false, message: error.message });

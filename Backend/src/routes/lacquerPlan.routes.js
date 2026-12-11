@@ -21,6 +21,7 @@ router.post("/commit-import", lacquerPlanController.commitImportExcel);
 router.post("/verify-import", lacquerPlanController.verifyImportedData);
 router.get("/stats/computed", lacquerPlanController.getComputedStats);
 router.get("/opening-stock", lacquerPlanController.getOpeningStock);
+router.post("/resolve-variants", lacquerPlanController.resolvePlanVariants);
 router.get("/:id", lacquerPlanController.getPlanById);
 router.put("/:id", lacquerPlanController.updatePlan);
 router.delete("/:id", lacquerPlanController.deletePlan);

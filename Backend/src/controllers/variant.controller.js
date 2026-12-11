@@ -6,12 +6,67 @@ const SgLabel = require("../models/SgLabel");
 const mongoose = require("mongoose");
 const { getConnectedBottleInfo } = require("../utils/connectedBottlesHelper");
 const { detectTextColor } = require('../services/textColor');
-const { batchIsVariantLinkedToPlainBottle } = require("../utils/variantLinkingHelper");
+const { getVariantsForPlainBottle } = require("../utils/variantLinkingHelper");
 
 const withMaterialCode = (variant) => {
   if (!variant) return variant;
   const data = typeof variant.toJSON === 'function' ? variant.toJSON() : variant;
   return { ...data, materialCode: data.materialCode ?? '' };
+};
+
+// Bounded LRU/TTL cache + in-flight request deduplication for getVariants
+const VARIANT_CACHE_TTL_MS = 30 * 1000;
+const VARIANT_CACHE_MAX_SIZE = 200;
+const variantCache = new Map();
+const inFlightVariantQueries = new Map();
+let variantCacheVersion = 0;
+
+const getVariantCacheKey = (req) => {
+  const userScope = req.user ? `${req.user._id || ''}:${req.user.role || ''}:${req.user.companyId || ''}` : 'anon';
+  const sortedQuery = Object.keys(req.query || {})
+    .sort()
+    .reduce((acc, k) => {
+      acc[k] = req.query[k];
+      return acc;
+    }, {});
+  return `${userScope}::${JSON.stringify(sortedQuery)}`;
+};
+
+const getCachedVariantResponse = (key) => {
+  const entry = variantCache.get(key);
+  if (!entry) return null;
+  if (Date.now() - entry.ts > VARIANT_CACHE_TTL_MS) {
+    variantCache.delete(key);
+    return null;
+  }
+  // Refresh LRU order
+  variantCache.delete(key);
+  variantCache.set(key, entry);
+  return entry.data;
+};
+
+const setCachedVariantResponse = (key, data) => {
+  if (variantCache.size >= VARIANT_CACHE_MAX_SIZE) {
+    const oldestKey = variantCache.keys().next().value;
+    if (oldestKey !== undefined) variantCache.delete(oldestKey);
+  }
+  variantCache.set(key, { data, ts: Date.now() });
+};
+
+exports.invalidateVariantCache = () => {
+  variantCacheVersion += 1;
+  variantCache.clear();
+};
+
+const VARIANT_SELECT_FIELDS = "bottleSpecId variantName variantSize materialCode coatingShade image status detectedTextColor isHiddenInSgLabel isDeleted createdAt updatedAt";
+const VARIANT_POPULATE_OPTS = {
+  path: "bottleSpecId",
+  select: "bottleName brandId printingTypeId printingColorId bottleSize",
+  populate: [
+    { path: "brandId", select: "name companyId", populate: { path: "companyId", select: "name" } },
+    { path: "printingTypeId", select: "name" },
+    { path: "printingColorId", select: "name" }
+  ]
 };
 
 // ✅ CREATE
@@ -86,6 +141,7 @@ exports.createVariant = async (req, res) => {
         "printingColorId"
       ]
     });
+    exports.invalidateVariantCache();
     res.json(withMaterialCode(populated));
   } catch (err) {
     res.status(500).json(err.message);
@@ -95,6 +151,20 @@ exports.createVariant = async (req, res) => {
 // ✅ GET ALL
 exports.getVariants = async (req, res) => {
   try {
+    const cacheKey = getVariantCacheKey(req);
+    const useCache = req.query._nocache !== "1";
+    if (useCache) {
+      const cached = getCachedVariantResponse(cacheKey);
+      if (cached) {
+        return res.json(cached);
+      }
+      if (inFlightVariantQueries.has(cacheKey)) {
+        const sharedPayload = await inFlightVariantQueries.get(cacheKey);
+        return res.json(sharedPayload);
+      }
+    }
+
+    const computePromise = (async () => {
     if (req.query.includeConnected === "true") {
       const { companyId, brandId, bottleName, status, page, limit, pagination } = req.query;
       if (!mongoose.Types.ObjectId.isValid(companyId || "")) {
@@ -121,109 +191,29 @@ exports.getVariants = async (req, res) => {
         companyBrands = [selectedBrand];
       }
 
-      const connectedInfo = await getConnectedBottleInfo(company._id, String(bottleName).trim());
-      const primaryBottle = connectedInfo.primaryBottle || null;
-      const connectedBottles = Array.isArray(connectedInfo.bottles) ? connectedInfo.bottles : [];
-      const orderedBottles = primaryBottle
-        ? [
-            primaryBottle,
-            ...connectedBottles.filter(bottle => bottle._id.toString() !== primaryBottle._id.toString())
-          ]
-        : connectedBottles;
-      const bottleGroups = (orderedBottles.length > 0 ? orderedBottles : [{
-        plainBottleName: String(bottleName).trim(),
+      const variants = await getVariantsForPlainBottle({
+        companyId: company._id,
+        brandId: companyBrands.length === 1 ? companyBrands[0]._id : null,
         bottleName: String(bottleName).trim(),
-        bottleNames: [String(bottleName).trim()]
-      }]).map((bottle, groupOrder) => ({
-        bottleId: (bottle._id?._id || bottle._id)?.toString() || null,
-        bottleName: String(bottle.plainBottleName || bottle.bottleName || bottle.bottleNames?.[0] || bottleName).trim(),
-        groupOrder,
-        names: new Set([
-          bottle.plainBottleName,
-          bottle.bottleName,
-          ...(Array.isArray(bottle.bottleNames) ? bottle.bottleNames : [])
-        ].filter(Boolean).map(name => String(name).trim().toUpperCase()))
-      }));
-
-      const specQuery = {
-        brandId: { $in: companyBrands.map(brand => brand._id) },
-        isDeleted: { $ne: true }
-      };
-      const allGroupNames = Array.from(new Set(bottleGroups.flatMap(group => [...group.names])));
-      if (allGroupNames.length > 0) {
-        specQuery.bottleName = {
-          $in: allGroupNames.map(name => new RegExp(`^${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, "i"))
-        };
-      }
-      const specs = await BottleSpec.find(specQuery).select("_id bottleName").lean();
-      const specIds = specs.map(spec => spec._id);
-      const variantQuery = { bottleSpecId: { $in: specIds }, isDeleted: { $ne: true } };
-      if (status === "true" || status === true) variantQuery.status = true;
-      const populateOpts = {
-        path: "bottleSpecId",
-        populate: [
-          { path: "brandId", populate: { path: "companyId" } },
-          "printingTypeId",
-          "printingColorId"
-        ]
-      };
-      const candidates = specIds.length > 0
-        ? await Variant.find(variantQuery).sort({ createdAt: -1 }).populate(populateOpts).lean()
-        : [];
-      const variantsByBottleGroup = [];
-      const assignedSpecIds = new Set();
-      for (const group of bottleGroups) {
-        const groupSpecIds = new Set(specs
-          .filter(spec => group.names.has(String(spec.bottleName || "").trim().toUpperCase()) && !assignedSpecIds.has(spec._id.toString()))
-          .map(spec => {
-            assignedSpecIds.add(spec._id.toString());
-            return spec._id.toString();
-          }));
-        variantsByBottleGroup.push(candidates.filter(variant =>
-          groupSpecIds.has((variant.bottleSpecId?._id || variant.bottleSpecId)?.toString())
-        ));
-      }
-
-      const seenVariantNames = new Set();
-      const variants = [];
-      variantsByBottleGroup.forEach((groupVariants, groupOrder) => {
-        groupVariants.forEach(variant => {
-          const variantName = String(variant.variantName || "").trim().toUpperCase();
-          if (!variantName || seenVariantNames.has(variantName)) return;
-          seenVariantNames.add(variantName);
-          variants.push({
-            ...variant,
-            connectedBottleId: bottleGroups[groupOrder].bottleId,
-            connectedBottleName: bottleGroups[groupOrder].bottleName,
-            bottleGroupOrder: bottleGroups[groupOrder].groupOrder
-          });
-        });
+        status: status === "true" || status === true
       });
+      const total = variants.length;
 
-      // Batch check if each variant is linked to the primary bottle (plain bottle)
-      const plainBottle = bottleGroups[0]; // Primary bottle is first in the list
-      const variantIds = variants.map(v => v._id);
-      const linkedMap = await batchIsVariantLinkedToPlainBottle(plainBottle?.bottleName || bottleName, variantIds);
-
-      // Add isLinked field to each variant
-      const variantsWithLinking = variants.map(variant => ({
-        ...variant,
-        isLinked: linkedMap.get(variant._id.toString()) ?? false
-      }));
-
-      const total = variantsWithLinking.length;
       if (pagination === "false") {
-        return res.json({ success: true, data: variantsWithLinking.map(withMaterialCode), total });
+        return { success: true, data: variants.map(withMaterialCode), total };
       }
+
       const parsedPage = Math.max(1, parseInt(page, 10) || 1);
-      const parsedLimit = Math.max(1, parseInt(limit, 10) || 10);
-      return res.json({
+      const parsedLimit = Math.min(500, Math.max(1, parseInt(limit, 10) || 10));
+      const pagedVariants = variants.slice((parsedPage - 1) * parsedLimit, parsedPage * parsedLimit);
+
+      return {
         success: true,
-        data: variantsWithLinking.slice((parsedPage - 1) * parsedLimit, parsedPage * parsedLimit).map(withMaterialCode),
+        data: pagedVariants.map(withMaterialCode),
         page: parsedPage,
         totalPages: Math.ceil(total / parsedLimit),
         total
-      });
+      };
     }
 
     let { page, limit, search, pagination, status } = req.query;
@@ -236,7 +226,8 @@ exports.getVariants = async (req, res) => {
       parsedPage = parseInt(req.cookies.variantPage) || 1;
     }
 
-    const parsedLimit = parseInt(limit) || 10;
+    const parsedLimit = Math.min(500, Math.max(1, parseInt(limit, 10) || 10));
+    parsedPage = Math.max(1, parsedPage);
     const skip = (parsedPage - 1) * parsedLimit;
 
     let query = { isDeleted: { $ne: true } };
@@ -296,36 +287,52 @@ exports.getVariants = async (req, res) => {
       ];
     }
 
-    const total = await Variant.countDocuments(query);
-
-    const populateOpts = {
-      path: "bottleSpecId",
-      populate: [
-        { path: "brandId", populate: { path: "companyId" } },
-        "printingTypeId",
-        "printingColorId"
-      ]
-    };
-
-    let variants;
     if (pagination === "false") {
-      variants = await Variant.find(query).sort({ createdAt: -1 }).populate(populateOpts).lean();
-      return res.json({ success: true, data: variants.map(withMaterialCode), total });
-    } else {
-      variants = await Variant.find(query)
-        .sort({ createdAt: -1 })
-        .populate(populateOpts)
-        .skip(skip)
-        .limit(parsedLimit).lean();
+      const [total, variants] = await Promise.all([
+        Variant.countDocuments(query),
+        Variant.find(query)
+          .select(VARIANT_SELECT_FIELDS)
+          .sort({ createdAt: -1, _id: -1 })
+          .populate(VARIANT_POPULATE_OPTS)
+          .lean()
+      ]);
+      return { success: true, data: variants.map(withMaterialCode), total };
     }
 
-    res.json({
+    const [total, variants] = await Promise.all([
+      Variant.countDocuments(query),
+      Variant.find(query)
+        .select(VARIANT_SELECT_FIELDS)
+        .sort({ createdAt: -1, _id: -1 })
+        .populate(VARIANT_POPULATE_OPTS)
+        .skip(skip)
+        .limit(parsedLimit)
+        .lean()
+    ]);
+
+    return {
       success: true,
       data: variants.map(withMaterialCode),
       page: parsedPage,
       totalPages: Math.ceil(total / parsedLimit),
       total,
-    });
+    };
+    })();
+
+    const reqCacheVersion = variantCacheVersion;
+    if (useCache) {
+      inFlightVariantQueries.set(cacheKey, computePromise);
+    }
+
+    try {
+      const payload = await computePromise;
+      if (useCache && reqCacheVersion === variantCacheVersion) {
+        setCachedVariantResponse(cacheKey, payload);
+      }
+      return res.json(payload);
+    } finally {
+      inFlightVariantQueries.delete(cacheKey);
+    }
   } catch (err) {
     console.log("GET VARIANTS ERROR:", err);
     res.status(500).json(err.message);
@@ -382,6 +389,7 @@ exports.updateVariant = async (req, res) => {
       ]
     });
 
+    exports.invalidateVariantCache();
     res.json(withMaterialCode(variant));
 
   } catch (err) {
@@ -397,6 +405,7 @@ exports.updateVariant = async (req, res) => {
 exports.deleteVariant = async (req, res) => {
   try {
     await Variant.findByIdAndUpdate(req.params.id, { isDeleted: true }, { returnDocument: 'after' });
+    exports.invalidateVariantCache();
     res.json({ msg: "Variant Deleted" });
   } catch (err) {
     res.status(500).json(err.message);

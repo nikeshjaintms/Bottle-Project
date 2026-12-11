@@ -3,6 +3,7 @@ const router = express.Router();
 const printingPlanController = require("../controllers/printingPlan.controller");
 const printingPlanImport = require("../controllers/printingPlanImport");
 const { auth } = require("../middleware/auth.middleware");
+const checkAbility = require("../middleware/checkAbility");
 
 const multer = require("multer");
 const upload = multer({ storage: multer.memoryStorage() });
@@ -37,6 +38,7 @@ router.get("/changes", printingPlanController.getPlanChanges);
 // GET /printing-plan/stats/computed (fetch live stats for form changes)
 router.post("/stats/bottle-breakdown", printingPlanController.previewBottleBreakdowns);
 router.get("/stats/computed", printingPlanController.getComputedStats);
+router.post("/resolve-variants", printingPlanController.resolvePlanVariants);
 router.post("/stats/stock-total", printingPlanController.getStockPoolTotal);
 
 // Quantity entry endpoints
@@ -49,7 +51,8 @@ router.delete("/:id/entries/:entryId", auth, printingPlanController.deleteQtyEnt
 router.get("/:id", printingPlanController.getPlanById);
 
 // PUT /printing-plan/:id (update plan)
-router.put("/:id", printingPlanController.updatePlan);
+router.put("/:id/colored-stock", auth, checkAbility("edit", "printingplan-colored-stock"), printingPlanController.updateColoredStock);
+router.put("/:id", auth, printingPlanController.updatePlan);
 
 // DELETE /printing-plan/:id (soft delete)
 router.delete("/:id", printingPlanController.deletePlan);
