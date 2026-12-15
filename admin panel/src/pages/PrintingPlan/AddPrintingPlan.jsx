@@ -637,7 +637,7 @@ export default function AddPrintingPlan() {
     }
   };
 
-  const handleItemChange = async (blockIndex, itemIndex, field, value) => {
+  const handleItemChange = async (blockIndex, itemIndex, field, value, selectedVariantOptions = []) => {
     const newBlocks = [...blocks];
     const currentRow = newBlocks[blockIndex].items[itemIndex];
     currentRow[field] = value;
@@ -889,11 +889,25 @@ export default function AddPrintingPlan() {
     }
 
     if (field === 'printingToBeDone' && Array.isArray(value) && value.length > 0) {
+      const variantPool = [
+        ...(variants || []),
+        ...selectedVariantOptions.map(option => option?.variant).filter(Boolean)
+      ].filter((variant, index, candidates) =>
+        candidates.findIndex(candidate =>
+          String(candidate._id) === String(variant._id)
+        ) === index
+      );
+      const getSelectedVariant = (name, matches) =>
+        selectedVariantOptions.find(option => option?.value === name)?.variant ||
+        variantPool.find(variant => variant.variantName === name && matches(variant));
+
       if (!currentRow.bottleName) {
         const brandIdStr = newBlocks[blockIndex].brandId?.toString();
         const matchingSpecs = (bottleSpecs || []).filter(bs => (bs.brandId?._id || bs.brandId)?.toString() === brandIdStr);
         const matchingSpecIds = matchingSpecs.map(bs => bs._id);
-        const matchingVariant = (variants || []).find(v => v.variantName === value[0] && matchingSpecIds.includes(v.bottleSpecId?._id || v.bottleSpecId));
+        const matchingVariant = getSelectedVariant(value[0], variant =>
+          matchingSpecIds.includes(variant.bottleSpecId?._id || variant.bottleSpecId)
+        );
         if (matchingVariant) {
           const spec = (bottleSpecs || []).find(bs => bs._id === (matchingVariant.bottleSpecId?._id || matchingVariant.bottleSpecId));
           if (spec && spec.bottleName) {
@@ -936,9 +950,8 @@ export default function AddPrintingPlan() {
           names.forEach(n => groupedNames.add(n.trim().toUpperCase()));
         }
 
-        const firstVariant = (variants || []).find(v =>
-          v.variantName === value[0] &&
-          groupedNames.has((v.bottleSpecId?.bottleName || '').trim().toUpperCase())
+        const firstVariant = getSelectedVariant(value[0], variant =>
+          groupedNames.has((variant.bottleSpecId?.bottleName || '').trim().toUpperCase())
         );
         if (firstVariant) {
           if (firstVariant.coatingShade) currentRow.coatingShade = firstVariant.coatingShade;
@@ -948,9 +961,8 @@ export default function AddPrintingPlan() {
         const rowsToAdd = [];
         for (let i = 1; i < value.length; i++) {
           const varName = value[i];
-          const selVar = (variants || []).find(v =>
-            v.variantName === varName &&
-            groupedNames.has((v.bottleSpecId?.bottleName || '').trim().toUpperCase())
+          const selVar = getSelectedVariant(varName, variant =>
+            groupedNames.has((variant.bottleSpecId?.bottleName || '').trim().toUpperCase())
           );
 
           const clonedRow = {
@@ -1017,12 +1029,12 @@ export default function AddPrintingPlan() {
         names.forEach(n => groupedNamesSet.add(n.trim().toUpperCase()));
       }
 
-      const selectedVariant = (variants || []).find(v => {
-        const vBottle = (v.bottleSpecId?.bottleName || '').trim().toUpperCase();
-        const variantBrandId = (v.bottleSpecId?.brandId?._id || v.bottleSpecId?.brandId || '').toString();
+      const selectedVariant = getSelectedVariant(firstVal, variant => {
+        const vBottle = (variant.bottleSpecId?.bottleName || '').trim().toUpperCase();
+        const variantBrandId = (variant.bottleSpecId?.brandId?._id || variant.bottleSpecId?.brandId || '').toString();
         const selectedBrandId = (newBlocks[blockIndex].brandId?._id || newBlocks[blockIndex].brandId || '').toString();
         const isShrenoCompany = (companyOptions.find(o => o.value === newBlocks[blockIndex].companyId)?.label || '').toLowerCase().includes('shreno');
-        return v.variantName === firstVal && (
+        return (
           vBottle === selectedPlainName ||
           groupedNamesSet.has(vBottle) ||
           (isShrenoCompany && variantBrandId === selectedBrandId)
@@ -2131,7 +2143,8 @@ export default function AddPrintingPlan() {
                                     label: variant.variantName.trim(),
                                     bottleName: String(variant.connectedBottleName || variant.bottleSpecId?.bottleName || '').trim(),
                                     isConnectedBottle: Array.isArray(expandedVariants) && groupOrder > 0,
-                                    groupOrder
+                                    groupOrder,
+                                    variant
                                   });
                                   return options;
                                 }, [])
@@ -2328,7 +2341,13 @@ export default function AddPrintingPlan() {
                                             label: item.printingToBeDone,
                                             ...rowVariantOptions.find(option => option.value === item.printingToBeDone)
                                           }] : []}
-                                          onChange={(selected) => handleItemChange(blockIndex, itemIndex, 'printingToBeDone', selected ? selected.map(s => s.value) : [])}
+                                          onChange={(selected) => handleItemChange(
+                                            blockIndex,
+                                            itemIndex,
+                                            'printingToBeDone',
+                                            selected ? selected.map(s => s.value) : [],
+                                            selected || []
+                                          )}
                                           placeholder="Printing..."
                                           isClearable
                                           required={false}

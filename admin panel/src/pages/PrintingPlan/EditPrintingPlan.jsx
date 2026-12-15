@@ -440,23 +440,21 @@ export default function EditPrintingPlan() {
         return;
       }
 
-      if (location.state?.editGroup) {
-        groupPlans = location.state.editGroup;
-      } else {
-        // Fallback if accessed without state (e.g., direct URL)
-        const idArray = (id || '').split(',').map(s => s.trim()).filter(Boolean);
+      const idArray = (id || '').split(',').map(s => s.trim()).filter(Boolean);
+      if (idArray.length > 0) {
         try {
-          if (idArray.length > 0) {
-            const firstResponse = await API.get(`/printing-plan/${idArray[0]}`);
-            groupPlans = firstResponse.data?.groupPlans || firstResponse.data?.data?.groupPlans || [];
-            if (groupPlans.length === 0 && firstResponse.data?.data) {
-              const remaining = await Promise.all(idArray.slice(1).map(singleId => API.get(`/printing-plan/${singleId}`)));
-              groupPlans = [firstResponse.data.data, ...remaining.map(response => response.data?.data).filter(Boolean)];
-            }
+          const responses = await Promise.all(idArray.map(singleId => API.get(`/printing-plan/${singleId}`)));
+          groupPlans = responses.map(response => response.data?.data).filter(Boolean);
+          if (groupPlans.length !== idArray.length) {
+            throw new Error('One or more Printing Plan rows could not be refreshed.');
           }
         } catch (err) {
-          console.error("Failed to fetch group plans", err);
+          console.error("Failed to refresh group plans", err);
+          setResolverError(err.response?.data?.message || err.message || 'Failed to load the latest Printing Plan data.');
+          return;
         }
+      } else if (location.state?.editGroup) {
+        groupPlans = location.state.editGroup;
       }
 
       if (groupPlans.length > 0) {
@@ -517,6 +515,10 @@ export default function EditPrintingPlan() {
             bottleName: canonicalPlain,
             variantId: plan.resolvedVariantId ? [String(plan.resolvedVariantId)] : [],
             _id: plan._id,
+            _loadedOrderQty: Number(plan.orderQty) || 0,
+            _loadedProducedQty: Number(plan.producedQty) || 0,
+            _loadedReadyRejectionQty: Number(plan.readyRejectionQty) || 0,
+            _loadedStockAvailable: rowStock,
             _originalVariantId: String(plan.variantId?._id || plan.variantId || ''),
             _changedFields: [],
             coatingShade: plan.coatingShade || '',
@@ -689,7 +691,7 @@ export default function EditPrintingPlan() {
                   stockLineKeys: getStockLineKeys(it),
                   includeSelectedStock: true,
                   planId: it._id || undefined,
-                  excludePlanIds: isPlain ? (it._id || id) : undefined,
+                  excludePlanIds: it._id || id,
                   orderQty: it.orderQty,
                   readyQty: it.producedQty,
                   boxQty: it.boxQty
@@ -711,11 +713,12 @@ export default function EditPrintingPlan() {
                       if (stats.plainStock !== undefined) {
                         b.items[idx].plainBottleStock = stats.plainStock;
                         b.items[idx].coatedStockAvailable = stats.plainStock;
-                        b.items[idx].readyQtyStockLimit = stats.editablePlainStock ?? stats.plainStock;
                       }
+                      b.items[idx].readyQtyStockLimit = stats.editablePlainStock ?? stats.plainStock;
                     } else if (stats.coatedStockAvailable !== undefined) {
                       b.items[idx].plainBottleStock = stats.coatedStockAvailable;
                       b.items[idx].coatedStockAvailable = stats.coatedStockAvailable;
+                      b.items[idx].readyQtyStockLimit = stats.coatedStockAvailable;
                     }
                   }
                   return b;
@@ -1239,6 +1242,7 @@ export default function EditPrintingPlan() {
           companyId: newBlock.companyId,
           brandId: currentRow.brandId || newBlock.brandId,
           planDate: planDate,
+          planId: currentRow._id || undefined,
           excludePlanIds: currentRow._id || id
         });
         if (calculationRequests.current.get(requestKey) !== requestId) return;
@@ -1273,17 +1277,13 @@ export default function EditPrintingPlan() {
           noOfBoxes: field === 'noOfBoxes' ? currentRow.noOfBoxes : (stats.noOfBoxes ?? currentRow.noOfBoxes),
           orderQty: field === 'noOfBoxes' ? currentRow.orderQty : (field === 'orderQty' ? currentRow.orderQty : (stats.orderQty ?? currentRow.orderQty)),
           completed: stats.completed,
-          coatedStockAvailable: (field === 'producedQty' || field === 'readyRejectionQty' || field === 'rejectionQty')
-            ? currentRow.coatedStockAvailable
-            : stats.coatedStockAvailable,
-          plainBottleStock: (field === 'producedQty' || field === 'readyRejectionQty' || field === 'rejectionQty')
-            ? currentRow.plainBottleStock
-            : ((currentRow.coatingShade || '').trim().toUpperCase() === 'PLAIN'
-              ? (stats.plainStock ?? currentRow.plainBottleStock)
-              : stats.coatedStockAvailable),
+          coatedStockAvailable: stats.coatedStockAvailable ?? currentRow.coatedStockAvailable,
+          plainBottleStock: (currentRow.coatingShade || '').trim().toUpperCase() === 'PLAIN'
+            ? (stats.plainStock ?? currentRow.plainBottleStock)
+            : (stats.coatedStockAvailable ?? currentRow.plainBottleStock),
           readyQtyStockLimit: (currentRow.coatingShade || '').trim().toUpperCase() === 'PLAIN'
             ? (stats.editablePlainStock ?? stats.plainStock ?? currentRow.readyQtyStockLimit)
-            : undefined,
+            : (stats.coatedStockAvailable ?? currentRow.readyQtyStockLimit),
           stockError: false,
           plainStockWarning: stats.plainStockWarning,
           isExceedingStock: !!stats.plainStockWarning?.hasWarning,
@@ -1739,7 +1739,7 @@ export default function EditPrintingPlan() {
           ...currentBlock,
           items: currentBlock.items.map(currentItem => (
             String(currentItem._id) === itemId
-              ? { ...currentItem, coloredStockEdited: false }
+              ? { ...currentItem, coloredStockModified: false, coloredStockEdited: false }
               : currentItem
           ))
         }));
@@ -1771,19 +1771,6 @@ export default function EditPrintingPlan() {
         };
       })
     }));
-  };
-
-  const handleColoredStockBlur = (item, value, isAvailableBalance = false) => {
-    const enteredQuantity = value === '' ? '' : Number(value);
-    const importedStock = enteredQuantity === '' ? '' : enteredQuantity + (isAvailableBalance
-      ? (Number(item.producedQty) || 0) + (Number(item.readyRejectionQty) || 0)
-      : 0);
-    const stockChanged = item.coloredStockEdited || String(importedStock) !== String(item.importedStock);
-    if (stockChanged && item._id && (item.coatingShade || '').trim().toUpperCase() !== 'PLAIN') {
-      saveColoredStock({ ...item, importedStock }).catch(error => {
-        Swal.fire('Error', error.message || 'Failed to update colored stock.', 'error');
-      });
-    }
   };
 
   const handleSubmit = async (e) => {
@@ -1842,6 +1829,7 @@ export default function EditPrintingPlan() {
             isEditedAfterImport: Boolean(item.isEditedAfterImport),
             importedFromId: item.importedFromId || undefined,
             orderQty: item.orderQty,
+            orderQtyAtLoad: item._loadedOrderQty,
             producedQty: item.producedQty || 0,
             balanceToMake: item.balanceToMake || 0,
             dispatchBalance: item.dispatchBalance || 0,
@@ -1946,7 +1934,7 @@ export default function EditPrintingPlan() {
     }
 
     if (payloadUpdates.length === 0 && payloadCreates.length === 0 && !hasColoredStockChanges) {
-      return Swal.fire('Error', 'Please ensure there is at least one valid entry.', 'error');
+      return Swal.fire('No Changes', 'There are no changes to save.', 'info');
     }
 
     try {
@@ -2147,6 +2135,15 @@ export default function EditPrintingPlan() {
     const isPlain = (item.coatingShade || '').trim().toUpperCase() === 'PLAIN';
     const hasImportedStock = item.importedStock !== '' && item.importedStock !== null && item.importedStock !== undefined;
     if (item.stockError) return 0;
+    const loadedStock = Number(item._loadedStockAvailable);
+    if (!(item.coloredStockEdited && hasImportedStock)
+      && item._loadedStockAvailable !== '' && item._loadedStockAvailable !== null
+      && item._loadedStockAvailable !== undefined && Number.isFinite(loadedStock)) {
+      const readyDelta = (Number(item.producedQty) || 0) - (Number(item._loadedProducedQty) || 0);
+      const rejectionDelta = (Number(item.readyRejectionQty) || 0) - (Number(item._loadedReadyRejectionQty) || 0);
+      return Math.max(0, loadedStock - readyDelta - rejectionDelta);
+    }
+
     if (item.isExcelImported || (!isPlain && canEditColoredStock && item._id && hasImportedStock)) {
       return Math.max(
         0,
@@ -2154,6 +2151,20 @@ export default function EditPrintingPlan() {
         (Number(item.producedQty) || 0) -
         (Number(item.readyRejectionQty) || 0)
       );
+    }
+
+    const editableStockLimit = Number(item.readyQtyStockLimit);
+    if (item.readyQtyStockLimit !== '' && item.readyQtyStockLimit !== null
+      && item.readyQtyStockLimit !== undefined && Number.isFinite(editableStockLimit)) {
+      const carriedQty = Number(item.carriedProducedQty || item.carriedFromProducedQty) || 0;
+      const newlyReadyQty = Math.max(0, (Number(item.producedQty) || 0) - carriedQty);
+      return Math.max(0, editableStockLimit - newlyReadyQty - (Number(item.readyRejectionQty) || 0));
+    }
+
+    const carriedQty = Number(item.carriedProducedQty || item.carriedFromProducedQty) || 0;
+    if (isPlain && Number.isFinite(Number(item.plainBottleStock))) {
+      const newlyReadyQty = Math.max(0, (Number(item.producedQty) || 0) - carriedQty);
+      return Math.max(0, Number(item.plainBottleStock) - newlyReadyQty - (Number(item.readyRejectionQty) || 0));
     }
 
     if (isPlain && item.lines?.length) {
@@ -2172,6 +2183,12 @@ export default function EditPrintingPlan() {
       if (checkedSources.length) {
         return checkedSources.reduce((sum, source) => sum + (Number(source.available) || 0), 0);
       }
+    }
+
+    if (!isPlain) {
+      const previousReadyQty = Math.max(0, (Number(item._loadedProducedQty ?? item.producedQty) || 0) - carriedQty);
+      const currentReadyQty = Math.max(0, (Number(item.producedQty) || 0) - carriedQty);
+      return Math.max(0, (Number(item.coatedStockAvailable) || 0) + previousReadyQty - currentReadyQty);
     }
 
     return Number(isPlain ? item.plainBottleStock : item.coatedStockAvailable) || 0;
@@ -2296,44 +2313,6 @@ export default function EditPrintingPlan() {
                       </div>
                     )}
                   </div>
-
-                  {/* Colored Stock Input Section - shown to all users, read-only for those without permission */}
-                  {block.items.some(item => item.isExcelImported) && (
-                    <div className="alert alert-info mb-3 p-3">
-                      <h6 className="fw-bold mb-3">📦 Colored Bottle Stock {!canEditColoredStock && <small className="text-muted">(read-only)</small>}</h6>
-                      <div className="row g-2">
-                        {block.items.map((item, itemIndex) => {
-                          if (!item.isExcelImported || !item._id) return null;
-                          const isPlain = (item.coatingShade || '').trim().toUpperCase() === 'PLAIN';
-                          const isDisabled = !canEditColoredStock || isPlain;
-                          return (
-                            <div key={`colored-stock-${itemIndex}`} className="col-md-4">
-                              <label className="form-label small fw-semibold mb-1">
-                                {item.bottleName} ({item.coatingShade || 'NO SHADE'})
-                                {isPlain && <span className="text-muted"> (Plain - read-only)</span>}
-                              </label>
-                              <input
-                                type="number"
-                                min="0"
-                                step="1"
-                                className="form-control form-control-sm"
-                                placeholder="Enter total imported stock"
-                                value={item.importedStock !== '' && item.importedStock !== null && item.importedStock !== undefined ? item.importedStock : ''}
-                                onChange={event => updateColoredStockDraft(itemIndex, event.target.value)}
-                                onBlur={event => !isDisabled && handleColoredStockBlur(item, event.currentTarget.value)}
-                                readOnly={isDisabled}
-                                disabled={isDisabled}
-                                title={isPlain ? "Plain-shade rows cannot have their stock edited" : (canEditColoredStock ? "" : "You don't have permission to edit colored bottle stock")}
-                              />
-                              <small className="form-text text-muted d-block mt-1">
-                                Available: {Math.max(0, (Number(item.importedStock) || 0) - (Number(item.producedQty) || 0) - (Number(item.readyRejectionQty) || 0))}
-                              </small>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  )}
 
                   <div className="d-flex align-items-center justify-content-between mb-3 mt-2">
                     <h6 className="fw-bold text-muted mb-0">PLAN ENTRIES</h6>
@@ -2794,17 +2773,14 @@ export default function EditPrintingPlan() {
                                   } else if (!isPlain) {
                                     displayStock = item.coatedStockAvailable !== undefined ? item.coatedStockAvailable : 0;
                                   }
-                                  if (item.isExcelImported) {
-                                    const importedValue = (item.importedStock !== '' && item.importedStock !== null && item.importedStock !== undefined)
-                                      ? Number(item.importedStock)
-                                      : 0;
+                                  displayStock = getDisplayedStock(item);
+                                  if (item.isExcelImported && !isPlain) {
+                                    const importedValue = Number(item.importedStock) || 0;
                                     const producedValue = Number(item.producedQty) || 0;
                                     const rejectedValue = Number(item.readyRejectionQty) || 0;
-                                    const balanceValue = Math.max(0, importedValue - producedValue - rejectedValue);
+                                    const importedBalance = Math.max(0, importedValue - producedValue - rejectedValue);
                                     if (!isPlain && canEditColoredStock && item._id) {
-                                      const editedStock = item.importedStock !== '' && item.importedStock !== null && item.importedStock !== undefined
-                                        ? Math.max(0, Number(item.importedStock) - producedValue - rejectedValue)
-                                        : displayStock;
+                                      const editedStock = item.coloredStockEdited ? importedBalance : displayStock;
                                       return (
                                         <input
                                           type="number"
@@ -2813,19 +2789,17 @@ export default function EditPrintingPlan() {
                                           className="form-control form-control-sm shadow-none text-center"
                                           value={editedStock}
                                           onChange={event => updateColoredStockDraft(itemIndex, event.target.value, true)}
-                                          onBlur={event => handleColoredStockBlur(item, event.currentTarget.value, true)}
                                           title="Edit total colored stock; available stock is reduced by printed and rejected quantities."
                                         />
                                       );
                                     }
-                                    return <input type="number" className="form-control form-control-sm shadow-none text-center" value={balanceValue} readOnly />;
+                                    return <input type="number" className="form-control form-control-sm shadow-none text-center" value={displayStock} readOnly />;
                                   }
                                   if (!isPlain && canEditColoredStock && item._id) {
                                     const producedValue = Number(item.producedQty) || 0;
                                     const rejectedValue = Number(item.readyRejectionQty) || 0;
-                                    const editedStock = item.importedStock !== '' && item.importedStock !== null && item.importedStock !== undefined
-                                      ? Math.max(0, Number(item.importedStock) - producedValue - rejectedValue)
-                                      : displayStock;
+                                    const importedBalance = Math.max(0, (Number(item.importedStock) || 0) - producedValue - rejectedValue);
+                                    const editedStock = item.coloredStockEdited ? importedBalance : displayStock;
                                     return (
                                       <input
                                         type="number"
@@ -2834,7 +2808,6 @@ export default function EditPrintingPlan() {
                                         className="form-control form-control-sm shadow-none text-center"
                                         value={editedStock}
                                         onChange={event => updateColoredStockDraft(itemIndex, event.target.value, true)}
-                                        onBlur={event => handleColoredStockBlur(item, event.currentTarget.value, true)}
                                         title="Edit total colored stock; available stock is reduced by printed and rejected quantities."
                                       />
                                     );

@@ -12,7 +12,8 @@ const Company = require("../models/Company");
 const { getConnectedBottleInfo, buildSourceBottleLines } = require("./connectedBottlesHelper");
 const {
   getEntryRejectionQty,
-  isCoatingHistoryEntry
+  isCoatingHistoryEntry,
+  getStockCoatedQty
 } = require("./lacquerPlanCalculations");
 
 function getRejectionAllocationsForEntries(plan, isApplicableEntry, allowZeroQty = false) {
@@ -146,18 +147,21 @@ function isStockMovementAfterOpening(movement, openingDate, openingTime) {
   const nextDay = new Date(openingDay);
   nextDay.setUTCDate(nextDay.getUTCDate() + 1);
   if (movementDate >= nextDay) return true;
-  if (movementDate < openingDay) {
-    return (movement?.qtyEntries || []).some(entry => {
-      if (entry.isDeleted) return false;
-      const entryChangedAt = entry.updatedAt || entry.createdAt ||
-        (entry._id && mongoose.Types.ObjectId.isValid(entry._id) ? new Date(entry._id.getTimestamp()) : null);
-      return entryChangedAt && new Date(entryChangedAt) > new Date(openingTime);
-    });
-  }
-  const movementChangedAt = movement.updatedAt || movement.createdAt;
-  if (movementDate < openingDay || !movementChangedAt) return false;
+  const entryAddedAfterOpening = (movement?.qtyEntries || []).some(entry => {
+    if (entry.isDeleted) return false;
+    const entryChangedAt = entry.updatedAt || entry.createdAt ||
+      (entry._id && mongoose.Types.ObjectId.isValid(entry._id) ? new Date(entry._id.getTimestamp()) : null) ||
+      entry.at;
+    return entryChangedAt && new Date(entryChangedAt) > new Date(openingTime);
+  });
+  if (entryAddedAfterOpening) return true;
 
-  return new Date(movementChangedAt) > new Date(openingTime);
+  const createdAt = movement?.createdAt
+    ? new Date(movement.createdAt)
+    : (movement?._id && mongoose.Types.ObjectId.isValid(movement._id)
+      ? new Date(movement._id.getTimestamp())
+      : null);
+  return Boolean(createdAt && !Number.isNaN(createdAt.getTime()) && createdAt > new Date(openingTime));
 }
 
 async function getShayonaUseOutTotal(companyId, bottleId, { asOfDate = null, endOfDay = null, importTime = null, session = null } = {}) {
@@ -280,7 +284,7 @@ async function getEarliestNonImportedIncomingDate(bottleId, companyId = null, se
  * - totalQty = carriedQty + newQty.
  * - row coating/ready qty = sum of totalQty.
  */
-async function deriveRowLines(plan, session = null, isPrinting = false, depth = 0) {
+async function deriveRowLines(plan, session = null, isPrinting = false, depth = 0, options = {}) {
   if (!plan) return { lines: [], totalCarried: 0, totalNew: 0, totalQty: 0 };
   const isPlainShade = isPrinting
     ? (plan.coatingShade || "").trim().toUpperCase() === "PLAIN"
@@ -298,7 +302,7 @@ async function deriveRowLines(plan, session = null, isPrinting = false, depth = 
 
   const reqQty = Number(isPrinting
     ? (plan.producedQty !== undefined && plan.producedQty !== null ? plan.producedQty : (plan.readyQty ?? plan.readyProducedQty ?? plan.readyPrintedQty ?? 0))
-    : (plan.coatingCompletedQty !== undefined && plan.coatingCompletedQty !== null ? plan.coatingCompletedQty : plan.coatedQty)) || 0;
+    : getStockCoatedQty(plan, options.preferRawCoatedQty)) || 0;
 
   const rawCarried = isPrinting
     ? (plan.carriedProducedQty ?? plan.carriedFromProducedQty)
@@ -441,7 +445,10 @@ async function deriveRowLines(plan, session = null, isPrinting = false, depth = 
         const Model = isPrinting ? mongoose.model('PrintingPlan') : mongoose.model('LacquerPlan');
         const sourceDoc = await inSession(Model.findById(plan.importedFromId), session).lean();
         if (sourceDoc) {
-          const { lines: srcLines } = await deriveRowLines(sourceDoc, session, isPrinting, depth + 1);
+          const sourceOptions = options.preferRawCoatedQty
+            ? { ...options, preferRawCoatedQty: false }
+            : options;
+          const { lines: srcLines } = await deriveRowLines(sourceDoc, session, isPrinting, depth + 1, sourceOptions);
           const srcTotal = srcLines.reduce((sum, l) => sum + l.totalQty, 0);
           let allocatedCarried = 0;
           carriedLines = srcLines.map((sl, idx) => {
@@ -692,7 +699,7 @@ async function resolveEffectivePlanSplits(plan, session = null, isPrinting = fal
  * Unified helper: returns net allocated plain stock for a given line (memberBottle x companyId)
  * on a single LacquerPlan or PrintingPlan row, deducting only newQty on its own date.
  */
-function getPostOpeningAllocationPlan(plan, isPrinting, openingTimeValue, planDateValue = null) {
+function getPostOpeningAllocationPlan(plan, isPrinting, openingTimeValue, planDateValue = null, options = {}) {
   const openingTime = openingTimeValue ? new Date(openingTimeValue) : null;
   if (!openingTime || Number.isNaN(openingTime.getTime())) return null;
   const planDate = planDateValue ? new Date(planDateValue) : (plan.planDate ? new Date(plan.planDate) : null);
@@ -701,12 +708,13 @@ function getPostOpeningAllocationPlan(plan, isPrinting, openingTimeValue, planDa
   if (planDate && !Number.isNaN(planDate.getTime())) {
     const planDay = new Date(planDate);
     planDay.setUTCHours(0, 0, 0, 0);
-    if (planDay >= openingDay) return null;
+    if (planDay < openingDay) return null;
+    if (planDay > openingDay) return null;
   }
 
   const reqQty = Number(isPrinting
     ? (plan.producedQty !== undefined && plan.producedQty !== null ? plan.producedQty : plan.readyQty)
-    : (plan.coatingCompletedQty !== undefined && plan.coatingCompletedQty !== null ? plan.coatingCompletedQty : plan.coatedQty)) || 0;
+    : getStockCoatedQty(plan, options.preferRawCoatedQty)) || 0;
   const carriedQty = Number(isPrinting
     ? (plan.carriedProducedQty || plan.carriedFromProducedQty)
     : plan.carriedFromCoatedQty) || 0;
@@ -725,7 +733,7 @@ function getPostOpeningAllocationPlan(plan, isPrinting, openingTimeValue, planDa
   const postOpeningQty = activeEntries.reduce((sum, entry) => sum + (Number(entry.qty) || 0), 0);
   const createdAt = plan.createdAt ? new Date(plan.createdAt) : null;
   const createdAfterOpening = createdAt && !Number.isNaN(createdAt.getTime()) && createdAt > openingTime;
-  const existingBeforeOpening = createdAt && !Number.isNaN(createdAt.getTime()) && createdAt <= openingTime;
+  const existingBeforeOpening = !createdAfterOpening;
   const baselineQty = isImported
     ? carriedQty
     : (Number.isFinite(Number(plan.appliedStockDeduction)) ? Number(plan.appliedStockDeduction) : 0);
@@ -782,6 +790,7 @@ function getPostOpeningAllocationPlan(plan, isPrinting, openingTimeValue, planDa
     ...plan,
     coatingCompletedQty: deductionQty,
     coatedQty: deductionQty,
+    stockCoatedQty: deductionQty,
     producedQty: deductionQty,
     readyQty: deductionQty,
     stockAllocation: postOpeningAllocations,
@@ -799,9 +808,9 @@ function getPostOpeningAllocationPlan(plan, isPrinting, openingTimeValue, planDa
 async function getPlanLineAllocation(plan, memberBottle, companyId = null, isPrinting = false, session = null, options = {}) {
   if (!plan || plan.isDeleted) return 0;
 
-  const allocationPlan = getPostOpeningAllocationPlan(plan, isPrinting, options.openingTime, options.planDate) || plan;
+  const allocationPlan = getPostOpeningAllocationPlan(plan, isPrinting, options.openingTime, options.planDate, options) || plan;
 
-  const { lines } = await deriveRowLines(allocationPlan, session, isPrinting);
+  const { lines } = await deriveRowLines(allocationPlan, session, isPrinting, 0, options);
   const mId = memberBottle?._id ? memberBottle._id.toString() : '';
   const mName = (memberBottle?.plainBottleName || memberBottle?.bottleName || '').trim().toLowerCase();
   const cIdTarget = companyId ? (companyId._id || companyId).toString() : null;
@@ -1112,6 +1121,7 @@ async function recomputePlainStock(bottleIdOrName, companyId = null, userId = nu
         const cacheKey = `${getStockVersion()}:${resolvedCompanyId}:${bottleIdOrName}`;
         reqCache.stockCache[cacheKey] = result;
       }
+      if (!session) invalidateStockCache();
       return result;
     }
   }
@@ -1258,6 +1268,7 @@ async function recomputePlainStock(bottleIdOrName, companyId = null, userId = nu
     },
     { upsert: true, returnDocument: 'after' }
   ), session);
+  if (!session) invalidateStockCache();
 
   const result = {
     bp,
@@ -2768,10 +2779,9 @@ async function replayStockAllocations(bottleRef, startDate, extraCompanyIds = []
       } else {
         const cidStr = (lp.canonicalCompanyId || lp.companyId)?.toString();
         if (cidStr && runningAllocated.has(cidStr)) {
-          const c1 = Number(lp.coatingCompletedQty) || 0;
-          const c2 = Number(lp.coatedQty) || 0;
+          const coatedQty = getStockCoatedQty(lp);
           const carried = Number(lp.carriedFromCoatedQty) || 0;
-          runningAllocated.set(cidStr, runningAllocated.get(cidStr) + Math.max(0, Math.max(c1, c2) - carried));
+          runningAllocated.set(cidStr, runningAllocated.get(cidStr) + Math.max(0, coatedQty - carried));
         }
       }
       for (const allocation of getStockRejectionAllocations(lp)) {
@@ -2872,7 +2882,7 @@ async function replayStockAllocations(bottleRef, startDate, extraCompanyIds = []
       // Quantity to allocate
       const carried = Number(plan.carriedFromCoatedQty) || 0;
       const Q = plan.planType === 'lacquer'
-        ? Math.max(0, Math.max(Number(plan.coatingCompletedQty) || 0, Number(plan.coatedQty) || 0) - carried)
+        ? Math.max(0, getStockCoatedQty(plan) - carried)
         : (Number(plan.producedQty) || 0);
 
       // Preserve user-entered stockAllocation! Never overwrite user split.
@@ -4070,7 +4080,9 @@ async function computePlanBottleBreakdowns(rows, {
           const rBottleId = (row.plainBottleId || row.bottleId)?.toString();
           if ((b.bottleId && rBottleId && b.bottleId.toString() === rBottleId) ||
             (b.bottleName && rBottleName && normalizeBottleBreakdownName(b.bottleName) === normalizeBottleBreakdownName(rBottleName))) {
-            const rowQty = Number(row.producedQty !== undefined && row.producedQty !== null ? row.producedQty : (row.coatedQty !== undefined && row.coatedQty !== null ? row.coatedQty : row.coatingCompletedQty)) || 0;
+            const rowQty = Number(item.dp.isRowPrinting
+              ? (row.producedQty !== undefined && row.producedQty !== null ? row.producedQty : (row.coatingCompletedQty !== undefined ? row.coatingCompletedQty : row.coatedQty))
+              : getStockCoatedQty(row)) || 0;
             if (rowQty > 0) {
               qty = rowQty;
             }
@@ -4162,14 +4174,15 @@ async function deductDraftQuantitiesFromLines(lines = [], draftRows = [], {
 
     // Unified line derivation: every row has lines[] = { carriedQty, newQty, totalQty }
     let rowLines = [];
-    const postOpeningPlan = getPostOpeningAllocationPlan(r, isPrinting, openingTime, r.planDate);
+    const draftOptions = { preferRawCoatedQty: r.draftKey !== undefined };
+    const postOpeningPlan = getPostOpeningAllocationPlan(r, isPrinting, openingTime, r.planDate, draftOptions);
     if (postOpeningPlan) {
-      const derived = await deriveRowLines(postOpeningPlan, session, isPrinting);
+      const derived = await deriveRowLines(postOpeningPlan, session, isPrinting, 0, draftOptions);
       rowLines = derived?.lines || [];
     } else if (Array.isArray(r.lines) && r.lines.length > 0 && r.lines.some(l => l.newQty !== undefined)) {
       rowLines = r.lines;
     } else {
-      const derived = await deriveRowLines(r, session, isPrinting);
+      const derived = await deriveRowLines(r, session, isPrinting, 0, draftOptions);
       rowLines = derived?.lines || [];
     }
 
@@ -4194,7 +4207,7 @@ async function deductDraftQuantitiesFromLines(lines = [], draftRows = [], {
         }
       }
     } else {
-      const qty = quantitySelector ? quantitySelector(r) : Number(r.coatedQty !== undefined && r.coatedQty !== '' ? r.coatedQty : r.coatingCompletedQty) || 0;
+      const qty = quantitySelector ? quantitySelector(r) : Number(getStockCoatedQty(r, true)) || 0;
       const totalCarried = Number(r.carriedFromCoatedQty || r.carriedProducedQty || r.carriedFromProducedQty) || 0;
       const netTotal = Math.max(0, qty - totalCarried);
       if (netTotal > 0) {

@@ -1,0 +1,45 @@
+{
+  "timestamp": "2026-12-11T12:37:32.743Z",
+  "tests": {
+    "codeFix": {
+      "status": "PASS",
+      "details": {
+        "Cache key includes variant name": true,
+        "Empty variant gets unique marker": true,
+        "normalizeVariantName function defined": true
+      }
+    },
+    "normalizeFunction": {
+      "status": "PASS",
+      "testCount": 7
+    },
+    "cacheKeyLogic": {
+      "status": "PASS",
+      "keysUnique": true,
+      "variantIncluded": true,
+      "emptyMarkerIncluded": true,
+      "keys": {
+        "godfather": "coated-shreno|507f1f77bcf86cd799439011|TR.RED|GODFATHER|2026-12-11|exclude-current",
+        "revenge": "coated-shreno|507f1f77bcf86cd799439011|TR.RED|GODFATHER REVENGE|2026-12-11|exclude-current",
+        "empty": "coated-shreno|507f1f77bcf86cd799439011|TR.RED|_NO_VARIANT|plan123|2026-12-11|exclude-current"
+      }
+    },
+    "stockCalculation": {
+      "status": "PASS",
+      "caseCount": 4
+    },
+    "database": {
+      "status": "PASS",
+      "records": {
+        "companies": 3,
+        "lacquerPlans": 0,
+        "printingPlans": 0
+      }
+    }
+  },
+  "summary": {
+    "passed": 5,
+    "failed": 0,
+    "errors": []
+  }
+}

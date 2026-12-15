@@ -1,0 +1,105 @@
+===== CHANGES MADE =====
+
+FILE: e:\Prabhat\Bottle-Project\Backend\src\controllers\printingPlan.controller.js
+
+FIX #1: EXACT VARIANT MATCHING FOR COLOURED STOCK
+==================================================
+Location: Line ~1965 (docMatchesPoolAndShade function in calculateCoatedStockLines)
+
+OLD CODE:
+--------
+    // COLOURED STOCK: Match by variant for non-PLAIN shades
+    // PLAIN stock is shared across all variants, so variant should not differentiate
+    // IMPORTANT: A Lacquer with NO variant (empty string) should match ANY variant of the same shade.
+    // This allows Lacquer plans created without variant to contribute to any Printing plan with that shade.
+    if (targetShade !== "PLAIN" && targetVariant) {
+      const docVariant = normalizeVariantName(doc.printingToBeDone || doc.variantName || doc.printingVariant || "");
+      // Allow match if: (1) variants are identical, OR (2) docVariant is empty (Lacquer with no variant)
+      if (docVariant && docVariant !== targetVariant) return false;
+    }
+
+NEW CODE:
+--------
+    // COLOURED STOCK: Match by exact variant for non-PLAIN shades
+    // Different variants with same bottle and shade must be treated as INDEPENDENT pools
+    // PLAIN stock is shared across all variants, so variant should not differentiate
+    if (targetShade !== "PLAIN" && targetVariant) {
+      const docVariant = normalizeVariantName(doc.printingToBeDone || doc.variantName || doc.printingVariant || "");
+      // For coloured stock: require EXACT variant match (or both empty)
+      // A Lacquer with a variant MUST match a Printing Plan with the same variant
+      // A Lacquer with NO variant matches a Printing Plan with NO variant
+      // This keeps independent variants separate
+      if (docVariant !== targetVariant) return false;
+    }
+
+IMPACT: Fixes BUG #2 - Ready Qty popup now shows independent stock for each variant
+- GODFATHER (variant="GODFATHER"): 1000
+- GODFATHER REVENGE (variant="GODFATHER REVENGE"): 1200
+Instead of combining them as 2200
+
+
+FIX #2: CALCULATE COLOURED STOCK FOR LIST DISPLAY
+==================================================
+Location: Lines ~148166 and ~258057 (getPlans function, two occurrences)
+
+OLD CODE:
+--------
+      const isPlainShade = (plan.coatingShade || "").trim().toUpperCase() === "PLAIN";
+      const coatedStockAvailable = isPlainShade
+        ? await getLivePrintingStock(plan, stockCache, false)
+        : null;
+
+NEW CODE:
+--------
+      const coatedStockAvailable = await getLivePrintingStock(plan, stockCache, false);
+
+IMPACT: Fixes BUG #1 - Printing Plan List now shows coloured stock correctly
+- Calls getLivePrintingStock() for all shades (PLAIN and coloured)
+- Both variants now show their independent stock in the List view
+
+
+ROOT CAUSE EXPLANATIONS
+=======================
+
+BUG #1 ROOT CAUSE:
+The getPlans function was only calculating getLivePrintingStock() for PLAIN shades.
+For coloured shades, coatedStockAvailable was set to null, which caused the List to 
+display no stock value or 0.
+
+BUG #2 ROOT CAUSE:
+The docMatchesPoolAndShade function in calculateCoatedStockLines had the condition:
+  if (docVariant && docVariant !== targetVariant) return false;
+This meant: "Only reject if docVariant is NOT empty AND doesn't match"
+So a Lacquer with NO variant would match ANY Printing Plan variant.
+Example: Both GODFATHER and GODFATHER REVENGE would match Lacquer records with no variant,
+causing their stock to be summed together as 2200 instead of kept separate (1000, 1200).
+
+The fix requires EXACT variant matching for coloured stock:
+  if (docVariant !== targetVariant) return false;
+Now: "Reject if variants don't match exactly"
+So variants must be identical for coloured stock to be matched.
+
+
+TESTING NOTES
+=============
+
+Manual Test Scenario:
+Company: TPP
+Bottle: 20 ML SAAB  
+Brand: BEARDO
+Coating Shade: TR RED
+
+1. Create Lacquer Plan 1: GODFATHER variant, 1000 coating completed qty
+2. Create Lacquer Plan 2: GODFATHER REVENGE variant, 1200 coating completed qty
+3. Create Printing Plan 1: GODFATHER variant, TR RED shade -> should show 1000 in List
+4. Create Printing Plan 2: GODFATHER REVENGE variant, TR RED shade -> should show 1200 in List
+5. Open Ready Qty popup for Printing Plan 1 -> should show 1000 available
+6. Open Ready Qty popup for Printing Plan 2 -> should show 1200 available
+7. Add Ready Qty 300 to Plan 1 -> remaining = 700
+8. Plan 2 should still show 1200 (independent)
+9. Delete Ready Qty from Plan 1 -> back to 1000
+
+API Verification:
+- GET /printing-plan?date=2024-01-20 should include coatedStockAvailable for both PLAIN and coloured
+
+No hardcoding used - all fixes use actual stored variant names from database records.

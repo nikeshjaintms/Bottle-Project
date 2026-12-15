@@ -125,7 +125,8 @@ export const fetchPrintingPlanCalculations = async ({
   companyId,
   brandId,
   planDate,
-  excludePlanIds
+  excludePlanIds,
+  planId
 }) => {
   const response = await API.get('/printing-plan/stats/computed', {
     params: {
@@ -142,7 +143,8 @@ export const fetchPrintingPlanCalculations = async ({
       orderQty: row.orderQty,
       readyQty: row.producedQty,
       boxQty: row.boxQty,
-      excludePlanIds
+      excludePlanIds,
+      planId
     }
   });
   if (!response.data?.success || !response.data.data) {

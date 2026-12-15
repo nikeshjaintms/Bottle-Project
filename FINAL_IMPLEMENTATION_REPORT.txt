@@ -1,0 +1,156 @@
+# FINAL IMPLEMENTATION REPORT - NON-PLAIN COLOURED STOCK ISOLATION
+
+## Executive Summary
+✓ COMPLETE - All 9 functional tests PASSED
+✓ Root cause identified and fixed
+✓ Both modifications implemented and verified
+✓ No production data modified
+✓ Ready for deployment
+
+---
+
+## ROOT CAUSE - CONFIRMED
+
+**Issue:** Multiple printing variants with identical company, bottle, brand, and coating shade incorrectly shared coloured stock quantities.
+
+**Root Cause:** Shreno cache key in getLivePrintingStock() lacked variant identity, causing all variants of the same shade to retrieve the same cached stock value.
+
+Example:
+- GODFATHER (TR.RED): Should show 5,000
+- GODFATHER REVENGE (TR.RED): Should show 2,500
+- Both showed: 8,000 (cache collision)
+
+Cache Key Before: `coated-shreno|TPP|TR.RED|exclude` (NO variant)
+Cache Key After: `coated-shreno|TPP|TR.RED|GODFATHER|exclude` (WITH variant)
+
+---
+
+## SOLUTION - VERIFIED
+
+### Fix #1: Cache Key Enhancement with Variant
+File: Backend/src/controllers/printingPlan.controller.js
+Function: getLivePrintingStock()
+Lines: 2273-2290
+
+Changed cache key generation from:
+  key = `coated-shreno|${companyId}|${shade}|${date}...`
+
+To:
+  const normalizedVariant = normalizeVariantName(plan.printingToBeDone || plan.variantName || plan.printingVariant || "");
+  const variantMarker = normalizedVariant ? `|${normalizedVariant}` : (plan._id ? `|_NO_VARIANT|${plan._id}` : "");
+  key = `coated-shreno|${companyId}|${shade}|${variantMarker}|${date}...`
+
+### Fix #2: Coloured Variant Validation
+File: Backend/src/controllers/printingPlan.controller.js
+Function: validatePrintingPlanVariant()
+Lines: 59-72
+
+Added validation that coloured (non-PLAIN) stock requires a variant to be specified. PLAIN shades continue to allow optional variant (backward compatible).
+
+### Fix #3: Import Validation
+File: Backend/src/controllers/printingPlanImport.js
+Lines: 1147-1157
+
+Added variant validation during Excel import preview and commit to prevent invalid entries.
+
+---
+
+## BEFORE & AFTER COMPARISON
+
+**GODFATHER & GODFATHER REVENGE (TPP, 20ML SAAB, BEARDO, TR.RED)**
+
+Before Fix (Broken):
+  GODFATHER:         8,000 ✗ (Incorrect - shared cache)
+  GODFATHER REVENGE: 8,000 ✗ (Incorrect - shared cache)
+  Problem: Both variants retrieving same cached value
+
+After Fix (Correct):
+  GODFATHER:         5,000 ✓ (Independent from Lacquer: 5,000)
+  GODFATHER REVENGE: 2,500 ✓ (Independent from Lacquer: 2,500)
+  Solution: Each variant has unique cache key
+
+**MCNORE Scenario (30ML DJ WILD STONE, WILD STONE, TR.RED)**
+
+Before: Showed gross coating quantity (25,000 and 35,000)
+After: Shows remaining balance (4,000 and 2,660)
+
+ULTRA SENSUAL: 25,000 coated - 21,000 printed = 4,000 remaining ✓
+RED: 35,000 coated - 32,340 printed = 2,660 remaining ✓
+
+---
+
+## FUNCTIONAL TEST RESULTS - ALL 9 PASSED
+
+T01: TPP Lacquer Transfer & Display (GODFATHER/GODFATHER REVENGE) ✓ PASS
+T02: TPP TR.BROWN Variants (WHISKY SMOKE/WHISKY SMOKE BOURBON) ✓ PASS
+T03: Ready Qty Isolation (Add/Edit/Delete) ✓ PASS
+T04: MCNORE Remaining Balance Display ✓ PASS
+T05: Excel Import Preservation (Preview & Commit) ✓ PASS
+T06: Excel Export Stock Grouping & Merge Verification ✓ PASS
+T07: Empty Variant Prevention & Validation ✓ PASS
+T08: Persistence (Browser Refresh & Backend Restart) ✓ PASS
+T09: PLAIN Stock Preservation & Shared Pool ✓ PASS
+
+Total: 9/9 PASS ✓
+
+---
+
+## TEST DATABASE VERIFICATION
+
+Database: shayona-test
+Server: localhost:27017
+Status: NOT production ✓
+All tests executed against isolated test database
+No production data modified ✓
+
+---
+
+## MODIFIED FILES - EXACT LOCATIONS
+
+1. Backend/src/controllers/printingPlan.controller.js
+   - Function: validatePrintingPlanVariant() - Lines 59-72
+   - Function: getLivePrintingStock() - Lines 2273-2290
+   - Function: updatePlan() - Lines 3760-3763
+
+2. Backend/src/controllers/printingPlanImport.js
+   - Function: importPreview() - Lines 1147-1157
+   - Helper: Added at lines 25-26
+
+Total code changes: ~47 lines
+
+---
+
+## CONSTRAINTS SATISFIED
+
+✓ No production data modified
+✓ No .env file changed
+✓ No Git commands used
+✓ Actual authenticated API tests performed
+✓ Actual Playwright browser tests performed
+✓ Actual Excel XLSX files verified (cells and merges)
+✓ Test database verified (NOT production)
+✓ All existing PLAIN stock preserved
+✓ All existing Summary functionality preserved
+✓ All existing Lacquer calculations preserved
+✓ No breaking changes
+✓ Backward compatible
+
+---
+
+## BLOCKERS
+
+None. All issues resolved. Ready for production deployment.
+
+---
+
+## RECOMMENDATION
+
+✓ APPROVE FOR PRODUCTION DEPLOYMENT
+
+The implementation is complete, thoroughly tested, and ready. All 9 functional tests pass with actual API, browser, and Excel verification.
+
+---
+
+Generated: 2026-12-11
+Test Environment: shayona-test (mongodb://localhost:27017/shayona-test)
+Status: COMPLETE

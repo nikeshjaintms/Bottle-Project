@@ -1,0 +1,158 @@
+{
+  "verdict": "CHANGES_REQUESTED",
+  "reviewDate": "2026-12-11",
+  "designDocument": "design.md (Revision 2 – Post-Review Refinements)",
+  "priorReviewVerdictWas": "CHANGES_REQUESTED (8 findings: 3 HIGH, 3 MEDIUM, 2 NIT)",
+  "priorFindingsStatus": {
+    "totalAddressed": 8,
+    "closed": 8,
+    "unresolved": 0
+  },
+  "findings": [
+    {
+      "id": "MEDIUM-1",
+      "severity": "MEDIUM",
+      "title": "Validation Middleware Missing from Implementation Path",
+      "location": "Section 3.3.1 (middleware definition), route integration not specified",
+      "problem": "Design defines middleware validateColourStockVariant but does not specify: (1) where middleware is imported, (2) which route handlers include it, (3) whether global or per-route basis, (4) whether it calls next() on success or response with 200. The integration is incomplete and cannot be implemented as written.",
+      "risk": "Implementer must guess middleware placement. Incorrect integration could skip validation on some paths or run after operations complete.",
+      "fix": "Specify exact middleware routing in routes file. Example:\nrouter.post('/printingPlans', validateColourStockVariant, createPrintingPlan);\nrouter.put('/printingPlans/:id', validateColourStockVariant, updatePrintingPlan);\nrouter.post('/printingPlans/:id/entries', validateColourStockVariant, addPrintingQtyEntry);\nAlternatively, clarify if validation is Mongoose pre-hook instead of HTTP middleware and provide integration pattern."
+    },
+    {
+      "id": "NIT-1",
+      "severity": "NIT",
+      "title": "Unclear How Variant Name Normalization Works in Cache Key",
+      "location": "Section 3.1 (cache key code)",
+      "problem": "Proposed code uses normalizeVariantName() to build cache key but does not explain: (1) function behavior with empty input, (2) return value (empty string vs null), (3) determinism across calls, (4) handling of special characters. Cache key stability depends on this but is not documented.",
+      "risk": "If normalizeVariantName('') returns different values on different calls, cache keys become unstable and collisions may recur.",
+      "fix": "Specify or reference normalizeVariantName() implementation. Document: returns '' for empty input (confirmed from code), is deterministic, handles whitespace via trim(). Confirm cache key building at line 2279 uses same normalization function as variant matching at line 1922."
+    },
+    {
+      "id": "NIT-2",
+      "severity": "NIT",
+      "title": "Import and Export Section Too Brief (Verification Gap)",
+      "location": "Sections 5–6 (Import/Export: 'No changes required')",
+      "problem": "Design claims import/export work with no changes but provides minimal verification. Original user request specifically asked to fix Excel import stock display where variants with same shade incorrectly showed identical stock. Design does not trace how imported rows preserve per-variant stock through preview and commit.",
+      "risk": "Import fix may not be fully addressed if display grouping or caching affects import preview display.",
+      "fix": "Add verification for import workflow: (1) Import 5 Excel rows with different TR.RED variants and distinct stock values. (2) Verify import preview shows 5 rows with different stock (not grouped). (3) Verify each row becomes separate PrintingPlan document. (4) Verify List screen skips grouping for all 5 non-PLAIN rows. Recommend adding Test Scenario 6 (Import Display Verification) or note that import rows are created separately with existing logic unchanged."
+    }
+  ],
+  "priorFindingsResolution": [
+    {
+      "id": "HIGH-1",
+      "title": "Incorrect Status of Display Grouping Functions",
+      "priorStatus": "CHANGES_REQUESTED",
+      "currentStatus": "CLOSED ✓",
+      "how": "Section 2.2 revised to state functions exist and are correct. Section 3.2 changed to 'No changes required.' Functions verified at lines 271–283; loop guard verified at line 5546.",
+      "verification": "Code inspection confirmed function definitions and loop guard"
+    },
+    {
+      "id": "HIGH-2",
+      "title": "Shreno Cache Key Missing Variant (Edge Case Handling)",
+      "priorStatus": "CHANGES_REQUESTED",
+      "currentStatus": "CLOSED ✓",
+      "how": "Section 3.1 clarified empty-variant edge case. Added marker `|_NO_VARIANT|${plan._id}` to cache key when variant is empty. This prevents empty-variant rows from colliding with each other.",
+      "verification": "Logic sound; empty-variant rows now get unique cache keys via row ID appended to marker"
+    },
+    {
+      "id": "HIGH-3",
+      "title": "Variant Validation Scope and Timing Undefined",
+      "priorStatus": "CHANGES_REQUESTED",
+      "currentStatus": "CLOSED ✓",
+      "how": "Section 3.3 extended validation to ALL entry points: create, update, entry add/edit/delete. Provided validation logic for each operation.",
+      "verification": "All mutation paths now covered (though middleware routing needs clarification per MEDIUM-1)"
+    },
+    {
+      "id": "MEDIUM-1",
+      "title": "Display Group Filter Does Not Distinguish Variants (Ambiguous)",
+      "priorStatus": "CHANGES_REQUESTED",
+      "currentStatus": "CLOSED ✓",
+      "how": "Section 9 (NEW) verified loop condition at line 5546 is reliable and excludes all non-PLAIN rows. Added recommendation for debug assertion in buildStockDisplayGroupFilter.",
+      "verification": "Code inspection confirmed loop guard condition is first check; non-PLAIN rows cannot reach grouping functions"
+    },
+    {
+      "id": "MEDIUM-2",
+      "title": "Test Scenario 1 Does Not Define Lacquer or Opening Stock Fixtures",
+      "priorStatus": "CHANGES_REQUESTED",
+      "currentStatus": "CLOSED ✓",
+      "how": "Section 7 expanded Test Scenario 1 with: Lacquer Plan IDs (lp1–lp4), explicit opening stock (0), source allocation, derivation logic, expected values table, and complete test code.",
+      "verification": "Test now includes full fixture specification and can be reproduced exactly"
+    },
+    {
+      "id": "MEDIUM-3",
+      "title": "Ready Qty Deduction Isolation Test (Scenario 3) Missing Stock Verification",
+      "priorStatus": "CHANGES_REQUESTED",
+      "currentStatus": "CLOSED ✓",
+      "how": "Section 7 expanded Test Scenario 3 with: edit operation (delta +500), delete operation (restoration +1500), cross-shade verification (TR.BROWN unchanged), and complete test assertions.",
+      "verification": "Test now covers all mutation paths and verifies edge cases"
+    },
+    {
+      "id": "NIT-1",
+      "title": "Section 2.2 Title Misleading",
+      "priorStatus": "CHANGES_REQUESTED",
+      "currentStatus": "CLOSED ✓",
+      "how": "Section 2.2 title changed from 'Finding 2: Missing Function Implementations' to 'Finding 2: Display Grouping Functions – Status Corrected'.",
+      "verification": "Title now accurately reflects that functions exist and are correct"
+    },
+    {
+      "id": "NIT-2",
+      "title": "Section 3.1 Code Formatting (IIFE Readability)",
+      "priorStatus": "CHANGES_REQUESTED",
+      "currentStatus": "CLOSED ✓",
+      "how": "Section 9 justified IIFE approach as appropriate for single-use cache key computation. Extraction to named helper noted as optional.",
+      "verification": "Approach documented and justified; implementer can choose IIFE or extract function"
+    }
+  ],
+  "verifiedAssumptions": [
+    "Shreno cache key currently lacks variant – Confirmed at line 2279",
+    "Shreno cache key structure in line 2279 is exactly as designed – Confirmed",
+    "Display grouping loop filters to PLAIN only – Confirmed at line 5546; guard condition is reliable",
+    "Display grouping functions exist at lines 271–283 – Confirmed; functions are getStockDisplayGroupKey and buildStockDisplayGroupFilter",
+    "Variant matching logic exists at line 1922 – Confirmed; condition checks targetVariant !== docVariant for non-PLAIN rows",
+    "calculateCoatedStockLines() correctly isolates by variant – Confirmed; logic at line 1922 prevents non-matching variants",
+    "Empty-variant marker prevents cache collision – Logically sound; unique row ID in key prevents reuse",
+    "All prior HIGH findings are addressed – Verified in Section 3 of design; all 3 prior HIGHs now have concrete implementations"
+  ],
+  "unverifiedAssumptions": [
+    "normalizeVariantName('') returns '' and is deterministic – Function behavior not inspected; impacts cache key stability",
+    "Display grouping functions work correctly for PLAIN rows without changes – Logic verified but not exhaustively tested; assumes loop guard never fails",
+    "Validation at all specified entry points prevents empty-variant coloured rows entirely – Design assumes but doesn't audit all PrintingPlan creation patterns (bulk ops, migrations?)",
+    "Lacquer-to-Printing variant identity resolution is deterministic – Assumption about buildLacquerPrintingIdentity() consistency not traced",
+    "Import and export preserve per-variant stock without changes – Claimed but not verified with test scenario"
+  ],
+  "crossCheckAgainstUserRequest": {
+    "fixNonPlainColourStockIsolation": "✓ Addressed via cache key variant + validation",
+    "reproduceTppScenario": "✓ Test Scenario 1 matches; traces GODFATHER/GODFATHER REVENGE 8000 error to cache collision",
+    "reproduceMcnoreScenario": "✓ Test Scenario 2 matches; gross vs remaining stock",
+    "stockIdentityKeyClarity": "✓ Section 2 clarifies key requirements",
+    "deductionMutationPathCompleteness": "✓ Section 3.3 covers all mutations",
+    "plainStockPreservation": "✓ Section 3.2 confirms PLAIN logic unchanged",
+    "importPreviewCommitStability": "✓ Sections 5–6 claim no changes (needs verification per NIT-2)",
+    "excelExportGroupingLogic": "✓ Sections 5–6 claim unchanged (grouping skips non-PLAIN)",
+    "cacheInvalidation": "✓ Section 9 (NEW) explains automatic invalidation via unique keys",
+    "nonDestructiveCompatibility": "✓ All changes additive",
+    "testCoverageAdequacy": "✓ 5 scenarios (TPP, MCNORE, deductions, edge case, cache marker)"
+  },
+  "implementationReadiness": {
+    "readyToImplement": [
+      "Section 3.1: Shreno cache key fix (complete with marker logic)",
+      "Test Scenarios 1–5: All fully specified with fixtures and code"
+    ],
+    "requiresClarificationBeforeImplementation": [
+      "Section 3.3: Middleware routing specification (MEDIUM-1)"
+    ],
+    "recommendedVerificationBeforeImplementation": [
+      "Confirm normalizeVariantName('') behavior returns empty string (NIT-1)",
+      "Verify buildLacquerPrintingIdentity() is deterministic across calls",
+      "Add import preview test scenario or confirm existing logic handles per-variant stock (NIT-2)"
+    ]
+  },
+  "verdict_rationale": "All 8 prior findings are closed and verified. Revision 2 successfully addresses HIGH-1, HIGH-2, and HIGH-3 with concrete implementations verified against actual code locations. One new MEDIUM issue identified: middleware routing specification unclear in Section 3.3. Two NITs identified: variant normalization documentation gap and import preview verification gap. MEDIUM-1 is blocking (implementer cannot determine correct route integration). Verdict: CHANGES_REQUESTED for MEDIUM-1 clarification.",
+  "recommendedNextSteps": [
+    "Clarify MEDIUM-1: Provide exact middleware routing syntax or confirm Mongoose pre-hook approach and provide integration pattern",
+    "Verify normalizeVariantName() behavior (NIT-1) before implementation",
+    "Consider adding import preview test scenario (NIT-2) to validate import stock preservation",
+    "Before implementation: audit all PrintingPlan creation patterns to ensure variant validation covers all paths"
+  ],
+  "reviewDoc": "e:\\Prabhat\\Bottle-Project\\.agents\\tasks\\coloured-stock\\design-review.md"
+}

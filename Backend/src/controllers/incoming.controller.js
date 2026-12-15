@@ -6,6 +6,7 @@ const BottlePerBox = require("../models/BottlePerBox");
 const BottleSpec = require("../models/Bottlespecs");
 const OpeningStock = require("../models/OpeningStock");
 const { recomputePlainStock, replayStockAllocations } = require("../utils/stockRecompute");
+const { getStockCoatedQty } = require("../utils/lacquerPlanCalculations");
 const { derivePlainBottleName } = require("../utils/derivePlainBottleName");
 const mongoose = require("mongoose");
 
@@ -816,7 +817,7 @@ exports.reconcileStock = async (req, res) => {
         const comboMax = {};
         for (const p of plans) {
           const k = `${p.brandId || p.brandName || ''}-${p.colour || ''}`;
-          const c = p.coatingCompletedQty || p.coatedQty || 0;
+          const c = getStockCoatedQty(p);
           if (!comboMax[k] || c > comboMax[k]) comboMax[k] = c;
         }
         usedQty = Object.values(comboMax).reduce((a, b) => a + b, 0);

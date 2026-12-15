@@ -21,8 +21,12 @@ const { isPrintingProcess } = require('../utils/processRouting');
 const { resolvePlanVariants } = require('../utils/variantLinkingHelper');
 const {
     calculateBalanceToMake,
-    getCoatingCompletedQty
+    getCoatingCompletedQty,
+    getStockCoatedQty
 } = require('../utils/lacquerPlanCalculations');
+
+// Helper to normalize variant names for consistency
+const normalizeVariantName = value => String(value || "").trim().toUpperCase();
 
 const linkImportedPrintingPlan = async plan => {
     if (!plan?.planDate || !plan.companyId || !plan.brandId || !plan.bottleName) {
@@ -84,7 +88,7 @@ const linkImportedPrintingPlan = async plan => {
         if (orderQtyInitial < 0) return 'historyConflict';
 
     plan.lacquerPlanId = lacquerPlan._id;
-    plan.lacquerCoatingCompletedQty = getCoatingCompletedQty(lacquerPlan);
+    plan.lacquerCoatingCompletedQty = getStockCoatedQty(lacquerPlan);
     await plan.save();
 
     const coatedQty = getCoatingCompletedQty(lacquerPlan);
@@ -1140,6 +1144,16 @@ exports.importPreview = async (req, res) => {
                         if (!currentCompany) record.errors.push(`Company not identified from filename (${req.file.originalname}) or section heading.`);
                         if (!parsedDate) record.errors.push("Plan Date could not be identified.");
                         if (!rowBottle) record.errors.push("Bottle Name is missing.");
+
+                        // NEW: Validate coloured stock requires variant
+                        const recordShade = (record.coatingShade || "").trim().toUpperCase();
+                        if (recordShade && recordShade !== "PLAIN") {
+                          const recordVariant = (record.printingToBeDone || "").trim();
+                          const normalizedRecordVariant = normalizeVariantName(recordVariant);
+                          if (!normalizedRecordVariant) {
+                            record.errors.push("Coloured stock (non-PLAIN coating shade) requires a variant to be specified. Empty variant is only allowed for PLAIN coating shade.");
+                          }
+                        }
 
                         if (record.errors.length > 0) {
                             record.isValid = false;

@@ -100,6 +100,10 @@ exports.createEntry = async (req, res) => {
     });
 
     invalidateStockCache();
+    if (type === "plain_stock") {
+      const { recomputePlainStock } = require("../utils/stockRecompute");
+      await recomputePlainStock(bottleId, companyId, req.user._id);
+    }
 
     return res.status(201).json({
       success: true,
@@ -136,6 +140,10 @@ exports.updateEntry = async (req, res) => {
     }
 
     invalidateStockCache();
+    if (entry.type === "plain_stock") {
+      const { recomputePlainStock } = require("../utils/stockRecompute");
+      await recomputePlainStock(entry.bottleId, entry.companyId, req.user._id);
+    }
     return res.status(200).json({ success: true, data: entry });
   } catch (error) {
     console.error("Error updating summary stock entry:", error);
@@ -161,6 +169,10 @@ exports.deleteEntry = async (req, res) => {
     }
 
     invalidateStockCache();
+    if (entry.type === "plain_stock") {
+      const { recomputePlainStock } = require("../utils/stockRecompute");
+      await recomputePlainStock(entry.bottleId, entry.companyId, req.user._id);
+    }
 
     return res.status(200).json({
       success: true,
@@ -299,6 +311,10 @@ exports.createConnectedPlainStock = async (req, res) => {
 
     const created = await SummaryStockEntry.insertMany(docs);
     invalidateStockCache();
+    const { recomputePlainStock } = require("../utils/stockRecompute");
+    await Promise.all(validBottles.map((bottle) =>
+      recomputePlainStock(bottle._id, new mongoose.Types.ObjectId(companyId), req.user._id)
+    ));
     const liveBottles = await Promise.all(validBottles.map(async (bottle) => {
       const stock = await computeLivePlainStock(
         bottle._id,
@@ -336,14 +352,21 @@ exports.deleteConnectedGroupEntry = async (req, res) => {
     if (!groupEntryId) {
       return res.status(400).json({ success: false, message: "groupEntryId is required" });
     }
+    const entries = await SummaryStockEntry.find(
+      { groupEntryId, isDeleted: { $ne: true } }
+    ).select("companyId bottleId").lean();
+    if (entries.length === 0) {
+      return res.status(404).json({ success: false, message: "Connected group entry not found" });
+    }
     const result = await SummaryStockEntry.updateMany(
       { groupEntryId, isDeleted: { $ne: true } },
       { $set: { isDeleted: true } }
     );
-    if (!result.matchedCount) {
-      return res.status(404).json({ success: false, message: "Connected group entry not found" });
-    }
     invalidateStockCache();
+    const { recomputePlainStock } = require("../utils/stockRecompute");
+    await Promise.all(entries.map(entry =>
+      recomputePlainStock(entry.bottleId, entry.companyId, req.user._id)
+    ));
     return res.json({ success: true, message: "Deleted all parts of connected group entry", deletedCount: result.modifiedCount });
   } catch (err) {
     console.error("deleteConnectedGroupEntry error:", err);

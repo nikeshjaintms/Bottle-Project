@@ -85,6 +85,8 @@ function PrintingQuantityModal({ show, plan, subType, onClose, onSave }) {
   useEffect(() => {
     if (!show || !plan?._id) return undefined;
     let active = true;
+    setDetails(null);
+    setError('');
     API.get(`/printing-plan/${plan._id}`)
       .then(response => {
         if (!active) return;
@@ -256,6 +258,7 @@ function PrintingQuantityModal({ show, plan, subType, onClose, onSave }) {
       setSources(formattedSources);
       setSplit(sourceSplitSuggestion(updated.producedQty, formattedSources, updated.stockAllocation || []));
       onSave(updated);
+      onClose();
       Swal.fire({
         icon: 'success',
         title: 'Saved',
@@ -667,6 +670,7 @@ export function PrintingPlainReadyQtyModal({ show, plan, onClose, onSave }) {
 
       if (response?.data?.success) {
         onSave(response.data.data);
+        onClose();
         Swal.fire({
           icon: 'success',
           title: 'Added!',

@@ -1,0 +1,24 @@
+{
+  "timestamp": "2026-12-11T12:37:06.368Z",
+  "scenarios": {
+    "scenario1": {
+      "status": "ERROR",
+      "steps": {},
+      "error": "Brand validation failed: name: Path `name` is required."
+    },
+    "scenario2": {
+      "status": "ERROR",
+      "steps": {},
+      "error": "Cannot read properties of null (reading 'bottleName')"
+    }
+  },
+  "summary": {
+    "totalScenarios": 7,
+    "passed": 0,
+    "failed": 0,
+    "warnings": [
+      "scenario1: Brand validation failed: name: Path `name` is required.",
+      "scenario2: Cannot read properties of null (reading 'bottleName')"
+    ]
+  }
+}

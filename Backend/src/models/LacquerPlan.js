@@ -91,6 +91,9 @@ const lacquerPlanSchema = new mongoose.Schema({
     type: Number,
     default: 0
   },
+  stockCoatedQty: {
+    type: Number
+  },
   // Deprecated: use coatingCompletedQty instead
   coatedQty: {
     type: Number,

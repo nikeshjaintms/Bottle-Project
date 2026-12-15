@@ -375,12 +375,27 @@ export default function PrintingPlan() {
       };
       restoreScroll();
       requestAnimationFrame(restoreScroll);
-      infiniteScroll.checkAndRefreshLight(lastLoadedAtRef.current, Math.max(infiniteScroll.items.length, 10)).then((r) => {
-        if (r?.serverTime) lastLoadedAtRef.current = r.serverTime;
-        requestAnimationFrame(restoreScroll);
-      });
+      lastLoadedAtRef.current = Date.now();
+      infiniteScroll.refreshInBackground(Math.max(infiniteScroll.items.length, 10))
+        .then(() => requestAnimationFrame(restoreScroll));
     }
   }, [isChildRoute]);
+
+  useEffect(() => {
+    if (isChildRoute) return undefined;
+
+    const refreshIfChanged = () => {
+      infiniteScroll.checkAndRefreshLight(
+        lastLoadedAtRef.current,
+        Math.max(latestStateRef.current.items.length, 10)
+      ).then((result) => {
+        if (result?.serverTime) lastLoadedAtRef.current = result.serverTime;
+      });
+    };
+
+    window.addEventListener('focus', refreshIfChanged);
+    return () => window.removeEventListener('focus', refreshIfChanged);
+  }, [isChildRoute, infiniteScroll.checkAndRefreshLight]);
 
   const handleCompanyChange = (companyId) => {
     setSelectedCompanyId(companyId);
