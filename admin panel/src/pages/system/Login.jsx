@@ -1,9 +1,9 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { useNavigate, Link } from 'react-router-dom';
 import { useDispatch, useSelector } from 'react-redux';
 import { loginUser } from '../../redux/slices/loginSlice';
-import bgImage from '../../assets/background.jpg';
-import logo from '../../assets/hero.png';
+import bgImage from '../../assets/background.webp';
+import logo from '../../assets/hero.webp';
 
 export default function Login() {
   const [email, setEmail] = useState('');
@@ -13,6 +13,7 @@ export default function Login() {
   const dispatch = useDispatch();
 
   const { loading, error, user } = useSelector((state) => state.auth);
+  const submittingRef = useRef(false);
 
   useEffect(() => {
     if (user) {
@@ -22,7 +23,11 @@ export default function Login() {
 
   const handleSubmit = (e) => {
     e.preventDefault();
-    dispatch(loginUser({ email, password }));
+    if (loading || submittingRef.current) return;
+    submittingRef.current = true;
+    dispatch(loginUser({ email, password })).finally(() => {
+      submittingRef.current = false;
+    });
   };
 
   return (

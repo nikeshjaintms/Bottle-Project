@@ -5,7 +5,8 @@ import { fetchBrands } from '../../redux/slices/brandSlice';
 import { fetchBottleSpecs } from '../../redux/slices/bottleSpecSlice';
 import { fetchVariants } from '../../redux/slices/variantSlice';
 import { fetchBottlePerBoxes } from '../../redux/slices/bottlePerBoxSlice';
-import { fetchProductions, updateProduction } from '../../redux/slices/productionSlice';
+import { updateProduction } from '../../redux/slices/productionSlice';
+import API from '../../services/api';
 import Swal from 'sweetalert2';
 import SearchableSelect from '../../components/SearchableSelect';
 
@@ -131,12 +132,11 @@ export default function EditProduction() {
     dispatch(fetchBottleSpecs({ pagination: 'false' }));
     dispatch(fetchVariants({ pagination: 'false' }));
     dispatch(fetchBottlePerBoxes({ pagination: 'false' }));
-    dispatch(fetchProductions({ pagination: 'false' })); // ensure productions are loaded if navigated directly
   }, [dispatch]);
 
   useEffect(() => {
-    const record = productions.find(p => p._id === id);
-    if (record) {
+    const applyRecord = (record) => {
+      if (!record) return;
       const recordDate = record.date ? new Date(record.date).toISOString().split('T')[0] : '';
       setFormData({
         brandId: record.brandId?._id || record.brandId || '',
@@ -146,15 +146,30 @@ export default function EditProduction() {
         totalPrinted: record.totalPrinted || '',
         bottlePerBox: record.bottlePerBox || 50,
       });
-      // If the permission is ON, the lock is ENABLED for old records.
-      // If the permission is OFF, the lock is DISABLED (anyone can edit).
       const hasLockPermission = hasDateValidation(authUser, 'production-record-unlock');
       if (hasLockPermission && recordDate && recordDate < minDate) {
         setIsLocked(true);
       } else {
         setIsLocked(false);
       }
+    };
+
+    const cached = productions.find(p => p._id === id);
+    if (cached) {
+      applyRecord(cached);
+      return;
     }
+
+    const controller = new AbortController();
+    API.get(`/production/${id}`, { signal: controller.signal })
+      .then((res) => applyRecord(res.data?.data))
+      .catch((err) => {
+        if (err.name !== 'CanceledError' && err.code !== 'ERR_CANCELED') {
+          console.error('Failed to load production record:', err);
+        }
+      });
+
+    return () => controller.abort();
   }, [id, productions]);
 
   // Hierarchical Filtering Logic

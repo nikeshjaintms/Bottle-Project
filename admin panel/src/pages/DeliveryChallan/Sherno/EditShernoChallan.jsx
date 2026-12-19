@@ -425,6 +425,9 @@ export default function EditShernoChallan() {
           targetLine.availableLoose = d.availableLoose;
           targetLine.bottleName = d.bottleName;
           targetLine.bottleLines = buildBottleLinesFromAvailability(d.bottleLines, targetLine.bottleLines) || undefined;
+          const matchedPlan = d.matchingPlans?.[0] || d.bottleLines?.find(bl => bl.matchingPlans?.[0])?.matchingPlans?.[0] || null;
+          targetLine.planId = matchedPlan?.planId || targetLine.planId || null;
+          targetLine.planType = matchedPlan?.planType || targetLine.planType || null;
           const currentUnit = Number(targetLine.unit) || 0;
           const masterUnit = Number(findUnitPerBox(bottleName)) || 0;
           if (d.bottlePerBox && !targetLine.isPersisted && (!currentUnit || currentUnit === 1 || currentUnit === masterUnit)) {
@@ -662,6 +665,8 @@ export default function EditShernoChallan() {
           payloadItems.push({
             bottleSpecId: g.bottleSpecId || undefined,
             plainBottleId: g.plainBottleId || undefined,
+            planId: vl.planId || null,
+            planType: vl.planType || null,
             variantId: vl.variantId || undefined,
             title: g.title,
             materialCode: String(vl.materialCode || '').trim(),

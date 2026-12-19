@@ -4,6 +4,7 @@ import { Link, useNavigate, useSearchParams, useOutlet, useLocation } from 'reac
 import { fetchLacquerPlans, deleteLacquerPlan } from '../../redux/slices/lacquerPlanSlice';
 import { fetchCompanies } from '../../redux/slices/companySlice';
 import { fetchBrands } from '../../redux/slices/brandSlice';
+import { fetchBottlePerBoxes } from '../../redux/slices/bottlePerBoxSlice';
 import { useAbility } from '@casl/react';
 import { AbilityContext } from '../../context/AbilityContext';
 import API from '../../services/api';
@@ -116,6 +117,7 @@ export default function LacquerPlan() {
   const { plans, loading } = useSelector((state) => state.lacquerPlans);
   const { companies } = useSelector((state) => state.companies || { companies: [] });
   const { brands } = useSelector((state) => state.brands || { brands: [] });
+  const { items: bottlePerBoxes = [] } = useSelector((state) => state.bottlePerBox || { items: [] });
   const { labels, toggleLanguage, language } = useLacquerPlanLanguage();
 
   const [allCompaniesList, setAllCompaniesList] = useState([]);
@@ -158,6 +160,7 @@ export default function LacquerPlan() {
   const [toDate, setToDate] = useState(savedState?.toDate || '');
   const [search, setSearch] = useState(savedState?.search || '');
   const [selectedCompanyId, setSelectedCompanyId] = useState(savedState?.selectedCompanyId || '');
+  const [selectedPlainBottle, setSelectedPlainBottle] = useState('');
   const [dateCompanies, setDateCompanies] = useState([]);
 
   useEffect(() => {
@@ -196,6 +199,7 @@ export default function LacquerPlan() {
     toDate,
     search,
     selectedCompanyId,
+    plainBottle: selectedPlainBottle,
     selectedBrandId
   }, savedState);
 
@@ -272,8 +276,11 @@ export default function LacquerPlan() {
   };
 
   const handleModalSave = () => {
-    // Refresh in place without hiding rows or resetting scroll
-    infiniteScroll.refreshInBackground(Math.max(infiniteScroll.items.length, 10));
+    // Refresh in place without hiding rows or resetting scroll. A short delay ensures
+    // stock replay/recompute writes are visible before the list refetch.
+    window.setTimeout(() => {
+      infiniteScroll.refreshInBackground(Math.max(infiniteScroll.items.length, 10));
+    }, 300);
   };
 
   const fetchPlans = () => {
@@ -283,6 +290,7 @@ export default function LacquerPlan() {
   useEffect(() => {
     dispatch(fetchCompanies({ pagination: 'false' }));
     dispatch(fetchBrands({ pagination: 'false' }));
+    dispatch(fetchBottlePerBoxes({ pagination: 'false' }));
   }, [dispatch]);
 
   // Initial load on mount (skip while on a child route like /add, /edit/:id, /view/:id)
@@ -396,6 +404,7 @@ export default function LacquerPlan() {
 
   const handleCompanyChange = (companyId) => {
     setSelectedCompanyId(companyId);
+    setSelectedPlainBottle('');
     if (companyId && selectedBrandId && companyId !== 'UNASSIGNED') {
       // Check if selected brand belongs to the newly selected company
       const brandObj = brands?.find(b => b._id === selectedBrandId);
@@ -418,6 +427,7 @@ export default function LacquerPlan() {
     setToDate('');
     setSearch('');
     setSelectedCompanyId('');
+    setSelectedPlainBottle('');
     setSelectedBrandId('');
     dispatch(fetchLacquerPlans({ date: todayStr, pagination: 'false' }));
   };
@@ -445,7 +455,30 @@ export default function LacquerPlan() {
     return Array.from(map.values()).sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
   }, [plans]);
 
-  const filteredPlans = infiniteScroll.items || [];
+  const plainBottleOptions = useMemo(() => {
+    const names = new Set();
+    (bottlePerBoxes || []).forEach((bottle) => {
+      const plainName = String(bottle.plainBottleName || '').trim();
+      if (plainName) names.add(plainName);
+    });
+    return [
+      { value: '', label: 'All Plain Bottles' },
+      ...Array.from(names).sort((a, b) => a.localeCompare(b)).map(name => ({ value: name, label: name }))
+    ];
+  }, [bottlePerBoxes]);
+
+  const brandOptions = useMemo(() => {
+    return [
+      { value: '', label: 'All Brands' },
+      ...(brands || []).map((brand) => ({ value: brand._id, label: brand.name }))
+    ];
+  }, [brands]);
+
+  const rawFilteredPlans = infiniteScroll.items || [];
+  const filteredPlans = useMemo(() => {
+    if (!selectedPlainBottle) return rawFilteredPlans;
+    return rawFilteredPlans.filter((plan) => (plan.plainBottle || plan.bottleName || '').trim() === selectedPlainBottle);
+  }, [rawFilteredPlans, selectedPlainBottle]);
 
 
   const handleDelete = (id) => {
@@ -686,7 +719,24 @@ export default function LacquerPlan() {
     }
   };
 
+  const [exporting, setExporting] = useState(false);
+  const exportingRef = useRef(false);
+  const exportAbortRef = useRef(null);
+
+  useEffect(() => {
+    return () => {
+      if (exportAbortRef.current) {
+        exportAbortRef.current.abort();
+      }
+    };
+  }, []);
+
   const handleExport = async () => {
+    if (exportingRef.current) return;
+    exportingRef.current = true;
+    setExporting(true);
+    const controller = new AbortController();
+    exportAbortRef.current = controller;
     try {
       const params = {
         date: (!fromDate && !toDate) ? selectedDate : '',
@@ -695,9 +745,10 @@ export default function LacquerPlan() {
         search,
         companyId: selectedCompanyId,
         brandId: selectedBrandId,
-        pagination: 'false'
+        pagination: 'false',
+        export: 'true'
       };
-      const res = await API.get('/lacquer-plan', { params });
+      const res = await API.get('/lacquer-plan', { params, signal: controller.signal });
       const allPlans = res.data?.data || [];
       if (allPlans.length === 0) {
         Swal.fire('No Data', 'There is no data to export for the selected filters.', 'info');
@@ -712,8 +763,15 @@ export default function LacquerPlan() {
         companies: companies || []
       });
     } catch (err) {
+      if (err?.name === 'CanceledError' || err?.code === 'ERR_CANCELED') return;
       console.error(err);
       Swal.fire('Export Failed', 'An error occurred while generating the export.', 'error');
+    } finally {
+      if (exportAbortRef.current === controller) {
+        exportAbortRef.current = null;
+      }
+      exportingRef.current = false;
+      setExporting(false);
     }
   };
 
@@ -1341,8 +1399,12 @@ export default function LacquerPlan() {
             <button onClick={toggleLanguage} className="btn btn-outline-secondary shadow-sm px-3 py-2 rounded-3 fw-bold">
               {language === 'en' ? 'ગુજરાતી' : 'English'}
             </button>
-            <button onClick={handleExport} className="btn btn-outline-primary shadow-sm px-4 py-2 rounded-3">
-              <i className="bi bi-file-earmark-excel-fill me-2" /> Export Excel
+            <button onClick={handleExport} disabled={exporting} className="btn btn-outline-primary shadow-sm px-4 py-2 rounded-3">
+              {exporting ? (
+                <><span className="spinner-border spinner-border-sm me-2" role="status" aria-hidden="true"></span> Exporting...</>
+              ) : (
+                <><i className="bi bi-file-earmark-excel-fill me-2" /> Export Excel</>
+              )}
             </button>
             <button onClick={() => setShowImportModal(true)} className="btn btn-outline-success shadow-sm px-4 py-2 rounded-3">
               <i className="bi bi-file-earmark-excel-fill me-2" /> {labels.importExcel}
@@ -1430,16 +1492,25 @@ export default function LacquerPlan() {
                 />
               </div>
 
+              {/* Plain Bottle Filter */}
+              <div className="col-12 col-sm-6 col-md-4 col-lg-2">
+                <label className="small text-muted fw-bold mb-1 d-block">{labels.plainBottle || 'Plain Bottle'}</label>
+                <Select
+                  options={plainBottleOptions}
+                  value={plainBottleOptions.find(opt => opt.value === selectedPlainBottle) || { value: '', label: 'All Plain Bottles' }}
+                  onChange={(option) => setSelectedPlainBottle(option?.value || '')}
+                  classNamePrefix="react-select"
+                  menuPortalTarget={document.body}
+                  menuPosition="fixed"
+                  styles={{ menuPortal: base => ({ ...base, zIndex: 9999 }) }}
+                />
+              </div>
+
               {/* Brand Filter */}
               <div className="col-12 col-sm-6 col-md-4 col-lg-2">
                 <label className="small text-muted fw-bold mb-1 d-block">Brand</label>
                 <Select
-                  options={[{ value: '', label: 'All Brands' }, ...(brands || []).filter(b => {
-                    if (!selectedCompanyId || selectedCompanyId === 'UNASSIGNED') return true;
-                    const bCompId = (b.companyId?._id || b.companyId)?.toString();
-                    const bComp = (b.company?._id || b.company)?.toString();
-                    return bCompId === selectedCompanyId?.toString() || bComp === selectedCompanyId?.toString();
-                  }).map(b => ({ value: b._id, label: b.name }))]}
+                  options={brandOptions}
                   value={selectedBrandId ? { value: selectedBrandId, label: brands?.find(b => b._id === selectedBrandId)?.name || 'Unknown' } : { value: '', label: 'All Brands' }}
                   onChange={(option) => setSelectedBrandId(option.value)}
                   classNamePrefix="react-select"

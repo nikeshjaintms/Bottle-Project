@@ -201,6 +201,7 @@ export const buildBottleLinesFromAvailability = (availBottleLines, existingBottl
   return availBottleLines.map((ab) => {
     const abId = ab.bottleId ? String(ab.bottleId) : '';
     const abName = normalizeChallanKey(ab.bottleName);
+    const matchedPlan = ab.matchingPlans?.[0] || null;
     const ex = existing.find((e) => {
       const eId = e.bottleId ? String(e.bottleId) : '';
       const eName = normalizeChallanKey(e.bottleName);
@@ -219,6 +220,8 @@ export const buildBottleLinesFromAvailability = (availBottleLines, existingBottl
     return {
       bottleId: ab.bottleId || ex?.bottleId || null,
       bottleName: ab.bottleName || ex?.bottleName || '',
+      planId: ex?.planId || matchedPlan?.planId || ab.planId || null,
+      planType: ex?.planType || matchedPlan?.planType || ab.planType || null,
       availableBoxes: Number(ab.availableBoxes) || 0,
       availableLoose: Number(ab.availableLoose) || 0,
       availablePieces: Number(ab.availablePieces) || 0,
@@ -293,6 +296,8 @@ export const serializeBottleLinesForPayload = (line) => {
     .map((bl) => ({
       bottleId: bl.bottleId || null,
       bottleName: bl.bottleName || '',
+      planId: bl.planId || null,
+      planType: bl.planType || null,
       boxes: Number(bl.fullBox) || 0,
       loose: Number(bl.looseQty) || 0,
       bottlePerBox: Number(bl.bottlePerBox) || 1,

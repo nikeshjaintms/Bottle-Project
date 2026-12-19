@@ -1,5 +1,5 @@
 import { NavLink, useLocation } from 'react-router-dom';
-import { useContext, useState, useEffect, useMemo } from 'react';
+import { useContext, useState, useEffect, useMemo, useRef } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 import { fetchUnits } from '../redux/slices/unitSlice';
 import { getUnitNumberByName } from '../utils/unitMapper';
@@ -102,11 +102,15 @@ export default function Sidebar({ collapsed, onClose }) {
   const location = useLocation();
   const [expandedMenus, setExpandedMenus] = useState({});
   const dispatch = useDispatch();
-  const { units } = useSelector((state) => state.units || { units: [] });
+  const { units, loading: unitsLoading } = useSelector((state) => state.units || { units: [], loading: false });
+  const unitsFetchAttemptedRef = useRef(false);
 
   useEffect(() => {
-    dispatch(fetchUnits({ limit: 1000 }));
-  }, [dispatch]);
+    if (!unitsFetchAttemptedRef.current && (!units || units.length === 0) && !unitsLoading) {
+      unitsFetchAttemptedRef.current = true;
+      dispatch(fetchUnits({ limit: 1000 }));
+    }
+  }, [dispatch, units?.length, unitsLoading]);
 
   useEffect(() => {
     const preload = () => {

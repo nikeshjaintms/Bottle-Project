@@ -2605,9 +2605,17 @@ export default function AddLacquerPlan() {
                                               ) : option.label}
                                               styles={{
                                                 menuPortal: base => ({ ...base, zIndex: 9999 }),
-                                                valueContainer: base => ({ ...base, flexWrap: 'nowrap' }),
-                                                multiValue: base => ({ ...base, minWidth: 0 }),
-                                                multiValueLabel: base => ({ ...base, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' })
+                                                control: base => ({ ...base, height: 'auto', minHeight: '38px' }),
+                                                valueContainer: base => ({ ...base, flexWrap: 'wrap', padding: '2px 4px' }),
+                                                multiValue: base => ({ ...base, maxWidth: '100%' }),
+                                                multiValueLabel: base => ({
+                                                  ...base,
+                                                  whiteSpace: 'normal',
+                                                  overflowWrap: 'anywhere',
+                                                  wordBreak: 'break-word',
+                                                  fontSize: '0.8rem',
+                                                  lineHeight: '1.2'
+                                                })
                                               }}
                                             />
                                           </div>

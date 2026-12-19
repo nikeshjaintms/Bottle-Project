@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo, useRef } from 'react';
 import { useNavigate, useParams, Link } from 'react-router-dom';
 import { useDispatch, useSelector } from 'react-redux';
 import { updateBottleSpec, fetchBottleSpecs } from '../../redux/slices/bottleSpecSlice';
@@ -52,6 +52,19 @@ export default function EditBottleSpec() {
     dispatch(fetchCoatingSpecs({ pagination: 'false', type: 'all' }));
     dispatch(fetchBottlePerBoxes({ pagination: 'false' }));
   }, [dispatch]);
+
+  const [bottleDropdownOpen, setBottleDropdownOpen] = useState(false);
+  const bottleDropdownRef = useRef(null);
+
+  useEffect(() => {
+    const handleClickOutside = (e) => {
+      if (bottleDropdownRef.current && !bottleDropdownRef.current.contains(e.target)) {
+        setBottleDropdownOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, []);
 
   // Combine specs to extract unique names and codes
   const allSpecs = useMemo(() => [...(bottleSpecs || []), ...(coatingSpecs || [])], [bottleSpecs, coatingSpecs]);
@@ -243,30 +256,86 @@ export default function EditBottleSpec() {
                     {errors.brandId && <div className="text-danger" style={{ fontSize: '0.875em', marginTop: 4 }}>{errors.brandId}</div>}
                   </div>
 
-                  <div className="col-md-6">
+                  <div className="col-md-6" ref={bottleDropdownRef}>
                     <label className="form-label fw-600 small text-uppercase text-muted">Bottle Name <span className="text-danger">*</span></label>
-                    <CreatableSelect
-                      isClearable
-                      options={uniqueBottleNames}
-                      value={formData.bottleName ? { value: formData.bottleName, label: formData.bottleName } : null}
-                      onChange={(selected) => {
-                        handleSelectChange('bottleName', selected ? selected.value : '');
-                      }}
-                      onBlur={() => handleBlur({ target: { name: 'bottleName', value: formData.bottleName } })}
-                      placeholder="Select or type bottle name..."
-                      styles={{
-                        control: (base, state) => ({
-                          ...base,
-                          borderRadius: '12px',
-                          borderColor: errors.bottleName ? '#dc3545' : (state.isFocused ? '#86b7fe' : '#dee2e6'),
-                          boxShadow: state.isFocused ? (errors.bottleName ? '0 0 0 0.25rem rgba(220, 53, 69, 0.25)' : '0 0 0 0.25rem rgba(13, 110, 253, 0.25)') : 'none',
-                          padding: '2px',
-                          '&:hover': {
-                            borderColor: errors.bottleName ? '#dc3545' : (state.isFocused ? '#86b7fe' : '#dee2e6')
-                          }
-                        })
-                      }}
-                    />
+                    <div className="position-relative">
+                      <input
+                        type="text"
+                        name="bottleName"
+                        className={`form-control pe-5${errors.bottleName ? ' is-invalid' : ''}`}
+                        style={{ borderRadius: '12px', paddingRight: '2.5rem' }}
+                        value={formData.bottleName}
+                        onChange={(e) => {
+                          handleSelectChange('bottleName', e.target.value);
+                          setBottleDropdownOpen(true);
+                        }}
+                        onFocus={() => setBottleDropdownOpen(true)}
+                        onBlur={() => handleBlur({ target: { name: 'bottleName', value: formData.bottleName } })}
+                        placeholder="Select or type bottle name..."
+                        autoComplete="off"
+                      />
+                      <button
+                        type="button"
+                        tabIndex={-1}
+                        onClick={() => setBottleDropdownOpen(prev => !prev)}
+                        className="btn border-0 position-absolute top-50 end-0 translate-middle-y me-2 p-1 d-flex align-items-center justify-content-center text-muted"
+                        style={{ background: 'transparent', boxShadow: 'none' }}
+                        aria-label="Toggle bottle name options"
+                      >
+                        <span style={{ fontSize: '0.65rem', lineHeight: 1 }}>▼</span>
+                      </button>
+
+                      {bottleDropdownOpen && (
+                        <div
+                          className="position-absolute w-100 bg-white border shadow-sm mt-1 py-1"
+                          style={{ zIndex: 1050, maxHeight: '220px', overflowY: 'auto', borderRadius: '12px' }}
+                        >
+                          {(() => {
+                            const query = (formData.bottleName || '').trim().toLowerCase();
+                            const filtered = uniqueBottleNames.filter(opt =>
+                              !query || opt.label.toLowerCase().includes(query)
+                            );
+                            const exactMatch = uniqueBottleNames.some(
+                              opt => opt.label.toLowerCase() === query
+                            );
+                            return (
+                              <>
+                                {filtered.map((opt) => (
+                                  <button
+                                    key={opt.value}
+                                    type="button"
+                                    className={`dropdown-item text-start px-3 py-2 small ${opt.value === formData.bottleName ? 'active fw-semibold' : ''}`}
+                                    onMouseDown={(e) => {
+                                      e.preventDefault();
+                                      handleSelectChange('bottleName', opt.value);
+                                      setBottleDropdownOpen(false);
+                                    }}
+                                  >
+                                    {opt.label}
+                                  </button>
+                                ))}
+                                {query && !exactMatch && (
+                                  <button
+                                    type="button"
+                                    className="dropdown-item text-start px-3 py-2 small text-primary fw-semibold"
+                                    onMouseDown={(e) => {
+                                      e.preventDefault();
+                                      handleSelectChange('bottleName', formData.bottleName.trim());
+                                      setBottleDropdownOpen(false);
+                                    }}
+                                  >
+                                    Create &quot;{formData.bottleName.trim()}&quot;
+                                  </button>
+                                )}
+                                {filtered.length === 0 && !query && (
+                                  <div className="px-3 py-2 small text-muted">No bottle names found</div>
+                                )}
+                              </>
+                            );
+                          })()}
+                        </div>
+                      )}
+                    </div>
                     {errors.bottleName && <div className="text-danger" style={{ fontSize: '0.875em', marginTop: 4 }}>{errors.bottleName}</div>}
                   </div>
 

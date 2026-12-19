@@ -58,6 +58,14 @@ export default function ViewPrintingPlan() {
     return () => dispatch(clearCurrentPlan());
   }, [dispatch, id]);
 
+  const [openRows, setOpenRows] = useState({ 0: true });
+  const [showAllOrderEntries, setShowAllOrderEntries] = useState({});
+  const [showAllReadyEntries, setShowAllReadyEntries] = useState({});
+
+  const toggleRowAccordion = (idx) => {
+    setOpenRows(prev => ({ ...prev, [idx]: !prev[idx] }));
+  };
+
   const renderBottleQtyCell = (breakdown, totalPieces) => {
     if (totalPieces === null || totalPieces === undefined) {
       return '-';
@@ -316,42 +324,246 @@ export default function ViewPrintingPlan() {
             </div>
             </div>
 
-            <section className="mb-4">
-              <h6 className="fw-bold mb-3">Quantity History</h6>
-              <div className="table-responsive border rounded">
-                <table className="table table-sm table-bordered align-middle text-center mb-0">
-                  <thead className="table-light">
-                    <tr>
-                      <th>Date</th>
-                      <th>User</th>
-                      <th>Type</th>
-                      <th>Quantity</th>
-                      <th>Rejected (Boxes + Qty)</th>
-                      <th>Running Total</th>
-                      <th>Note</th>
-                      <th>Stock from</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {(currentPlan.quantityHistory || []).map((entry, index) => (
-                      <tr key={entry._id || `${entry.type}-${index}`} className={entry.isDeleted ? 'table-danger text-muted' : ''}>
-                        <td>{formatHistoryDateTime(entry.at)}</td>
-                        <td>{entry.by || '-'}</td>
-                        <td>{entry.isDeleted ? 'Removed' : entry.type}</td>
-                        <td>{entry.qty > 0 ? `+${entry.qty}` : entry.qty}</td>
-                        <td>{`${entry.rejectionBoxes || 0} boxes + ${entry.rejectionLooseQty ?? entry.rejectionQty ?? 0} (${entry.rejectionQty || 0} bottles)`}</td>
-                        <td>{entry.runningTotal ?? '-'}</td>
-                        <td className="text-start">{entry.note || '-'}</td>
-                        <td>{entry.sourceText || '-'}</td>
-                      </tr>
-                    ))}
-                    {(!currentPlan.quantityHistory || currentPlan.quantityHistory.length === 0) && (
-                      <tr><td colSpan="8" className="text-muted">No quantity history.</td></tr>
-                    )}
-                  </tbody>
-                </table>
+            {/* History Section */}
+            <div className="mt-5 pt-3 border-top">
+              <div className="d-flex align-items-center justify-content-between mb-4">
+                <h5 className="fw-bold text-dark mb-0">
+                  <i className="bi bi-clock-history me-2 text-primary"></i>
+                  History
+                </h5>
               </div>
-            </section>
+
+              <div className="d-flex flex-column gap-4">
+                {[currentPlan].map((row, rIdx) => {
+                  const isAccordionOpen = !!openRows[rIdx];
+                  const history = row.history || {};
+                  const orderRows = history.orderHistory || [];
+                  const readyRows = history.readyHistory || [];
+                  const orderSummary = history.orderSummary || { opening: row.orderQty || 0, totalAdded: 0, current: row.orderQty || 0 };
+                  const readySummary = history.readySummary || { opening: row.producedQty || 0, totalAdded: 0, current: row.producedQty || 0, rejectionQty: row.readyRejectionQty || 0, totalUsedFromText: '-' };
+
+                  const showAllOrder = !!showAllOrderEntries[rIdx];
+                  const displayedOrderRows = (orderRows.length > 50 && !showAllOrder)
+                    ? orderRows.slice(-50)
+                    : orderRows;
+
+                  const showAllReady = !!showAllReadyEntries[rIdx];
+                  const displayedReadyRows = (readyRows.length > 50 && !showAllReady)
+                    ? readyRows.slice(-50)
+                    : readyRows;
+
+                  const bottleLabel = row.bottleName || '-';
+                  const variantLabel = row.variant || '-';
+                  const shadeLabel = row.colour || '-';
+
+                  return (
+                    <div key={row._id || rIdx} className="card border shadow-sm rounded-3 overflow-hidden">
+                      {/* Collapsible Header */}
+                      <div
+                        className="card-header bg-white py-3 px-4 d-flex align-items-center justify-content-between"
+                        style={{ cursor: 'pointer', userSelect: 'none' }}
+                        onClick={() => toggleRowAccordion(rIdx)}
+                      >
+                        <div className="d-flex align-items-center gap-3 flex-wrap">
+                          <span className="badge bg-primary px-2 py-1 fs-6">
+                            #{String(rIdx + 1).padStart(2, '0')}
+                          </span>
+                          <span className="fw-bold text-dark fs-6">{bottleLabel}</span>
+                          <span className="badge bg-soft-primary text-primary px-2 py-1">{variantLabel}</span>
+                          <span className="badge bg-soft-warning text-warning-accent px-2 py-1">{shadeLabel}</span>
+                        </div>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-light border-0 shadow-none rounded-circle"
+                          style={{ width: 32, height: 32 }}
+                          onClick={(e) => { e.stopPropagation(); toggleRowAccordion(rIdx); }}
+                        >
+                          <i className={`bi bi-chevron-${isAccordionOpen ? 'up' : 'down'}`}></i>
+                        </button>
+                      </div>
+
+                      {/* Collapsible Content */}
+                      {isAccordionOpen && (
+                        <div className="card-body p-4 bg-white">
+                          {/* Summary Section */}
+                          <div className="row g-3 mb-4 p-3 bg-light rounded-3 border">
+                            <div className="col-md-6 border-end-md">
+                              <div className="fw-bold small text-muted text-uppercase mb-2">
+                                <i className="bi bi-cart-check me-1 text-primary"></i>
+                                Order Qty History
+                              </div>
+                              <div className="d-flex gap-4 small flex-wrap">
+                                <div>Opening: <strong className="fs-6">{orderSummary.opening ?? 0}</strong></div>
+                                <div>Total Added: <strong className="fs-6 text-primary">{orderSummary.totalAdded >= 0 ? `+${orderSummary.totalAdded}` : orderSummary.totalAdded}</strong></div>
+                                <div>Current: <strong className="fs-6 text-success">{orderSummary.current ?? 0}</strong></div>
+                              </div>
+                            </div>
+                            <div className="col-md-6">
+                              <div className="fw-bold small text-muted text-uppercase mb-2">
+                                <i className="bi bi-printer me-1 text-warning"></i>
+                                Ready (Printed) Qty History
+                              </div>
+                              <div className="d-flex gap-4 small flex-wrap">
+                                <div>Opening: <strong className="fs-6">{readySummary.opening ?? 0}</strong></div>
+                                <div>Total Added: <strong className="fs-6 text-primary">{readySummary.totalAdded >= 0 ? `+${readySummary.totalAdded}` : readySummary.totalAdded}</strong></div>
+                                <div>Current: <strong className="fs-6 text-success">{readySummary.current ?? 0}</strong></div>
+                                <div>Rejected: <strong className="fs-6 text-danger">{readySummary.rejectionQty ?? 0}</strong></div>
+                              </div>
+                            </div>
+                          </div>
+
+                          <div className="row g-4">
+                            {/* Order Qty History Table */}
+                            <div className="col-xl-6 col-lg-12">
+                              <div className="d-flex align-items-center justify-content-between mb-2">
+                                <h6 className="fw-bold text-dark mb-0">
+                                  Order Qty History ({orderRows.length})
+                                </h6>
+                                {orderRows.length > 50 && !showAllOrder && (
+                                  <button
+                                    type="button"
+                                    className="btn btn-sm btn-outline-primary py-0 px-2"
+                                    onClick={() => setShowAllOrderEntries(p => ({ ...p, [rIdx]: true }))}
+                                  >
+                                    Load older entries ({orderRows.length - 50} remaining)
+                                  </button>
+                                )}
+                              </div>
+                              <div className="table-responsive border rounded-2">
+                                <table className="table table-sm table-bordered table-hover align-middle mb-0 text-center" style={{ minWidth: 500 }}>
+                                  <thead className="table-light">
+                                    <tr>
+                                      <th style={{ width: '8%' }}>Sr.</th>
+                                      <th style={{ width: '28%' }}>Date & Time</th>
+                                      <th style={{ width: '24%' }}>Type</th>
+                                      <th style={{ width: '20%' }}>Order Qty</th>
+                                      <th style={{ width: '20%' }}>Balance to Make</th>
+                                    </tr>
+                                  </thead>
+                                  <tbody>
+                                    {displayedOrderRows.map((entry, eIdx) => {
+                                      const isDel = !!entry.isDeleted;
+                                      return (
+                                        <tr key={entry._id || eIdx} className={isDel ? 'table-danger text-muted' : ''}>
+                                          <td>{entry.sr || (eIdx + 1)}</td>
+                                          <td className="small">{formatHistoryDateTime(entry.at)}</td>
+                                          <td>
+                                            {isDel ? (
+                                              <span className="badge bg-danger">Removed</span>
+                                            ) : (
+                                              <span className={`badge ${entry.rawType === 'opening' ? 'bg-secondary' : entry.rawType === 'edit-adjustment' ? 'bg-warning text-dark' : 'bg-primary'}`}>
+                                                {entry.type}
+                                              </span>
+                                            )}
+                                          </td>
+                                          <td className={`fw-bold ${isDel ? 'text-decoration-line-through text-muted' : entry.displayQty?.startsWith('-') ? 'text-danger' : 'text-primary'}`}>
+                                            {entry.displayQty}
+                                          </td>
+                                          <td className={`fw-bold ${isDel ? 'text-decoration-line-through text-muted' : (entry.balance <= 0 ? 'text-success' : 'text-danger')}`}>
+                                            {entry.balance}
+                                          </td>
+                                        </tr>
+                                      );
+                                    })}
+                                    {/* Current Total Row */}
+                                    <tr className="table-light fw-bold border-top border-2">
+                                      <td colSpan={3} className="text-end pe-3 text-uppercase">
+                                        Current Total:
+                                      </td>
+                                      <td className="text-primary">{row.orderQty ?? orderSummary.current ?? 0}</td>
+                                      <td className={(row.balanceToMake ?? 0) <= 0 ? 'text-success' : 'text-danger'}>
+                                        {row.balanceToMake ?? 0}
+                                      </td>
+                                    </tr>
+                                  </tbody>
+                                </table>
+                              </div>
+                            </div>
+
+                            {/* Ready (Printed) Qty History Table */}
+                            <div className="col-xl-6 col-lg-12">
+                              <div className="d-flex align-items-center justify-content-between mb-2">
+                                <h6 className="fw-bold text-dark mb-0">
+                                  Ready (Printed) Qty History ({readyRows.length})
+                                </h6>
+                                {readyRows.length > 50 && !showAllReady && (
+                                  <button
+                                    type="button"
+                                    className="btn btn-sm btn-outline-primary py-0 px-2"
+                                    onClick={() => setShowAllReadyEntries(p => ({ ...p, [rIdx]: true }))}
+                                  >
+                                    Load older entries ({readyRows.length - 50} remaining)
+                                  </button>
+                                )}
+                              </div>
+                              <div className="table-responsive border rounded-2">
+                                <table className="table table-sm table-bordered table-hover align-middle mb-0 text-center" style={{ minWidth: 500 }}>
+                                  <thead className="table-light">
+                                    <tr>
+                                      <th style={{ width: '8%' }}>Sr.</th>
+                                      <th style={{ width: '22%' }}>Date & Time</th>
+                                      <th style={{ width: '18%' }}>Type</th>
+                                      <th style={{ width: '18%' }}>Ready (Printed) Qty</th>
+                                      <th style={{ width: '12%' }}>Rejected Qty</th>
+                                      <th style={{ width: '18%' }}>Used from</th>
+                                      <th style={{ width: '16%' }}>Balance to Make</th>
+                                    </tr>
+                                  </thead>
+                                  <tbody>
+                                    {displayedReadyRows.map((entry, eIdx) => {
+                                      const isDel = !!entry.isDeleted;
+                                      return (
+                                        <tr key={entry._id || eIdx} className={isDel ? 'table-danger text-muted' : ''}>
+                                          <td>{entry.sr || (eIdx + 1)}</td>
+                                          <td className="small">{formatHistoryDateTime(entry.at)}</td>
+                                          <td>
+                                            {isDel ? (
+                                              <span className="badge bg-danger">Removed</span>
+                                            ) : (
+                                              <span className={`badge ${entry.rawType === 'opening' ? 'bg-secondary' : entry.rawType === 'edit-adjustment' ? 'bg-warning text-dark' : 'bg-success'}`}>
+                                                {entry.type}
+                                              </span>
+                                            )}
+                                          </td>
+                                          <td className={`fw-bold ${isDel ? 'text-decoration-line-through text-muted' : entry.displayQty?.startsWith('-') ? 'text-danger' : 'text-success'}`}>
+                                            {entry.displayQty}
+                                          </td>
+                                          <td className={isDel ? 'text-decoration-line-through text-muted' : 'text-danger'}>
+                                            {entry.rejectionBoxes || 0} boxes + {entry.rejectionLooseQty ?? entry.rejectionQty ?? 0}
+                                          </td>
+                                          <td className={`small ${isDel ? 'text-decoration-line-through text-muted' : ''}`}>
+                                            {entry.usedFromText || '-'}
+                                          </td>
+                                          <td className={`fw-bold ${isDel ? 'text-decoration-line-through text-muted' : (entry.balance <= 0 ? 'text-success' : 'text-danger')}`}>
+                                            {entry.balance}
+                                          </td>
+                                        </tr>
+                                      );
+                                    })}
+                                    {/* Current Total Row */}
+                                    <tr className="table-light fw-bold border-top border-2">
+                                      <td colSpan={3} className="text-end pe-3 text-uppercase">
+                                        Current Total:
+                                      </td>
+                                      <td className="text-success">{row.producedQty ?? readySummary.current ?? 0}</td>
+                                      <td className="text-danger">{row.readyRejectionQty ?? readySummary.rejectionQty ?? 0}</td>
+                                      <td className="small text-muted">{readySummary.totalUsedFromText || '-'}</td>
+                                      <td className={(row.balanceToMake ?? 0) <= 0 ? 'text-success' : 'text-danger'}>
+                                        {row.balanceToMake ?? 0}
+                                      </td>
+                                    </tr>
+                                  </tbody>
+                                </table>
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
 
             <div className="d-flex gap-2 mt-4 user-form-actions border-top pt-4">
               <button type="button" onClick={() => navigate('/printing-plan')} className="btn-ghost px-5 py-3 text-decoration-none text-center">

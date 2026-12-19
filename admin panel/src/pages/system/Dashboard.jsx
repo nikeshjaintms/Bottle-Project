@@ -1,26 +1,22 @@
-import { useState, useEffect, useMemo } from 'react';
-import { Link } from 'react-router-dom';
-import { useDispatch, useSelector } from 'react-redux';
-import {
-  AreaChart, Area, XAxis, YAxis, CartesianGrid,
-  Tooltip, ResponsiveContainer, BarChart, Bar
-} from 'recharts';
-import { Can } from '../../context/AbilityContext';
-import { fetchProductions } from '../../redux/slices/productionSlice';
-import { fetchVariants } from '../../redux/slices/variantSlice';
-import { fetchUsers } from '../../redux/slices/userSlice';
-import { fetchCompanies } from '../../redux/slices/companySlice';
-import { fetchBrands } from '../../redux/slices/brandSlice';
-import { fetchBottleSpecs } from '../../redux/slices/bottleSpecSlice';
-import { fetchCoatingProductions } from '../../redux/slices/coatingProductionSlice';
-import { fetchCoatingSpecs } from '../../redux/slices/coatingSpecSlice';
-import { fetchFormulas } from '../../redux/slices/formulaSlice';
-import { fetchStockSummary } from '../../redux/slices/stockEntrySlice';
-import { fetchSgLabels } from '../../redux/slices/sgLabelSlice';
-import { fetchTemplates as fetchSgLabelTwoTemplates } from '../../redux/slices/sgLabelTwoSlice';
+import { useState, useEffect, useMemo, useRef } from 'react';
+import { useSelector } from 'react-redux';
+import API from '../../services/api';
 
 const ACCENT = '#00aeef';
-const ACCENT_SOFT = 'rgba(0, 174, 239, 0.12)';
+
+// Lightweight client-side cache (15s TTL) to avoid re-fetching on quick navigation
+let cachedSummary = null;
+let cachedSummaryKey = '';
+let cachedSummaryAt = 0;
+const CLIENT_CACHE_TTL_MS = 15000;
+
+if (typeof window !== 'undefined') {
+  window.__invalidateDashboardCache = () => {
+    cachedSummary = null;
+    cachedSummaryKey = '';
+    cachedSummaryAt = 0;
+  };
+}
 
 const toIsoDate = (date) => {
   const y = date.getFullYear();
@@ -29,50 +25,8 @@ const toIsoDate = (date) => {
   return `${y}-${m}-${d}`;
 };
 
-const normalizeDate = (dateStr) => (dateStr ? String(dateStr).split('T')[0] : '');
-
-const dayLabel = (iso, todayIso) => {
-  if (iso === todayIso) return 'Today';
-  const yesterday = new Date();
-  yesterday.setDate(yesterday.getDate() - 1);
-  if (iso === toIsoDate(yesterday)) return 'Yesterday';
-  const twoDays = new Date();
-  twoDays.setDate(twoDays.getDate() - 2);
-  if (iso === toIsoDate(twoDays)) return 'Day before yesterday';
-  const d = new Date(iso);
-  return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
-};
-
-const ChartTooltip = ({ active, payload, label }) => {
-  if (!active || !payload?.length) return null;
-  return (
-    <div style={{ background: '#fff', border: '1px solid #e2e8f0', borderRadius: 10, padding: '10px 14px', boxShadow: '0 4px 12px rgba(0,0,0,0.08)' }}>
-      <p style={{ color: '#64748b', fontSize: 12, marginBottom: 6, fontWeight: 600 }}>{label}</p>
-      {payload.map((p, i) => (
-        <p key={i} style={{ color: p.color, fontSize: 13, fontWeight: 600, margin: '2px 0' }}>
-          {Number(p.value).toLocaleString()} <span style={{ fontWeight: 400, color: '#94a3b8' }}>{p.name}</span>
-        </p>
-      ))}
-    </div>
-  );
-};
-
 export default function Dashboard() {
-  const dispatch = useDispatch();
   const { user } = useSelector((state) => state.auth);
-  const { productions, loading: productionsLoading } = useSelector((state) => state.productions);
-  const { variants } = useSelector((state) => state.variants);
-  const { users } = useSelector((state) => state.users);
-  const { companies } = useSelector((state) => state.companies);
-  const { brands } = useSelector((state) => state.brands);
-  const { bottleSpecs } = useSelector((state) => state.bottleSpecs);
-  const { coatingProductions } = useSelector((state) => state.coatingProductions);
-  const { coatingSpecs } = useSelector((state) => state.coatingSpecs);
-  const { formulas } = useSelector((state) => state.formulas);
-  const { summary: stockSummary } = useSelector((state) => state.stockEntries);
-  const { sgLabels } = useSelector((state) => state.sgLabels);
-  const { templates: sgLabelTwoTemplates } = useSelector((state) => state.sgLabelTwo);
-
   const displayName = user?.name || 'Admin';
 
   // Coating filter states
@@ -99,157 +53,119 @@ export default function Dashboard() {
   );
   const [stockFilterYear, setStockFilterYear] = useState(String(new Date().getFullYear()));
 
-  useEffect(() => {
-    dispatch(fetchProductions({ pagination: 'false' }));
-    dispatch(fetchVariants({ pagination: 'false' }));
-    dispatch(fetchUsers({ pagination: 'false' }));
-    dispatch(fetchCompanies({ pagination: 'false' }));
-    dispatch(fetchBrands({ pagination: 'false' }));
-    dispatch(fetchBottleSpecs({ pagination: 'false' }));
-    dispatch(fetchCoatingProductions({ pagination: 'false' }));
-    dispatch(fetchCoatingSpecs({ pagination: 'false' }));
-    dispatch(fetchFormulas({ pagination: 'false' }));
-    dispatch(fetchSgLabels({ pagination: 'false' }));
-    dispatch(fetchSgLabelTwoTemplates());
-  }, [dispatch]);
+  const [summary, setSummary] = useState(() => cachedSummary);
+  const [loading, setLoading] = useState(() => !cachedSummary);
+  const [error, setError] = useState(null);
+  const abortRef = useRef(null);
+
+  const todayIso = useMemo(() => toIsoDate(new Date()), []);
+
+  const printingFilterValue =
+    printingFilterType === 'date' ? printingFilterDate : printingFilterType === 'month' ? printingFilterMonth : printingFilterYear;
+  const coatingFilterValue =
+    coatingFilterType === 'date' ? coatingFilterDate : coatingFilterType === 'month' ? coatingFilterMonth : coatingFilterYear;
+  const stockFilterValue =
+    stockFilterType === 'date' ? stockFilterDate : stockFilterType === 'month' ? stockFilterMonth : stockFilterYear;
+
+  const userId = user?._id || 'anon';
+  const requestKey = `${userId}|${todayIso}|${printingFilterType}:${printingFilterValue}|${coatingFilterType}:${coatingFilterValue}|${stockFilterType}:${stockFilterValue}`;
 
   useEffect(() => {
-    let dateParam = stockFilterDate;
-    if (stockFilterType === 'month') dateParam = stockFilterMonth;
-    if (stockFilterType === 'year') dateParam = stockFilterYear;
-    dispatch(fetchStockSummary({ limit: 1000, date: dateParam }));
-  }, [dispatch, stockFilterType, stockFilterDate, stockFilterMonth, stockFilterYear]);
+    const now = Date.now();
+    if (cachedSummary && cachedSummaryKey === requestKey && now - cachedSummaryAt < CLIENT_CACHE_TTL_MS) {
+      setSummary(cachedSummary);
+      setLoading(false);
+      return;
+    }
 
-  const todayIso = toIsoDate(new Date());
+    if (abortRef.current) abortRef.current.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
 
-  const metrics = useMemo(() => {
-    const todayRecords = productions.filter(p => normalizeDate(p.date) === todayIso);
-    const todayPrinted = todayRecords.reduce((sum, p) => sum + (p.totalPrinted || 0), 0);
-    const todayBoxes = todayRecords.reduce((sum, p) => sum + (p.totalBoxes || 0), 0);
-    const todayExtra = todayRecords.reduce((sum, p) => sum + (p.remainingBottles || 0), 0);
-    const totalPrinted = productions.reduce((sum, p) => sum + (p.totalPrinted || 0), 0);
-    const activeVariants = variants.filter(v => v.status !== false).length;
+    if (!summary) setLoading(true);
+    setError(null);
 
-    return {
-      todayPrinted,
-      todayEntries: todayRecords.length,
-      todayBoxes,
-      todayExtra,
-      totalPrinted,
-      totalEntries: productions.length,
-      activeVariants,
-      totalVariants: variants.length,
-      usersCount: Array.isArray(users) ? users.length : 0,
-      companiesCount: companies.length,
-      brandsCount: brands.length,
-      specsCount: bottleSpecs.length,
-    };
-  }, [productions, variants, users, companies, brands, bottleSpecs, todayIso]);
+    API.get('/dashboard/summary', {
+      params: {
+        today: todayIso,
+        printingFilterType,
+        printingFilterValue,
+        coatingFilterType,
+        coatingFilterValue,
+        stockFilterType,
+        stockFilterValue,
+      },
+      signal: controller.signal,
+    })
+      .then((res) => {
+        const data = res.data?.data || null;
+        cachedSummary = data;
+        cachedSummaryKey = requestKey;
+        cachedSummaryAt = Date.now();
+        setSummary(data);
+        setLoading(false);
+      })
+      .catch((err) => {
+        if (err.name === 'CanceledError' || err.code === 'ERR_CANCELED') return;
+        setError(err.response?.data?.message || 'Failed to load dashboard summary');
+        setLoading(false);
+      });
 
-  // Total coating metrics (Row 1)
-  const coatingTotals = useMemo(() => {
-    let totalCoated = 0, totalActual = 0, totalRejection = 0, totalBoxes = 0;
-    (coatingProductions || []).forEach(p => {
-      totalCoated += Number(p.totalBottleCoated) || Number(p.totalActualCoatedBottle) || 0;
-      totalActual += Number(p.actualQuantity) || 0;
-      totalRejection += Number(p.rejectionQuantity) || 0;
-      const bpb = Number(p.bottlePerBox) || 0;
-      const actual = Number(p.actualQuantity) || 0;
-      totalBoxes += bpb > 0 ? Math.floor(actual / bpb) : 0;
-    });
-    return {
-      totalCoated, totalActual, totalRejection, totalBoxes,
-      totalRejectionPercentage: totalCoated > 0 ? ((totalRejection / totalCoated) * 100).toFixed(2) : '0.00',
-      totalEntries: (coatingProductions || []).length,
-      coatingSpecsCount: (coatingSpecs || []).length,
-    };
-  }, [coatingProductions, coatingSpecs]);
+    return () => controller.abort();
+  }, [requestKey]);
 
-  // Filtered coating metrics (Row 2)
-  // Formula metrics
-  const formulaMetrics = useMemo(() => {
-    const total = (formulas || []).length;
-    const active = (formulas || []).filter(f => f.status).length;
-    const inactive = total - active;
-    return { total, active, inactive };
-  }, [formulas]);
+  const metrics = summary?.metrics || {
+    todayPrinted: 0,
+    todayEntries: 0,
+    todayBoxes: 0,
+    todayExtra: 0,
+    totalPrinted: 0,
+    totalEntries: 0,
+    activeVariants: 0,
+    totalVariants: 0,
+    companiesCount: 0,
+    brandsCount: 0,
+    specsCount: 0,
+  };
 
-  // Stock Entry metrics
+  const coatingTotals = summary?.coatingTotals || {
+    totalCoated: 0,
+    totalActual: 0,
+    totalRejection: 0,
+    totalBoxes: 0,
+    totalRejectionPercentage: '0.00',
+    totalEntries: 0,
+    coatingSpecsCount: 0,
+  };
+
+  const formulaMetrics = summary?.formulaMetrics || { total: 0, active: 0, inactive: 0 };
+
   const stockMetrics = useMemo(() => {
-    const materialsCount = (stockSummary || []).length;
-    let inByUnit = {};
-    let outByUnit = {};
-    
-    (stockSummary || []).forEach(item => {
-      const u = (item.unit || 'KG').toUpperCase();
-      const inVal = Number(item.totalIn) || 0;
-      const outVal = Number(item.totalOut) || 0;
-      
-      if (inVal > 0) inByUnit[u] = (inByUnit[u] || 0) + inVal;
-      if (outVal > 0) outByUnit[u] = (outByUnit[u] || 0) + outVal;
-    });
-
+    const materialsCount = summary?.stockMetrics?.materialsCount || 0;
+    const inByUnit = summary?.stockMetrics?.inByUnit || {};
+    const outByUnit = summary?.stockMetrics?.outByUnit || {};
     const formatUnits = (unitMap) => {
       const entries = Object.entries(unitMap);
       if (entries.length === 0) return '0';
-      return entries.map(([u, val]) => `${val.toLocaleString()} ${u}`).join(' + ');
+      return entries.map(([u, val]) => `${Number(val).toLocaleString()} ${u}`).join(' + ');
     };
-
-    const totalInStr = formatUnits(inByUnit);
-    const totalOutStr = formatUnits(outByUnit);
-    
     let label = '';
     if (stockFilterType === 'date') label = new Date(stockFilterDate).toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' });
     else if (stockFilterType === 'month') label = new Date(stockFilterMonth + '-01').toLocaleString('default', { month: 'long', year: 'numeric' });
     else label = `Year ${stockFilterYear}`;
-    
-    return { materialsCount, totalInStr, totalOutStr, label };
-  }, [stockSummary, stockFilterType, stockFilterDate, stockFilterMonth, stockFilterYear]);
+    return {
+      materialsCount,
+      totalInStr: formatUnits(inByUnit),
+      totalOutStr: formatUnits(outByUnit),
+      label,
+    };
+  }, [summary?.stockMetrics, stockFilterType, stockFilterDate, stockFilterMonth, stockFilterYear]);
 
-  // SG Label metrics
-  const sgLabelMetrics = useMemo(() => {
-    const total = (sgLabels || []).length;
-    const customCount = (sgLabels || []).filter(item => item.isCustom).length;
-    const autoCount = total - customCount;
-    return { total, customCount, autoCount };
-  }, [sgLabels]);
-
-  // SG Label 2 metrics
-  const sgLabelTwoMetrics = useMemo(() => {
-    const total = (sgLabelTwoTemplates || []).length;
-    const active = (sgLabelTwoTemplates || []).filter(item => item.status !== false).length;
-    const inactive = total - active;
-    return { total, active, inactive };
-  }, [sgLabelTwoTemplates]);
+  const sgLabelMetrics = summary?.sgLabelMetrics || { total: 0, customCount: 0, autoCount: 0 };
+  const sgLabelTwoMetrics = summary?.sgLabelTwoMetrics || { total: 0, active: 0, inactive: 0 };
 
   const coatingFiltered = useMemo(() => {
-    let coated = 0, actual = 0, rejection = 0, boxes = 0, entries = 0;
     let label = '';
-
-    (coatingProductions || []).forEach(p => {
-      const dateStr = normalizeDate(p.date);
-      let match = false;
-
-      if (coatingFilterType === 'date') {
-        match = dateStr === coatingFilterDate;
-      } else if (coatingFilterType === 'month') {
-        // coatingFilterMonth is 'YYYY-MM'
-        match = dateStr.substring(0, 7) === coatingFilterMonth;
-      } else if (coatingFilterType === 'year') {
-        match = dateStr.substring(0, 4) === coatingFilterYear;
-      }
-
-      if (match) {
-        coated += Number(p.totalBottleCoated) || Number(p.totalActualCoatedBottle) || 0;
-        actual += Number(p.actualQuantity) || 0;
-        rejection += Number(p.rejectionQuantity) || 0;
-        const bpb = Number(p.bottlePerBox) || 0;
-        const act = Number(p.actualQuantity) || 0;
-        boxes += bpb > 0 ? Math.floor(act / bpb) : 0;
-        entries++;
-      }
-    });
-
     if (coatingFilterType === 'date') {
       const d = new Date(coatingFilterDate);
       label = d.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' });
@@ -260,39 +176,19 @@ export default function Dashboard() {
     } else {
       label = `Year ${coatingFilterYear}`;
     }
+    return {
+      coated: summary?.coatingFiltered?.coated || 0,
+      actual: summary?.coatingFiltered?.actual || 0,
+      rejection: summary?.coatingFiltered?.rejection || 0,
+      boxes: summary?.coatingFiltered?.boxes || 0,
+      entries: summary?.coatingFiltered?.entries || 0,
+      rejectionPercentage: summary?.coatingFiltered?.rejectionPercentage || '0.00',
+      label,
+    };
+  }, [summary?.coatingFiltered, coatingFilterType, coatingFilterDate, coatingFilterMonth, coatingFilterYear]);
 
-    const rejectionPercentage = coated > 0 ? ((rejection / coated) * 100).toFixed(2) : '0.00';
-
-    return { coated, actual, rejection, boxes, entries, label, rejectionPercentage };
-  }, [coatingProductions, coatingFilterType, coatingFilterDate, coatingFilterMonth, coatingFilterYear]);
-
-  // Filtered printing metrics (Row 2)
   const printingFiltered = useMemo(() => {
-    let printed = 0, entries = 0;
     let label = '';
-    const variantSet = new Set();
-    const specSet = new Set();
-
-    (productions || []).forEach(p => {
-      const dateStr = normalizeDate(p.date);
-      let match = false;
-
-      if (printingFilterType === 'date') {
-        match = dateStr === printingFilterDate;
-      } else if (printingFilterType === 'month') {
-        match = dateStr.substring(0, 7) === printingFilterMonth;
-      } else if (printingFilterType === 'year') {
-        match = dateStr.substring(0, 4) === printingFilterYear;
-      }
-
-      if (match) {
-        printed += Number(p.totalPrinted) || 0;
-        entries++;
-        if (p.variantId) variantSet.add(p.variantId._id || p.variantId);
-        if (p.bottleSpecId) specSet.add(p.bottleSpecId._id || p.bottleSpecId);
-      }
-    });
-
     if (printingFilterType === 'date') {
       const d = new Date(printingFilterDate);
       label = d.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' });
@@ -303,63 +199,14 @@ export default function Dashboard() {
     } else {
       label = `Year ${printingFilterYear}`;
     }
-
-    return { printed, variantsCount: variantSet.size, specsCount: specSet.size, entries, label };
-  }, [productions, printingFilterType, printingFilterDate, printingFilterMonth, printingFilterYear]);
-
-  const dailyChartData = useMemo(() => {
-    const dayKeys = [];
-    for (let i = 2; i >= 0; i--) {
-      const d = new Date();
-      d.setDate(d.getDate() - i);
-      dayKeys.push(toIsoDate(d));
-    }
-
-    return dayKeys.map(iso => {
-      const records = productions.filter(p => normalizeDate(p.date) === iso);
-      return {
-        label: dayLabel(iso, todayIso),
-        printed: records.reduce((s, p) => s + (p.totalPrinted || 0), 0),
-        boxes: records.reduce((s, p) => s + (p.totalBoxes || 0), 0),
-        entries: records.length,
-      };
-    });
-  }, [productions, todayIso]);
-
-  const topVariants = useMemo(() => {
-    const totals = {};
-    productions.forEach(p => {
-      const id = p.variantId?._id || p.variantId;
-      if (!id) return;
-      totals[id] = (totals[id] || 0) + (p.totalPrinted || 0);
-    });
-
-    return Object.entries(totals)
-      .map(([id, printed]) => {
-        const v = variants.find(x => x._id === id);
-        const fromProd = productions.find(p => (p.variantId?._id || p.variantId) === id);
-        return {
-          id,
-          name: v?.variantName || fromProd?.variantId?.variantName || 'Unknown variant',
-          product: v?.productName || fromProd?.variantId?.productName || '',
-          printed,
-        };
-      })
-      .sort((a, b) => b.printed - a.printed)
-      .slice(0, 5);
-  }, [productions, variants]);
-
-  const recentProductions = useMemo(() => {
-    return [...productions]
-      .sort((a, b) => {
-        const dateCmp = normalizeDate(b.date).localeCompare(normalizeDate(a.date));
-        if (dateCmp !== 0) return dateCmp;
-        return new Date(b.createdAt) - new Date(a.createdAt);
-      })
-      .slice(0, 6);
-  }, [productions]);
-
-  const maxVariantPrinted = topVariants[0]?.printed || 1;
+    return {
+      printed: summary?.printingFiltered?.printed || 0,
+      variantsCount: summary?.printingFiltered?.variantsCount || 0,
+      specsCount: summary?.printingFiltered?.specsCount || 0,
+      entries: summary?.printingFiltered?.entries || 0,
+      label,
+    };
+  }, [summary?.printingFiltered, printingFilterType, printingFilterDate, printingFilterMonth, printingFilterYear]);
 
   const stats = [
     {
@@ -392,22 +239,6 @@ export default function Dashboard() {
     },
   ];
 
-  const catalogItems = [
-    { label: 'Companies', count: metrics.companiesCount, icon: 'bi-building-fill', to: '/companies' },
-    { label: 'Brands', count: metrics.brandsCount, icon: 'bi-award-fill', to: '/brands' },
-    { label: 'Bottle Specs', count: metrics.specsCount, icon: 'bi-droplet-fill', to: '/bottle-specs' },
-    { label: 'Users', count: metrics.usersCount, icon: 'bi-people-fill', to: '/users' },
-  ];
-
-  const quickActions = [
-    { label: 'New Production', icon: 'bi-plus-circle-fill', to: '/productions/add', action: 'create', subject: 'production' },
-    { label: 'Production Logs', icon: 'bi-box-seam-fill', to: '/productions', action: 'read', subject: 'production' },
-    { label: 'Add Variant', icon: 'bi-layers-fill', to: '/variants/add', action: 'create', subject: 'variant' },
-    { label: 'Add Bottle Spec', icon: 'bi-droplet-fill', to: '/bottle-specs/add', action: 'create', subject: 'bottlespec' },
-  ];
-
-  const loading = productionsLoading;
-
   return (
     <div className="page-content">
       <div className="page-header d-flex align-items-center justify-content-between flex-wrap gap-3">
@@ -417,7 +248,13 @@ export default function Dashboard() {
         </div>
       </div>
 
-      {loading && productions.length === 0 ? (
+      {error && (
+        <div className="alert alert-danger d-flex align-items-center justify-content-between mb-3" role="alert">
+          <span>{error}</span>
+        </div>
+      )}
+
+      {loading && !summary ? (
         <div className="dash-card p-5 text-center text-muted">
           <div className="spinner-border text-primary mb-3" role="status" />
           <div>Loading dashboard data...</div>

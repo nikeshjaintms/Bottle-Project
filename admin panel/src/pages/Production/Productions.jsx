@@ -1,5 +1,5 @@
 import { useFinancialYear } from '../../context/FinancialYearContext';
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo, useRef } from 'react';
 import Select from 'react-select';
 import FinancialYearDropdown from '../../components/FinancialYearDropdown';
 import { Link, useSearchParams } from 'react-router-dom';
@@ -270,7 +270,11 @@ export default function Productions() {
 
 
 
+  const exportingRef = useRef(false);
+
   const handleExport = async () => {
+    if (exportingRef.current) return;
+    exportingRef.current = true;
     try {
       Swal.fire({
         title: 'Generating Export...',
@@ -291,7 +295,9 @@ export default function Productions() {
           search,
           startDate,
           endDate,
-          pagination: 'false'
+          financialYear,
+          pagination: 'false',
+          export: 'true'
         }
       });
 
@@ -302,24 +308,26 @@ export default function Productions() {
         return;
       }
 
-      const data = allProductions.map((p, index) => ({
-        'Sr No': index + 1,
-        'Date': parseProductionDate(p.date)?.toLocaleDateString() || 'N/A',
-        'Company': p.brandId?.companyId?.name || 'N/A',
-        'Brand': p.brandId?.name || 'N/A',
-        'Bottle Name': p.bottleSpecId?.bottleName || 'N/A',
-        'Variant Name': p.variantId?.variantName || 'N/A',
-        'Coating Shade': p.variantId?.coatingShade ||
-          variants.find(v => v._id === (p.variantId?._id || p.variantId))?.coatingShade ||
-          'N/A',
-        'Text Color': p.variantId?.detectedTextColor ||
-          variants.find(v => v._id === (p.variantId?._id || p.variantId))?.detectedTextColor ||
-          'N/A',
-        'Total Printed Bottles': p.totalPrinted,
-        'Bottles Per Box': p.bottlePerBox,
-        'Total Boxes': p.totalBoxes,
-        'Extra Printed Bottles': p.remainingBottles
-      }));
+      const variantMap = new Map((variants || []).map(v => [v._id, v]));
+
+      const data = allProductions.map((p, index) => {
+        const vid = p.variantId?._id || p.variantId;
+        const fallbackVar = vid ? variantMap.get(vid) : null;
+        return {
+          'Sr No': index + 1,
+          'Date': parseProductionDate(p.date)?.toLocaleDateString() || 'N/A',
+          'Company': p.brandId?.companyId?.name || 'N/A',
+          'Brand': p.brandId?.name || 'N/A',
+          'Bottle Name': p.bottleSpecId?.bottleName || 'N/A',
+          'Variant Name': p.variantId?.variantName || 'N/A',
+          'Coating Shade': p.variantId?.coatingShade || fallbackVar?.coatingShade || 'N/A',
+          'Text Color': p.variantId?.detectedTextColor || fallbackVar?.detectedTextColor || 'N/A',
+          'Total Printed Bottles': p.totalPrinted,
+          'Bottles Per Box': p.bottlePerBox,
+          'Total Boxes': p.totalBoxes,
+          'Extra Printed Bottles': p.remainingBottles
+        };
+      });
 
       const worksheet = XLSX.utils.json_to_sheet(data);
       // Define column widths for Sr No, Date, Company, Brand only
@@ -353,6 +361,8 @@ export default function Productions() {
     } catch (err) {
       console.error(err);
       Swal.fire('Export Failed', 'An error occurred while generating the export.', 'error');
+    } finally {
+      exportingRef.current = false;
     }
   };
 

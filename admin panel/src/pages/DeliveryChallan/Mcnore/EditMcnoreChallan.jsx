@@ -372,6 +372,9 @@ export default function EditMcnoreChallan() {
           targetLine.availableLoose = d.availableLoose;
           targetLine.bottleName = d.bottleName;
           targetLine.bottleLines = buildBottleLinesFromAvailability(d.bottleLines, targetLine.bottleLines) || undefined;
+          const matchedPlan = d.matchingPlans?.[0] || d.bottleLines?.find(bl => bl.matchingPlans?.[0])?.matchingPlans?.[0] || null;
+          targetLine.planId = matchedPlan?.planId || targetLine.planId || null;
+          targetLine.planType = matchedPlan?.planType || targetLine.planType || null;
           const currentUnit = Number(targetLine.unit) || 0;
           const masterUnit = Number(lookupUnitForBottle(bottleName)) || 0;
           if (d.bottlePerBox && !targetLine.isPersisted && (!currentUnit || currentUnit === 1 || currentUnit === masterUnit)) {
@@ -701,6 +704,8 @@ export default function EditMcnoreChallan() {
           payloadItems.push({
             title: g.title,
             plainBottleId: g.plainBottleId || null,
+            planId: vl.planId || null,
+            planType: vl.planType || null,
             hsn: g.hsn || (poMode === 'with_po' ? '70109000' : '7010'),
             materialCode: String(vl.materialCode || '').trim(),
             variantId: vl.variantId || null,
@@ -723,6 +728,16 @@ export default function EditMcnoreChallan() {
 
     if (payloadItems.length === 0) {
       return Swal.fire('Error', 'Please add at least one item description', 'warning');
+    }
+    if (poMode === 'with_po') {
+      const missingMaterialCode = payloadItems.findIndex((item) => !String(item.materialCode || '').trim());
+      if (missingMaterialCode >= 0) {
+        return Swal.fire(
+          'Material Code Required',
+          `Please enter Material Code for item ${missingMaterialCode + 1}.`,
+          'warning'
+        );
+      }
     }
 
     const availErr = getChallanAvailabilityError(specGroups);

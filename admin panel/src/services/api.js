@@ -8,7 +8,21 @@ const API = axios.create({
 let isRedirecting401 = false;
 
 API.interceptors.response.use(
-  (response) => response,
+  (response) => {
+    const method = (response?.config?.method || "get").toLowerCase();
+    if (method !== "get" && method !== "head" && method !== "options") {
+      if (typeof window !== "undefined" && typeof window.__invalidateDashboardCache === "function") {
+        window.__invalidateDashboardCache();
+      }
+      if (typeof window !== "undefined" && typeof window.__invalidateFYCache === "function") {
+        const url = (response?.config?.url || "").toLowerCase();
+        if (/\/(production|coating-production|incoming|shreno-incoming|dispatch|delivery-challan|lacquer-plan|printing-plan|ready-to-dispatch|stock-entry|shayona-use|summary-stock-entry)/.test(url)) {
+          window.__invalidateFYCache();
+        }
+      }
+    }
+    return response;
+  },
   (error) => {
     if (axios.isCancel(error) || error?.code === "ERR_CANCELED") {
       return Promise.reject(error);

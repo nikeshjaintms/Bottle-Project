@@ -573,64 +573,37 @@ export default function ViewMcnoreChallan() {
                           className="text-center"
                           style={{ borderRight: '2px solid #000', borderBottom: 'none', padding: '5px 2px', verticalAlign: 'top' }}
                         >
-                          {it.hsn || '70109000'}
+                          &nbsp;
                         </td>
                         <td
                           className="text-center fw-bold"
                           style={{ borderRight: '2px solid #000', borderBottom: 'none', padding: '5px 2px', verticalAlign: 'top' }}
                         >
-                          {Array.isArray(it.bottleLines) && it.bottleLines.length > 1 ? (
-                            <div className="d-flex flex-column gap-1">
-                              {it.bottleLines.map((bl, bIdx) => (
-                                <div key={bIdx}>
-                                  {Number(bl.loose) > 0 ? `${Number(bl.boxes) || 0} + (1*${Number(bl.loose)})` : (Number(bl.boxes) || 0)}
-                                </div>
-                              ))}
-                            </div>
-                          ) : (
-                            it.box || ''
-                          )}
+                          &nbsp;
                         </td>
                         <td
                           className="text-center"
                           style={{ borderRight: '2px solid #000', borderBottom: 'none', padding: '5px 2px', verticalAlign: 'top' }}
                         >
-                          {Array.isArray(it.bottleLines) && it.bottleLines.length > 1 ? (
-                            <div className="d-flex flex-column gap-1">
-                              {it.bottleLines.map((bl, bIdx) => (
-                                <div key={bIdx}>{bl.bottlePerBox || ''}</div>
-                              ))}
-                            </div>
-                          ) : (
-                            it.unit || ''
-                          )}
+                          &nbsp;
                         </td>
                         <td
                           className="text-end fw-bold pe-2"
                           style={{ borderRight: '2px solid #000', borderBottom: 'none', padding: '5px 4px', verticalAlign: 'top' }}
                         >
-                          {Array.isArray(it.bottleLines) && it.bottleLines.length > 1 ? (
-                            <div className="d-flex flex-column gap-1">
-                              {it.bottleLines.map((bl, bIdx) => {
-                                const blTotal = bl.total !== undefined ? Number(bl.total) : ((Number(bl.boxes) || 0) * (Number(bl.bottlePerBox) || 0) + (Number(bl.loose) || 0));
-                                return <div key={bIdx}>{blTotal ? blTotal.toLocaleString('en-IN') : ''}</div>;
-                              })}
-                            </div>
-                          ) : (
-                            it.total ? Number(it.total).toLocaleString('en-IN') : ''
-                          )}
+                          &nbsp;
                         </td>
                         <td
                           className="text-end pe-2"
                           style={{ borderRight: '2px solid #000', borderBottom: 'none', padding: '5px 2px', verticalAlign: 'top' }}
                         >
-                          {rateStr}
+                          &nbsp;
                         </td>
                         <td
                           className="text-end pe-2"
                           style={{ borderBottom: 'none', padding: '5px 2px', verticalAlign: 'top' }}
                         >
-                          {taxValStr}
+                          &nbsp;
                         </td>
                       </tr>
 
@@ -649,12 +622,35 @@ export default function ViewMcnoreChallan() {
                           {it.title && <div className="mt-1">{it.title}</div>}
                           {it.description && <div className="mt-1 small">{it.description}</div>}
                         </td>
-                        <td style={{ borderRight: '2px solid #000', borderTop: 'none', borderBottom: '1px solid #000' }}>&nbsp;</td>
-                        <td style={{ borderRight: '2px solid #000', borderTop: 'none', borderBottom: '1px solid #000' }}>&nbsp;</td>
-                        <td style={{ borderRight: '2px solid #000', borderTop: 'none', borderBottom: '1px solid #000' }}>&nbsp;</td>
-                        <td style={{ borderRight: '2px solid #000', borderTop: 'none', borderBottom: '1px solid #000' }}>&nbsp;</td>
-                        <td style={{ borderRight: '2px solid #000', borderTop: 'none', borderBottom: '1px solid #000' }}>&nbsp;</td>
-                        <td style={{ borderTop: 'none', borderBottom: '1px solid #000' }}>&nbsp;</td>
+                        <td className="text-center" style={{ borderRight: '2px solid #000', borderTop: 'none', borderBottom: '1px solid #000', padding: '4px 2px' }}>{it.hsn || '70109000'}</td>
+                        <td className="text-center fw-bold" style={{ borderRight: '2px solid #000', borderTop: 'none', borderBottom: '1px solid #000', padding: '4px 2px' }}>
+                          {Array.isArray(it.bottleLines) && it.bottleLines.length > 1 ? (
+                            <div className="d-flex flex-column gap-1">
+                              {it.bottleLines.map((bl, bIdx) => (
+                                <div key={bIdx}>{Number(bl.loose) > 0 ? `${Number(bl.boxes) || 0} + (1*${Number(bl.loose)})` : (Number(bl.boxes) || 0)}</div>
+                              ))}
+                            </div>
+                          ) : (it.box || '')}
+                        </td>
+                        <td className="text-center" style={{ borderRight: '2px solid #000', borderTop: 'none', borderBottom: '1px solid #000', padding: '4px 2px' }}>
+                          {Array.isArray(it.bottleLines) && it.bottleLines.length > 1 ? (
+                            <div className="d-flex flex-column gap-1">
+                              {it.bottleLines.map((bl, bIdx) => <div key={bIdx}>{bl.bottlePerBox || ''}</div>)}
+                            </div>
+                          ) : (it.unit || '')}
+                        </td>
+                        <td className="text-end fw-bold pe-2" style={{ borderRight: '2px solid #000', borderTop: 'none', borderBottom: '1px solid #000', padding: '4px 2px' }}>
+                          {Array.isArray(it.bottleLines) && it.bottleLines.length > 1 ? (
+                            <div className="d-flex flex-column gap-1">
+                              {it.bottleLines.map((bl, bIdx) => {
+                                const blTotal = bl.total !== undefined ? Number(bl.total) : ((Number(bl.boxes) || 0) * (Number(bl.bottlePerBox) || 0) + (Number(bl.loose) || 0));
+                                return <div key={bIdx}>{blTotal ? blTotal.toLocaleString('en-IN') : ''}</div>;
+                              })}
+                            </div>
+                          ) : (it.total ? Number(it.total).toLocaleString('en-IN') : '')}
+                        </td>
+                        <td className="text-end pe-2" style={{ borderRight: '2px solid #000', borderTop: 'none', borderBottom: '1px solid #000', padding: '4px 2px' }}>{rateStr}</td>
+                        <td className="text-end pe-2" style={{ borderTop: 'none', borderBottom: '1px solid #000', padding: '4px 2px' }}>{taxValStr}</td>
                       </tr>
                     </React.Fragment>
                   );

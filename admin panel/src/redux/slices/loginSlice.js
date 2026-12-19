@@ -80,11 +80,11 @@ const authSlice = createSlice({
   reducers: {
 
     logout: (state) => {
-
       state.user = null;
-
       localStorage.removeItem("user");
-
+      if (typeof window !== "undefined" && typeof window.__invalidateDashboardCache === "function") {
+        window.__invalidateDashboardCache();
+      }
     },
 
     updateUserImage: (state, action) => {

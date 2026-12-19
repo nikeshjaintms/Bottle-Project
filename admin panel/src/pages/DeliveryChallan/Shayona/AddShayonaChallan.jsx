@@ -108,9 +108,6 @@ export default function AddShayonaChallan() {
 
   // Bottle Per Box master
   const [bottlePerBoxes, setBottlePerBoxes] = useState([]);
-  const [readyPlanOptions, setReadyPlanOptions] = useState([]);
-  const [selectedPlanIndex, setSelectedPlanIndex] = useState('');
-  const [selectedBottleIndex, setSelectedBottleIndex] = useState(0);
 
 
   // Items grouped by Bottle Specification (supporting multi-variants per spec)
@@ -335,6 +332,13 @@ export default function AddShayonaChallan() {
     } else if (item.fullBox !== '') {
       const total = fullBox * unit;
       return { total, box: String(fullBox), boxCount: fullBox };
+    } else if (item.looseQty !== '') {
+      const looseBoxCount = Number(item.looseBox) || 1;
+      return {
+        total: looseQty,
+        box: looseQty > 0 ? `(${looseBoxCount}*${looseQty})` : '',
+        boxCount: looseQty > 0 ? looseBoxCount : 0,
+      };
     } else if (item.box) {
       const match = String(item.box).match(/^(\d+)\s*\+\s*\((\d+)\s*\*\s*(\d+)\)$/);
       if (match) {
@@ -576,66 +580,6 @@ export default function AddShayonaChallan() {
     setSpecGroups(updated);
   };
 
-  // Add a new Bottle Spec group
-  const addPlanGroup = (selectedPlan, selectedBottle) => {
-    if (!selectedPlan || !selectedBottle) return;
-    const bpb = Number(selectedBottle.bottlePerBox) || 1;
-    const titleKey = selectedBottle.bottleName || selectedPlan.productDescription || '';
-    const desc = `${selectedBottle.bottleName || ''} - ${selectedPlan.coatingShade || ''} ${selectedPlan.variantName || selectedPlan.printingToBeDone || ''}`.replace(/^[\s-]+|[\s-]+$/g, '');
-    const readyBottles = (selectedPlan.bottles || []).filter(
-      (b) => (Number(b.availBoxes) || 0) > 0 || (Number(b.availLoose) || 0) > 0 || (Number(b.availablePieces) || 0) > 0
-    );
-    const initialBottleLines = readyBottles.length > 1
-      ? readyBottles.map((b) => ({
-          bottleId: b.bottleId || null,
-          bottleName: b.bottleName || '',
-          availableBoxes: Number(b.availBoxes) || 0,
-          availableLoose: Number(b.availLoose) || 0,
-          availablePieces: Number(b.availablePieces) || 0,
-          bottlePerBox: Number(b.bottlePerBox) || 1,
-          fullBox: '',
-          looseQty: '',
-          qty: 0,
-          box: '',
-        }))
-      : undefined;
-
-    setSpecGroups((prev) => [
-      ...prev.filter(g => g.variantLines.some(vl => vl.description || vl.planId)),
-      {
-        id: 'grp_' + Math.random().toString(36).substr(2, 9),
-        bottleSpecId: '',
-        plainBottle: titleKey,
-        plainBottleId: selectedBottle.bottleId || null,
-        title: titleKey,
-        variantLines: [
-          {
-            id: 'line_' + Math.random().toString(36).substr(2, 9),
-            variantId: '',
-            materialCode: '',
-            description: desc,
-            box: '',
-            fullBox: '',
-            looseBox: '1',
-            looseQty: '',
-            unit: bpb,
-            total: '',
-            boxCount: 0,
-            remarks: '',
-            planId: selectedPlan.planId,
-            planType: selectedPlan.planType,
-            bottleId: selectedBottle.bottleId || null,
-            bottleName: selectedBottle.bottleName,
-            availablePieces: selectedBottle.availablePieces,
-            availableBoxes: selectedBottle.availBoxes,
-            availableLoose: selectedBottle.availLoose,
-            bottleLines: initialBottleLines,
-          },
-        ],
-      },
-    ]);
-  };
-
   const addSpecGroup = () => {
     setSpecGroups((prev) => [
       ...prev,
@@ -697,6 +641,8 @@ export default function AddShayonaChallan() {
             bottleSpecId: g.bottleSpecId || undefined,
             plainBottleId: g.plainBottleId || undefined,
             variantId: vl.variantId || undefined,
+            planId: vl.planId || undefined,
+            planType: vl.planType || undefined,
             title: g.title,
             materialCode: String(vl.materialCode || '').trim(),
             description: vl.description,
@@ -774,10 +720,41 @@ export default function AddShayonaChallan() {
           showCancelButton: true,
           confirmButtonText: 'Print / View Challan',
           cancelButtonText: 'Back to List',
-        }).then((result) => {
+        }).then(async (result) => {
           if (result.isConfirmed && res.payload?.data?._id) {
             navigate(`/delivery-challan/shayoona/view/${res.payload.data._id}`);
           } else {
+            const syncAddr = async (addrId, data) => {
+              if (!addrId) return;
+              const orig = companyAddresses.find((a) => a._id === addrId);
+              if (!orig) return;
+              const changed =
+                (data.addressLine1 || '') !== (orig.addressLine1 || '') ||
+                (data.addressLine2 || '') !== (orig.addressLine2 || '') ||
+                (data.city || '') !== (orig.city || '') ||
+                (data.state || '') !== (orig.state || '') ||
+                (data.stateCode || '') !== (orig.stateCode || '') ||
+                (data.pincode || '') !== (orig.pincode || '') ||
+                (data.gstNo || '') !== (orig.gstNo || '');
+              if (!changed) return;
+              try {
+                await API.put(`/company-addresses/${addrId}`, {
+                  addressLine1: data.addressLine1,
+                  addressLine2: data.addressLine2,
+                  city: data.city,
+                  state: data.state,
+                  stateCode: data.stateCode,
+                  pincode: data.pincode,
+                  gstNo: data.gstNo,
+                });
+              } catch (err) {
+                console.error('Failed to sync company address:', err);
+              }
+            };
+            await syncAddr(billedToAddressId, billedTo);
+            if (shippedToAddressId && shippedToAddressId !== billedToAddressId) {
+              await syncAddr(shippedToAddressId, shippedTo);
+            }
             navigate('/delivery-challan/shayoona');
           }
         });
@@ -1094,13 +1071,22 @@ export default function AddShayonaChallan() {
                             onChange={(e) => setBilledTo({ ...billedTo, gstNo: e.target.value.toUpperCase() })}
                           />
                         </div>
-                        <div className="col-5">
-                          <label className="text-muted fw-600">State & Code</label>
+                        <div className="col-3">
+                          <label className="text-muted fw-600">State</label>
                           <input
                             type="text"
                             className="form-control form-control-sm"
-                            value={`${billedTo.state || 'GUJARAT'}, CODE: ${billedTo.stateCode || '24'}`}
-                            onChange={(e) => setBilledTo({ ...billedTo, state: e.target.value })}
+                            value={billedTo.state || ''}
+                            onChange={(e) => setBilledTo({ ...billedTo, state: e.target.value.toUpperCase() })}
+                          />
+                        </div>
+                        <div className="col-2">
+                          <label className="text-muted fw-600">Code</label>
+                          <input
+                            type="text"
+                            className="form-control form-control-sm font-monospace"
+                            value={billedTo.stateCode || ''}
+                            onChange={(e) => setBilledTo({ ...billedTo, stateCode: e.target.value })}
                           />
                         </div>
                       </div>
@@ -1212,12 +1198,23 @@ export default function AddShayonaChallan() {
                             disabled={sameAsBilledTo}
                           />
                         </div>
-                        <div className="col-5">
-                          <label className="text-muted fw-600">State & Code</label>
+                        <div className="col-3">
+                          <label className="text-muted fw-600">State</label>
                           <input
                             type="text"
                             className="form-control form-control-sm"
-                            value={`${shippedTo.state || 'GUJARAT'}, CODE: ${shippedTo.stateCode || '24'}`}
+                            value={shippedTo.state || ''}
+                            onChange={(e) => setShippedTo({ ...shippedTo, state: e.target.value.toUpperCase() })}
+                            disabled={sameAsBilledTo}
+                          />
+                        </div>
+                        <div className="col-2">
+                          <label className="text-muted fw-600">Code</label>
+                          <input
+                            type="text"
+                            className="form-control form-control-sm font-monospace"
+                            value={shippedTo.stateCode || ''}
+                            onChange={(e) => setShippedTo({ ...shippedTo, stateCode: e.target.value })}
                             disabled={sameAsBilledTo}
                           />
                         </div>
@@ -1252,68 +1249,6 @@ export default function AddShayonaChallan() {
           </div>
 
           <div className="card-body p-4">
-            {/* Ready Production Plans picker */}
-            {readyPlanOptions.length > 0 && (
-              <div className="alert alert-light border border-primary-subtle rounded-3 p-3 mb-3">
-                <div className="d-flex align-items-center justify-content-between mb-2">
-                  <div className="d-flex align-items-center gap-2">
-                    <span className="badge bg-primary">Ready Plans</span>
-                    <span className="fw-semibold small text-dark">
-                      Dispatch Finished Goods from Production Plan ({readyPlanOptions.length} available)
-                    </span>
-                  </div>
-                </div>
-                <div className="row g-2 align-items-center">
-                  <div className="col-md-5">
-                    <select
-                      className="form-select form-select-sm"
-                      value={selectedPlanIndex}
-                      onChange={(e) => {
-                        setSelectedPlanIndex(e.target.value);
-                        setSelectedBottleIndex(0);
-                      }}
-                    >
-                      <option value="">-- Select Ready Plan Row --</option>
-                      {readyPlanOptions.map((opt, idx) => (
-                        <option key={opt.planId} value={idx}>
-                          [{opt.planType === 'LacquerPlan' ? `Lacquer Process ${opt.process}` : 'Printing'}] {opt.productDescription} ({opt.pendingQty} pcs pending)
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                  {selectedPlanIndex !== '' && readyPlanOptions[selectedPlanIndex] && (
-                    <div className="col-md-4">
-                      <select
-                        className="form-select form-select-sm"
-                        value={selectedBottleIndex}
-                        onChange={(e) => setSelectedBottleIndex(e.target.value)}
-                      >
-                        {readyPlanOptions[selectedPlanIndex].bottles.map((b, bIdx) => (
-                          <option key={b.bottleId || bIdx} value={bIdx}>
-                            {b.bottleName} (Ready: {b.availBoxes} bxs + {b.availLoose} | BPB: {b.bottlePerBox})
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                  )}
-                  {selectedPlanIndex !== '' && readyPlanOptions[selectedPlanIndex] && (
-                    <div className="col-md-3">
-                      <button
-                        type="button"
-                        className="btn btn-sm btn-outline-primary w-100"
-                        onClick={() => {
-                          const plan = readyPlanOptions[selectedPlanIndex];
-                          const btl = plan.bottles[selectedBottleIndex] || plan.bottles[0];
-                          addPlanGroup(plan, btl);
-                        }}
-                      >
-                        <i className="bi bi-plus-lg me-1" /> Add Plan Line
-                      </button>
-                    </div>
-                  )}
-                </div>
-              </div>
-            )}
             <div className="table-responsive shayona-challan-items-responsive" style={{ overflowX: 'auto', overflowY: 'visible' }}>
               <table className="table table-bordered align-middle mb-0 shayona-challan-items-table">
                 <thead className="table-light text-center small text-uppercase">
@@ -1429,51 +1364,51 @@ export default function AddShayonaChallan() {
                               />
                             ) : (
                               <>
-                            <div className="d-flex gap-1 align-items-center">
-                              <input
-                                type="number"
-                                className="form-control text-center"
-                                placeholder="Full"
-                                value={line.fullBox}
-                                onChange={(e) =>
-                                  handleVariantLineChange(gIdx, lIdx, 'fullBox', e.target.value)
-                                }
-                                title="Full Boxes (e.g. 60)"
-                                style={{ width: '50%', height: 38, fontSize: 13, borderRadius: 8 }}
-                              />
-                              <span className="small text-muted fw-bold">+</span>
-                              <input
-                                type="number"
-                                className="form-control text-center"
-                                placeholder="Loose"
-                                value={line.looseQty}
-                                onChange={(e) =>
-                                  handleVariantLineChange(gIdx, lIdx, 'looseQty', e.target.value)
-                                }
-                                title="Loose Pieces (e.g. 28)"
-                                style={{ width: '50%', height: 38, fontSize: 13, borderRadius: 8 }}
-                              />
-                            </div>
-                            {(() => {
-                              const effAvail = getEffectiveLineAvailability(specGroups, gIdx, lIdx);
-                              const showCappedMessage = line.cappedMessage || (effAvail && (Number(line.fullBox || 0) > effAvail.availableBoxes || Number(line.looseQty || 0) > effAvail.availableLoose) ? `Only ${effAvail.availableBoxes} boxes + ${effAvail.availableLoose} available for ${effAvail.bottleName}` : null);
+                                <div className="d-flex gap-1 align-items-center">
+                                  <input
+                                    type="number"
+                                    className="form-control text-center"
+                                    placeholder="Full"
+                                    value={line.fullBox}
+                                    onChange={(e) =>
+                                      handleVariantLineChange(gIdx, lIdx, 'fullBox', e.target.value)
+                                    }
+                                    title="Full Boxes (e.g. 60)"
+                                    style={{ width: '50%', height: 38, fontSize: 13, borderRadius: 8 }}
+                                  />
+                                  <span className="small text-muted fw-bold">+</span>
+                                  <input
+                                    type="number"
+                                    className="form-control text-center"
+                                    placeholder="Loose"
+                                    value={line.looseQty}
+                                    onChange={(e) =>
+                                      handleVariantLineChange(gIdx, lIdx, 'looseQty', e.target.value)
+                                    }
+                                    title="Loose Pieces (e.g. 28)"
+                                    style={{ width: '50%', height: 38, fontSize: 13, borderRadius: 8 }}
+                                  />
+                                </div>
+                                {(() => {
+                                  const effAvail = getEffectiveLineAvailability(specGroups, gIdx, lIdx);
+                                  const showCappedMessage = line.cappedMessage || (effAvail && (Number(line.fullBox || 0) > effAvail.availableBoxes || Number(line.looseQty || 0) > effAvail.availableLoose) ? `Only ${effAvail.availableBoxes} boxes + ${effAvail.availableLoose} available for ${effAvail.bottleName}` : null);
 
-                              return (
-                                <>
-                                  {effAvail && (
-                                    <div className="small text-muted text-center" style={{ fontSize: 11 }}>
-                                      Available: {effAvail.availableBoxes} boxes + {effAvail.availableLoose} loose ({Number(effAvail.availablePieces).toLocaleString()} pcs)
-                                    </div>
-                                  )}
-                                  {showCappedMessage && (
-                                    <div className="badge bg-danger-subtle text-danger border border-danger text-wrap text-start mt-1 p-1 d-block" style={{ fontSize: 11, whiteSpace: 'normal' }}>
-                                      <i className="bi bi-exclamation-triangle-fill me-1" />
-                                      {showCappedMessage}
-                                    </div>
-                                  )}
-                                </>
-                              );
-                            })()}
+                                  return (
+                                    <>
+                                      {effAvail && (
+                                        <div className="small text-muted text-center" style={{ fontSize: 11 }}>
+                                          Available: {effAvail.availableBoxes} boxes + {effAvail.availableLoose} loose ({Number(effAvail.availablePieces).toLocaleString()} pcs)
+                                        </div>
+                                      )}
+                                      {showCappedMessage && (
+                                        <div className="badge bg-danger-subtle text-danger border border-danger text-wrap text-start mt-1 p-1 d-block" style={{ fontSize: 11, whiteSpace: 'normal' }}>
+                                          <i className="bi bi-exclamation-triangle-fill me-1" />
+                                          {showCappedMessage}
+                                        </div>
+                                      )}
+                                    </>
+                                  );
+                                })()}
                               </>
                             )}
                             {line.box && (

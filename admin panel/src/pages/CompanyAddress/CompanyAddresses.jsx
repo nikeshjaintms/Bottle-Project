@@ -1,4 +1,5 @@
 import React, { useState, useEffect, Fragment } from 'react';
+import Select from 'react-select';
 import { Link, useSearchParams } from 'react-router-dom';
 import { Can } from '../../context/AbilityContext';
 import { useDispatch, useSelector } from 'react-redux';
@@ -148,7 +149,8 @@ export default function CompanyAddresses() {
       <div className="dash-card">
         {/* Toolbar & Filters */}
         <div className="dash-card-header p-3 border-bottom bg-white">
-          <div className="row g-2 align-items-center">
+          <div className="d-flex flex-wrap flex-xl-nowrap align-items-center justify-content-between gap-2">
+            <div className="d-flex flex-wrap flex-xl-nowrap align-items-center gap-2">
             {/* Entries count */}
             <div className="col-auto d-flex align-items-center gap-2 text-muted small fw-500">
               <span>Show</span>
@@ -165,49 +167,63 @@ export default function CompanyAddresses() {
                 <option value="25">25</option>
                 <option value="50">50</option>
               </select>
-              <span>companies</span>
+              <span>entries</span>
             </div>
 
             {/* Filter by Company */}
-            <div className="col-md-3 col-sm-6">
-              <div style={{ minWidth: 180 }}>
-                <SearchableSelect
-                  options={companyOptions}
-                  value={selectedCompanyId}
-                  onChange={(val) => {
-                    setSelectedCompanyId(val);
-                    setSearchParams({ page: 1 });
-                  }}
-                  placeholder="All Companies"
-                  style={{ fontSize: 13, padding: '6px 12px' }}
-                />
-              </div>
+            <div style={{ minWidth: 150, maxWidth: 185 }}>
+              <Select
+                options={[{ value: '', label: 'All Companies' }, ...(companies || []).map((c) => ({ value: c._id, label: c.name }))]}
+                value={
+                  selectedCompanyId
+                    ? {
+                        value: selectedCompanyId,
+                        label: companies?.find((c) => c._id === selectedCompanyId)?.name || 'Unknown',
+                      }
+                    : { value: '', label: 'All Companies' }
+                }
+                onChange={(option) => {
+                  setSelectedCompanyId(option ? option.value : '');
+                  setSearchParams({ page: 1 });
+                }}
+                classNamePrefix="react-select"
+                menuPortalTarget={document.body}
+                menuPosition="fixed"
+                styles={{ menuPortal: (base) => ({ ...base, zIndex: 9999 }) }}
+              />
             </div>
 
             {/* Filter by Type */}
-            <div className="col-md-2 col-sm-6">
-              <select
-                className="form-select form-select-sm border-light-subtle bg-light shadow-none"
-                style={{ borderRadius: 10, fontSize: 13, height: 38 }}
-                value={selectedType}
-                onChange={(e) => {
-                  setSelectedType(e.target.value);
+            <div style={{ minWidth: 145, maxWidth: 175 }}>
+              <Select
+                options={[
+                  { value: '', label: 'All Address Types' },
+                  { value: 'Billing', label: 'Billing' },
+                  { value: 'Shipping', label: 'Shipping' },
+                  { value: 'Plant', label: 'Plant' },
+                  { value: 'Warehouse', label: 'Warehouse' },
+                  { value: 'Head Office', label: 'Head Office' },
+                  { value: 'Branch Office', label: 'Branch Office' },
+                  { value: 'Other', label: 'Other' },
+                ]}
+                value={
+                  selectedType
+                    ? { value: selectedType, label: selectedType }
+                    : { value: '', label: 'All Address Types' }
+                }
+                onChange={(option) => {
+                  setSelectedType(option ? option.value : '');
                   setSearchParams({ page: 1 });
                 }}
-              >
-                <option value="">All Address Types</option>
-                <option value="Billing">Billing</option>
-                <option value="Shipping">Shipping</option>
-                <option value="Plant">Plant</option>
-                <option value="Warehouse">Warehouse</option>
-                <option value="Head Office">Head Office</option>
-                <option value="Branch Office">Branch Office</option>
-                <option value="Other">Other</option>
-              </select>
+                classNamePrefix="react-select"
+                menuPortalTarget={document.body}
+                menuPosition="fixed"
+                styles={{ menuPortal: (base) => ({ ...base, zIndex: 9999 }) }}
+              />
             </div>
 
             {/* Expand / Collapse All Buttons */}
-            <div className="col-auto d-flex gap-2">
+            <div className="d-flex gap-1 flex-shrink-0">
               <button
                 type="button"
                 className="btn btn-sm btn-outline-secondary rounded-3 shadow-none px-2"
@@ -228,8 +244,10 @@ export default function CompanyAddresses() {
               </button>
             </div>
 
+            </div>
+
             {/* Search Input */}
-            <div className="col-md-3 ms-auto">
+            <div className="flex-shrink-0" style={{ width: 220 }}>
               <div className="search-input-wrapper position-relative">
                 <i
                   className="bi bi-search text-muted position-absolute top-50 start-0 translate-middle-y ms-3"

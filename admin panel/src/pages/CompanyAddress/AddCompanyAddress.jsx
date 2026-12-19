@@ -1,4 +1,6 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useMemo } from 'react';
+import Select from 'react-select';
+import indiaStatesCities from '../../data/india_states_cities.json';
 import { useNavigate, Link, useSearchParams } from 'react-router-dom';
 import { useDispatch, useSelector } from 'react-redux';
 import { createCompanyAddress } from '../../redux/slices/companyAddressSlice';
@@ -32,6 +34,19 @@ export default function AddCompanyAddress() {
   });
 
   const [errors, setErrors] = useState({});
+
+  const allStates = useMemo(() => indiaStatesCities?.[0]?.states || [], []);
+  const stateOptions = useMemo(
+    () => allStates.map((s) => ({ value: s.name, label: s.name })),
+    [allStates]
+  );
+  const cityOptions = useMemo(() => {
+    if (!formData.state) return [];
+    const matchedState = allStates.find(
+      (s) => s.name.toLowerCase() === formData.state.trim().toLowerCase()
+    );
+    return (matchedState?.cities || []).map((c) => ({ value: c.name, label: c.name }));
+  }, [allStates, formData.state]);
 
   useEffect(() => {
     dispatch(fetchCompanies({ pagination: 'false' }));
@@ -229,31 +244,55 @@ export default function AddCompanyAddress() {
                     />
                   </div>
 
-                  {/* City */}
-                  <div className="col-md-4">
-                    <label className="form-label fw-600 small text-uppercase text-muted">City</label>
-                    <input
-                      type="text"
-                      className="form-control custom-input-field"
-                      name="city"
-                      placeholder="e.g. Ahmedabad, Mumbai"
-                      value={formData.city}
-                      onChange={handleChange}
-                      style={{ borderRadius: 12 }}
-                    />
-                  </div>
-
                   {/* State */}
                   <div className="col-md-4">
                     <label className="form-label fw-600 small text-uppercase text-muted">State</label>
-                    <input
-                      type="text"
-                      className="form-control custom-input-field"
-                      name="state"
-                      placeholder="e.g. Gujarat, Maharashtra"
-                      value={formData.state}
-                      onChange={handleChange}
-                      style={{ borderRadius: 12 }}
+                    <Select
+                      options={stateOptions}
+                      value={formData.state ? { value: formData.state, label: formData.state } : null}
+                      onChange={(option) =>
+                        setFormData((prev) => ({
+                          ...prev,
+                          state: option ? option.value : '',
+                          city: '',
+                        }))
+                      }
+                      placeholder="Select State..."
+                      isClearable
+                      isSearchable
+                      styles={{
+                        control: (base) => ({
+                          ...base,
+                          borderRadius: 12,
+                          minHeight: 38,
+                        }),
+                      }}
+                    />
+                  </div>
+
+                  {/* City */}
+                  <div className="col-md-4">
+                    <label className="form-label fw-600 small text-uppercase text-muted">City</label>
+                    <Select
+                      options={cityOptions}
+                      value={formData.city ? { value: formData.city, label: formData.city } : null}
+                      onChange={(option) =>
+                        setFormData((prev) => ({
+                          ...prev,
+                          city: option ? option.value : '',
+                        }))
+                      }
+                      placeholder={formData.state ? 'Select City...' : 'Select State first'}
+                      isDisabled={!formData.state}
+                      isClearable
+                      isSearchable
+                      styles={{
+                        control: (base) => ({
+                          ...base,
+                          borderRadius: 12,
+                          minHeight: 38,
+                        }),
+                      }}
                     />
                   </div>
 

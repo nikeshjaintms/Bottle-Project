@@ -573,22 +573,6 @@ export default function EditLacquerPlan() {
         setReadyBoxesFooterTotals(response.data?.data?.readyBoxesTotals || {});
         setStockWarningPreviewError(false);
 
-        if (response.data?.data?.poolStocks) {
-          setOpeningStockMap(prev => {
-            const next = { ...prev };
-            for (const [pKey, pVal] of Object.entries(response.data.data.poolStocks)) {
-              if (next[pKey]) {
-                next[pKey] = {
-                  ...next[pKey],
-                  plainStock: pVal.plainStock,
-                  selectedPlainStock: pVal.plainStock,
-                  lines: pVal.lines
-                };
-              }
-            }
-            return next;
-          });
-        }
       } catch (error) {
         if (!controller.signal.aborted && requestId === stockWarningRequestId.current) {
           console.error('Failed to preview Lacquer Plan stock warnings:', error);
@@ -634,28 +618,39 @@ export default function EditLacquerPlan() {
           openingStock: Number.isFinite(Number(openStk)) ? Number(openStk) : base,
           baseStock: base,
           shownStock: base,
-          totalCoated: 0,
+          stockCoatedDelta: 0,
           plainBottleName: getCanonicalPlainBottleName(r.bottleName || r.plainBottle, bottlePerBoxes)
         };
       }
       const carried = parseFloat(r.carriedFromCoatedQty) || 0;
-      const rowCoated = Math.max(0, (parseFloat(r.coatedQty !== undefined && r.coatedQty !== '' ? r.coatedQty : r.coatingCompletedQty) || 0) - carried);
-      stats[pk].totalCoated += rowCoated;
+      const currentCoated = parseFloat(r.coatedQty !== undefined && r.coatedQty !== '' ? r.coatedQty : r.coatingCompletedQty) || 0;
+      const loadedCoated = Number(r._loadedCoatedQty);
+      const loadedPoolMatches = !r._loadedPoolKey || r._loadedPoolKey === pk;
+      const rowDelta = r._loadedCoatedQty !== undefined && loadedPoolMatches
+        ? currentCoated - (Number.isFinite(loadedCoated) ? loadedCoated : 0)
+        : Math.max(0, currentCoated - carried);
+      stats[pk].stockCoatedDelta += rowDelta;
     });
 
     Object.keys(stats).forEach(pk => {
       const pool = stats[pk];
       const poolData = openingStockMap[pk];
       if (poolData) {
-        const sampleRow = rows.find(r => getPoolKey(r.companyId, r.bottleName || r.plainBottle, bottlePerBoxes) === pk);
-        const activeLineKeys = getActiveLineKeys(pk, poolData, sampleRow, poolLinesMap, poolSourcesMap, companies);
+        const poolRows = rows.filter(r => getPoolKey(r.companyId, r.bottleName || r.plainBottle, bottlePerBoxes) === pk);
+        const sampleRow = poolRows[0];
+        const activeLineKeys = Array.from(new Set(poolRows.flatMap(row =>
+          getActiveLineKeys(pk, poolData, row, poolLinesMap, poolSourcesMap, companies)
+        )));
         let selectedStock;
         if (poolData.lines && poolData.lines.length > 0) {
           const checkedLines = poolData.lines.filter(l => activeLineKeys.includes(l.key));
           selectedStock = checkedLines.reduce((sum, l) => sum + getLineStockDisplay(l), 0);
         } else if (poolData.sources && poolData.sources.length > 0) {
-          const selectedSources = (poolSourcesMap?.[pk] || sampleRow?.stockSources || [sampleRow?.companyId])
+          const selectedSources = (poolSourcesMap?.[pk] || poolRows.flatMap(row =>
+            row.stockSources || [row.companyId]
+          ))
             .map(id => (id?._id || id)?.toString())
+            .filter((id, index, list) => Boolean(id) && list.indexOf(id) === index)
             .filter(id => (companies || []).some(c => (c._id || c)?.toString() === id));
           const checkedSources = poolData.sources.filter(s => selectedSources.includes((s.companyId?._id || s.companyId)?.toString()));
           selectedStock = checkedSources.length > 0
@@ -665,12 +660,12 @@ export default function EditLacquerPlan() {
           selectedStock = Number(poolData.selectedPlainStock ?? poolData.plainStock);
         }
         if (Number.isFinite(selectedStock)) {
-          pool.shownStock = selectedStock;
           pool.baseStock = selectedStock;
+          pool.shownStock = Math.max(0, selectedStock - pool.stockCoatedDelta);
         }
       } else {
         const base = Number.isFinite(Number(pool.baseStock)) ? Number(pool.baseStock) : (Number.isFinite(Number(pool.plainStock)) ? Number(pool.plainStock) : null);
-        pool.shownStock = base !== null ? base : (pool.plainStock ?? '-');
+        pool.shownStock = base !== null ? Math.max(0, base - pool.stockCoatedDelta) : (pool.plainStock ?? '-');
       }
     });
 
@@ -913,6 +908,12 @@ export default function EditLacquerPlan() {
               _changedFields: [],
               colour: plan.coatingShade || plan.colour || '',
               process: cleanProcess,
+              _loadedCoatedQty: getCoatedQty(plan),
+              _loadedPoolKey: getPoolKey(
+                plan.canonicalCompanyId || plan.companyId?._id || plan.companyId || '',
+                canonicalPlain,
+                bottlePerBoxes
+              ),
               plainStock: res.data.plainStock !== undefined ? res.data.plainStock : (plan.plainStock !== undefined ? plan.plainStock : 0),
               stockSources: Array.isArray(plan.stockSources) && plan.stockSources.length > 0 ? plan.stockSources.map(s => (s._id || s).toString()) : [plan.canonicalCompanyId || plan.companyId?._id || plan.companyId || ''],
               stockAllocation: Array.isArray(plan.stockAllocation) ? plan.stockAllocation : [],
@@ -1181,6 +1182,7 @@ export default function EditLacquerPlan() {
   const handleRowChange = async (index, field, value) => {
     const currentRowTarget = rows[index];
     if (!currentRowTarget) return;
+    if (field === 'coatedQty') setStockWarnings({});
     const markChanged = row => ({
       ...row,
       _changedFields: [...new Set([...(row._changedFields || []), field])]
@@ -3078,9 +3080,17 @@ export default function EditLacquerPlan() {
                                               ) : option.label}
                                               styles={{
                                                 menuPortal: base => ({ ...base, zIndex: 9999 }),
-                                                valueContainer: base => ({ ...base, flexWrap: 'nowrap' }),
-                                                multiValue: base => ({ ...base, minWidth: 0 }),
-                                                multiValueLabel: base => ({ ...base, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' })
+                                                control: base => ({ ...base, height: 'auto', minHeight: '38px' }),
+                                                valueContainer: base => ({ ...base, flexWrap: 'wrap', padding: '2px 4px' }),
+                                                multiValue: base => ({ ...base, maxWidth: '100%' }),
+                                                multiValueLabel: base => ({
+                                                  ...base,
+                                                  whiteSpace: 'normal',
+                                                  overflowWrap: 'anywhere',
+                                                  wordBreak: 'break-word',
+                                                  fontSize: '0.8rem',
+                                                  lineHeight: '1.2'
+                                                })
                                               }}
                                             />
                                           </div>
@@ -3185,6 +3195,10 @@ export default function EditLacquerPlan() {
                                                 : Number(poolData.selectedPlainStock ?? poolData.plainStock ?? currentShownStock) || 0;
                                             } else {
                                               cellStock = Number(poolData.selectedPlainStock ?? poolData.plainStock ?? currentShownStock) || 0;
+                                            }
+                                            const locallyCalculatedStock = Number(poolDerivedStats[pk]?.shownStock);
+                                            if (Number.isFinite(locallyCalculatedStock)) {
+                                              cellStock = locallyCalculatedStock;
                                             }
                                             return <input type="number" className={`form-control form-control-sm shadow-none text-center ${rowIsExceeding ? 'bg-warning text-dark fw-bold' : ''}`} value={cellStock} readOnly title={rowTooltip} />;
                                           })()}
@@ -3639,9 +3653,12 @@ export default function EditLacquerPlan() {
                                   if (preview && preview.plainStock !== undefined && preview.plainStock !== null) {
                                     cellStockVal = Number(preview.plainStock);
                                   }
-                                  const stockValue = (cellStockVal !== null && Number.isFinite(cellStockVal))
-                                    ? cellStockVal
-                                    : (poolDerivedStats[poolKey]?.shownStock ?? row.plainStock ?? 0);
+                                  const localStockValue = Number(poolDerivedStats[poolKey]?.shownStock);
+                                  const stockValue = Number.isFinite(localStockValue)
+                                    ? localStockValue
+                                    : ((cellStockVal !== null && Number.isFinite(cellStockVal))
+                                      ? cellStockVal
+                                      : (row.plainStock ?? 0));
                                   const numericStock = Number(stockValue);
                                   if (Number.isFinite(numericStock)) stockByBottle.set(poolKey, numericStock);
                                 });

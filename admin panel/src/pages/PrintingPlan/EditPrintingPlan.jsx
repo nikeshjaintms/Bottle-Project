@@ -1733,13 +1733,30 @@ export default function EditPrintingPlan() {
       return Promise.reject(new Error('Colored stock must be a non-negative whole number.'));
     }
 
-    const request = API.put(`/printing-plan/${item._id}/colored-stock`, { qty })
+    const savedStockAvailable = Math.max(
+      0,
+      qty - (Number(item.producedQty) || 0) - (Number(item.readyRejectionQty) || 0)
+    );
+    const request = API.put(`/printing-plan/${item._id}/colored-stock`, {
+      qty,
+      producedQty: Number(item.producedQty) || 0,
+      readyRejectionQty: Number(item.readyRejectionQty) || 0
+    })
       .then(() => {
         setBlock(currentBlock => ({
           ...currentBlock,
           items: currentBlock.items.map(currentItem => (
             String(currentItem._id) === itemId
-              ? { ...currentItem, coloredStockModified: false, coloredStockEdited: false }
+              ? {
+                ...currentItem,
+                importedStock: qty,
+                _loadedStockAvailable: savedStockAvailable,
+                _loadedProducedQty: Number(currentItem.producedQty) || 0,
+                _loadedReadyRejectionQty: Number(currentItem.readyRejectionQty) || 0,
+                coatedStockAvailable: savedStockAvailable,
+                coloredStockModified: false,
+                coloredStockEdited: false
+              }
               : currentItem
           ))
         }));
@@ -1933,16 +1950,16 @@ export default function EditPrintingPlan() {
       return Swal.fire('Error', splitError, 'error');
     }
 
-    if (payloadUpdates.length === 0 && payloadCreates.length === 0 && !hasColoredStockChanges) {
+    const originalIds = existingGroupPlans.map(p => p._id);
+    const currentIds = block.items.filter(item => item._id).map(item => item._id);
+    const toDelete = originalIds.filter(id => !currentIds.includes(id));
+
+    if (payloadUpdates.length === 0 && payloadCreates.length === 0 && !hasColoredStockChanges && toDelete.length === 0) {
       return Swal.fire('No Changes', 'There are no changes to save.', 'info');
     }
 
     try {
       // Delete records that were removed from the UI
-      const originalIds = existingGroupPlans.map(p => p._id);
-      const currentIds = block.items.filter(item => item._id).map(item => item._id);
-      const toDelete = originalIds.filter(id => !currentIds.includes(id));
-
       for (const delId of toDelete) {
         await dispatch(deletePrintingPlan(delId)).unwrap();
       }
@@ -2139,8 +2156,18 @@ export default function EditPrintingPlan() {
     if (!(item.coloredStockEdited && hasImportedStock)
       && item._loadedStockAvailable !== '' && item._loadedStockAvailable !== null
       && item._loadedStockAvailable !== undefined && Number.isFinite(loadedStock)) {
-      const readyDelta = (Number(item.producedQty) || 0) - (Number(item._loadedProducedQty) || 0);
-      const rejectionDelta = (Number(item.readyRejectionQty) || 0) - (Number(item._loadedReadyRejectionQty) || 0);
+      const stockRows = isPlain && item.sharedGroupId
+        ? block.items.filter(row => (
+          row.sharedGroupId === item.sharedGroupId &&
+          (row.coatingShade || '').trim().toUpperCase() === 'PLAIN'
+        ))
+        : [item];
+      const { readyDelta, rejectionDelta } = stockRows.reduce((deltas, row) => ({
+        readyDelta: deltas.readyDelta +
+          (Number(row.producedQty) || 0) - (Number(row._loadedProducedQty) || 0),
+        rejectionDelta: deltas.rejectionDelta +
+          (Number(row.readyRejectionQty) || 0) - (Number(row._loadedReadyRejectionQty) || 0)
+      }), { readyDelta: 0, rejectionDelta: 0 });
       return Math.max(0, loadedStock - readyDelta - rejectionDelta);
     }
 
@@ -2653,11 +2680,13 @@ export default function EditPrintingPlan() {
                                       ) : option.label}
                                       styles={{
                                         menuPortal: base => ({ ...base, zIndex: 9999 }),
+                                        control: base => ({ ...base, height: 'auto', minHeight: '38px' }),
                                         valueContainer: base => ({ ...base, flexWrap: 'wrap', padding: '2px 4px' }),
                                         multiValue: base => ({ ...base, maxWidth: '100%' }),
                                         multiValueLabel: base => ({
                                           ...base,
                                           whiteSpace: 'normal',
+                                          overflowWrap: 'anywhere',
                                           wordBreak: 'break-word',
                                           fontSize: '0.8rem',
                                           lineHeight: '1.2'

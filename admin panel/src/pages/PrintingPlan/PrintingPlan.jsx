@@ -4,6 +4,7 @@ import { Link, useParams, useNavigate, useSearchParams, useOutlet, useLocation }
 import { fetchPrintingPlans, deletePrintingPlan } from '../../redux/slices/printingPlanSlice';
 import { fetchCompanies } from '../../redux/slices/companySlice';
 import { fetchBrands } from '../../redux/slices/brandSlice';
+import { fetchBottlePerBoxes } from '../../redux/slices/bottlePerBoxSlice';
 import { useAbility } from '@casl/react';
 import { AbilityContext } from '../../context/AbilityContext';
 import API from '../../services/api';
@@ -129,6 +130,7 @@ export default function PrintingPlan() {
   const { plans, loading } = useSelector((state) => state.printingPlans);
   const { companies } = useSelector((state) => state.companies || { companies: [] });
   const { brands } = useSelector((state) => state.brands || { brands: [] });
+  const { items: bottlePerBoxes = [] } = useSelector((state) => state.bottlePerBox || { items: [] });
   const { labels, language, toggleLanguage } = usePrintingPlanLanguage();
 
   const getTodayStr = () => {
@@ -159,6 +161,7 @@ export default function PrintingPlan() {
   const [toDate, setToDate] = useState(savedState?.toDate || '');
   const [search, setSearch] = useState(savedState?.search || '');
   const [selectedCompanyId, setSelectedCompanyId] = useState(savedState?.selectedCompanyId || '');
+  const [selectedPlainBottle, setSelectedPlainBottle] = useState('');
   const [dateCompanies, setDateCompanies] = useState([]);
   const [dateCompaniesLoaded, setDateCompaniesLoaded] = useState(false);
 
@@ -185,6 +188,7 @@ export default function PrintingPlan() {
         if (err?.name === 'CanceledError' || err?.code === 'ERR_CANCELED') return;
         setDateCompanies([]);
         setSelectedCompanyId('');
+    setSelectedPlainBottle('');
       })
       .finally(() => {
         if (!controller.signal.aborted) {
@@ -205,7 +209,9 @@ export default function PrintingPlan() {
     fromDate,
     toDate,
     search,
-    selectedCompanyId
+    selectedCompanyId,
+    brandId: selectedBrandId,
+    plainBottle: selectedPlainBottle
   }, savedState);
 
   const hasLoadedOnceRef = useRef(Boolean(savedState && Array.isArray(savedState.items) && savedState.items.length > 0));
@@ -273,6 +279,7 @@ export default function PrintingPlan() {
   useEffect(() => {
     dispatch(fetchCompanies({ pagination: 'false' }));
     dispatch(fetchBrands({ pagination: 'false' }));
+    dispatch(fetchBottlePerBoxes({ pagination: 'false' }));
   }, [dispatch]);
 
   const isFirstMount = useRef(true);
@@ -399,6 +406,7 @@ export default function PrintingPlan() {
 
   const handleCompanyChange = (companyId) => {
     setSelectedCompanyId(companyId);
+    setSelectedPlainBottle('');
     if (companyId && selectedBrandId && companyId !== 'UNASSIGNED') {
       // Check if selected brand belongs to the newly selected company
       const brandObj = brands?.find(b => b._id === selectedBrandId);
@@ -412,6 +420,30 @@ export default function PrintingPlan() {
     }
   };
 
+  const plainBottleOptions = useMemo(() => {
+    const names = new Set();
+    (bottlePerBoxes || []).forEach((bottle) => {
+      const plainName = String(bottle.plainBottleName || '').trim();
+      if (plainName) names.add(plainName);
+    });
+    return [
+      { value: '', label: 'All Plain Bottles' },
+      ...Array.from(names).sort((a, b) => a.localeCompare(b)).map(name => ({ value: name, label: name }))
+    ];
+  }, [bottlePerBoxes]);
+
+  const brandOptions = useMemo(() => {
+    return [
+      { value: '', label: 'All Brands' },
+      ...(brands || []).map((brand) => ({ value: brand._id, label: brand.name }))
+    ];
+  }, [brands]);
+
+  const displayedItems = useMemo(() => {
+    if (!selectedPlainBottle) return infiniteScroll.items || [];
+    return (infiniteScroll.items || []).filter((plan) => (plan.plainBottle || plan.bottleName || '').trim() === selectedPlainBottle);
+  }, [infiniteScroll.items, selectedPlainBottle]);
+
   const handleReset = () => {
     clearSavedPrintingListState();
     const todayStr = getTodayStr();
@@ -421,6 +453,7 @@ export default function PrintingPlan() {
     setToDate('');
     setSearch('');
     setSelectedCompanyId('');
+    setSelectedPlainBottle('');
     setSelectedBrandId('');
   };
 
@@ -652,23 +685,59 @@ export default function PrintingPlan() {
     }
   };
 
+  const [exporting, setExporting] = useState(false);
+  const exportingRef = useRef(false);
+  const exportAbortRef = useRef(null);
+
+  useEffect(() => {
+    return () => {
+      if (exportAbortRef.current) {
+        exportAbortRef.current.abort();
+      }
+    };
+  }, []);
+
   const handleExport = async () => {
+    if (exportingRef.current) return;
+    exportingRef.current = true;
+    setExporting(true);
+    const controller = new AbortController();
+    exportAbortRef.current = controller;
     try {
-      if (infiniteScroll.items.length === 0) {
+      const params = {
+        date: (!fromDate && !toDate) ? selectedDate : '',
+        fromDate,
+        toDate,
+        search,
+        companyId: selectedCompanyId,
+        brandId: selectedBrandId,
+        pagination: 'false',
+        export: 'true'
+      };
+      const res = await API.get('/printing-plan', { params, signal: controller.signal });
+      const allPlans = res.data?.data || [];
+      if (allPlans.length === 0) {
         Swal.fire('No Data', 'There is no data to export for the selected filters.', 'info');
         return;
       }
       const { downloadPrintingPlanExcel } = await import('../../utils/printingPlanExport');
       await downloadPrintingPlanExcel({
-        plans: infiniteScroll.items,
+        plans: allPlans,
         date: (!fromDate && !toDate) ? selectedDate : '',
         fromDate,
         toDate,
         companies
       });
     } catch (err) {
+      if (err?.name === 'CanceledError' || err?.code === 'ERR_CANCELED') return;
       console.error(err);
       Swal.fire('Export Failed', err.message || 'An error occurred while generating the export.', 'error');
+    } finally {
+      if (exportAbortRef.current === controller) {
+        exportAbortRef.current = null;
+      }
+      exportingRef.current = false;
+      setExporting(false);
     }
   };
 
@@ -1316,8 +1385,12 @@ export default function PrintingPlan() {
               )}
             </button>
           )}
-          <button onClick={handleExport} className="btn btn-outline-primary shadow-sm px-4 py-2 rounded-3">
-            <i className="bi bi-file-earmark-excel-fill me-2" /> Export Excel
+          <button onClick={handleExport} disabled={exporting} className="btn btn-outline-primary shadow-sm px-4 py-2 rounded-3">
+            {exporting ? (
+              <><span className="spinner-border spinner-border-sm me-2" role="status" aria-hidden="true"></span> Exporting...</>
+            ) : (
+              <><i className="bi bi-file-earmark-excel-fill me-2" /> Export Excel</>
+            )}
           </button>
           <button onClick={() => setShowImportModal(true)} className="btn btn-outline-success shadow-sm px-4 py-2 rounded-3">
             <i className="bi bi-file-earmark-excel-fill me-2" /> {labels.importExcel}
@@ -1384,6 +1457,34 @@ export default function PrintingPlan() {
                 options={[{ value: '', label: 'All Companies' }, ...(companies || []).map(c => ({ value: c._id, label: c.name })), { value: 'UNASSIGNED', label: 'UNASSIGNED' }]}
                 value={selectedCompanyId ? (selectedCompanyId === 'UNASSIGNED' ? { value: 'UNASSIGNED', label: 'UNASSIGNED' } : { value: selectedCompanyId, label: companies?.find(c => c._id === selectedCompanyId)?.name || 'Unknown' }) : { value: '', label: 'All Companies' }}
                 onChange={(option) => handleCompanyChange(option.value)}
+                classNamePrefix="react-select"
+                menuPortalTarget={document.body}
+                menuPosition="fixed"
+                styles={{ menuPortal: base => ({ ...base, zIndex: 9999 }) }}
+              />
+            </div>
+
+            {/* Plain Bottle Filter */}
+            <div className="col-12 col-sm-6 col-md-4 col-lg-2">
+              <label className="small text-muted fw-bold mb-1 d-block">{labels.plainBottle || 'Plain Bottle'}</label>
+              <Select
+                options={plainBottleOptions}
+                value={plainBottleOptions.find(opt => opt.value === selectedPlainBottle) || { value: '', label: 'All Plain Bottles' }}
+                onChange={(option) => setSelectedPlainBottle(option?.value || '')}
+                classNamePrefix="react-select"
+                menuPortalTarget={document.body}
+                menuPosition="fixed"
+                styles={{ menuPortal: base => ({ ...base, zIndex: 9999 }) }}
+              />
+            </div>
+
+            {/* Brand Filter */}
+            <div className="col-12 col-sm-6 col-md-4 col-lg-2">
+              <label className="small text-muted fw-bold mb-1 d-block">Brand</label>
+              <Select
+                options={brandOptions}
+                value={selectedBrandId ? { value: selectedBrandId, label: brands?.find(b => b._id === selectedBrandId)?.name || 'Unknown' } : { value: '', label: 'All Brands' }}
+                onChange={(option) => setSelectedBrandId(option.value)}
                 classNamePrefix="react-select"
                 menuPortalTarget={document.body}
                 menuPosition="fixed"
@@ -1500,7 +1601,7 @@ export default function PrintingPlan() {
               }
             }}>
               <div className="zoomable-workspace" style={{ '--zoom-scale': zoom / 100 }}>
-                {renderGroupedTables(infiniteScroll.items, !!(fromDate || toDate))}
+                {renderGroupedTables(displayedItems, !!(fromDate || toDate))}
                 {/* Sentinel for infinite scroll - always rendered once list is loaded */}
                 <div ref={infiniteScroll.sentinelRef} style={{ height: '20px' }} />
               </div>

@@ -4,6 +4,17 @@ import { useFinancialYear, normalizeFY } from '../context/FinancialYearContext';
 
 export { normalizeFY };
 
+// Module-level cache & in-flight deduplication for /financial-years/:module
+const fyModuleCache = new Map(); // module -> { years, currentYear, ts }
+const fyInFlight = new Map();    // module -> Promise
+const FY_CACHE_TTL_MS = 15000;
+
+if (typeof window !== 'undefined') {
+  window.__invalidateFYCache = () => {
+    fyModuleCache.clear();
+  };
+}
+
 /**
  * Shared Financial Year Dropdown component for all modules.
  * Renders only years with entries, plus current year (calculated from server today),
@@ -23,21 +34,38 @@ export default function FinancialYearDropdown({
   const [currentYear, setCurrentYear] = useState('');
   const [loading, setLoading] = useState(false);
 
-  const fetchYears = useCallback(async () => {
+  const fetchYears = useCallback(async (force = false) => {
     if (!module) return;
+    const now = Date.now();
+    const cached = !force ? fyModuleCache.get(module) : null;
+    if (cached && now - cached.ts < FY_CACHE_TTL_MS) {
+      setYears(cached.years);
+      if (cached.currentYear) setCurrentYear(cached.currentYear);
+      return;
+    }
+
     try {
       setLoading(true);
-      let res;
-      try {
-        res = await API.get(`/financial-years/${module}`);
-      } catch (err) {
-        res = await API.get(`/${module}/financial-years`);
+      let reqPromise = !force ? fyInFlight.get(module) : null;
+      if (!reqPromise) {
+        reqPromise = (async () => {
+          try {
+            return await API.get(`/financial-years/${module}`);
+          } catch (err) {
+            return await API.get(`/${module}/financial-years`);
+          }
+        })().finally(() => {
+          fyInFlight.delete(module);
+        });
+        fyInFlight.set(module, reqPromise);
       }
+      const res = await reqPromise;
 
       if (res && res.data) {
         const fetchedYears = Array.isArray(res.data.years) ? res.data.years : [];
         const fetchedCurrent = res.data.currentYear || '';
 
+        fyModuleCache.set(module, { years: fetchedYears, currentYear: fetchedCurrent, ts: Date.now() });
         setYears(fetchedYears);
         if (fetchedCurrent) {
           setCurrentYear(fetchedCurrent);
