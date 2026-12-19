@@ -93,9 +93,11 @@ const getLacquerPrintingDayRange = value => {
   return { start, end };
 };
 
-const buildLacquerPrintingIdentity = async (plan, session = null) => {
-  if (!plan?.planDate || !plan?.companyId || !plan?.brandId || !plan?.bottleName) return null;
-  const { start } = getLacquerPrintingDayRange(plan.planDate);
+const buildLacquerPrintingIdentity = async (plan, session = null, { includeDate = true } = {}) => {
+  if ((includeDate && !plan?.planDate) || !plan?.companyId || !plan?.brandId || !plan?.bottleName) return null;
+  const dateIdentity = includeDate
+    ? getLacquerPrintingDayRange(plan.planDate).start.toISOString().slice(0, 10)
+    : null;
   const companyId = normalizeLacquerPrintingId(plan.companyId);
   const brandId = normalizeLacquerPrintingId(plan.brandId);
   const canonicalBottle = await resolveCanonicalPlainBottle(
@@ -148,7 +150,7 @@ const buildLacquerPrintingIdentity = async (plan, session = null) => {
   if (!canonicalBottle || !variantIdentity) return null;
 
   return [
-    start.toISOString().slice(0, 10),
+    ...(dateIdentity ? [dateIdentity] : []),
     companyId,
     brandId,
     normalizeLacquerPrintingText(canonicalBottle),

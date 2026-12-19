@@ -2,6 +2,7 @@ const mongoose = require("mongoose");
 const BottlePerBox = require("../models/BottlePerBox");
 const DeliveryChallan = require("../models/DeliveryChallan");
 const { getEffectivePrintingBpb } = require("./stockRecompute");
+const { splitManualQtyAcrossBottleLines, getPlanReadyQty } = require("./lacquerPlanCalculations");
 require("../models/Dispatch");
 
 const normalizeName = (val) => String(val || "").trim().toUpperCase().replace(/\s+/g, "").replace(/\s*\.\s*/g, "");
@@ -112,6 +113,15 @@ async function getActiveChallanItemsForPlans(planIds, excludeChallanId = null, a
 
   const byPlanAndBottle = new Map();
   const byPlan = new Map();
+  const byPlanUnassigned = new Map();
+  const addUnassignedEntry = (planId, entry) => {
+    const current = byPlanUnassigned.get(planId) || { pieces: 0, boxes: 0, loose: 0 };
+    byPlanUnassigned.set(planId, {
+      pieces: current.pieces + entry.total,
+      boxes: current.boxes + entry.boxes,
+      loose: current.loose + entry.loose,
+    });
+  };
 
   const duplicateDispatchKeys = new Set();
   for (const dc of challans) {
@@ -145,6 +155,7 @@ async function getActiveChallanItemsForPlans(planIds, excludeChallanId = null, a
           const blNameStr = normalizeName(bl.bottleName);
           if (blIdStr) addEntry(byPlanAndBottle, `${pIdStr}::id::${blIdStr}`, blParsed);
           if (blNameStr) addEntry(byPlanAndBottle, `${pIdStr}::name::${blNameStr}`, blParsed);
+          if (!blIdStr && !blNameStr) addUnassignedEntry(pIdStr, blParsed);
           addEntry(byPlan, pIdStr, blParsed);
         }
         continue;
@@ -160,6 +171,7 @@ async function getActiveChallanItemsForPlans(planIds, excludeChallanId = null, a
       if (bNameStr) {
         addEntry(byPlanAndBottle, `${pIdStr}::name::${bNameStr}`, parsed);
       }
+      if (!bIdStr && !bNameStr) addUnassignedEntry(pIdStr, parsed);
 
       addEntry(byPlan, pIdStr, parsed);
     }
@@ -194,17 +206,257 @@ async function getActiveChallanItemsForPlans(planIds, excludeChallanId = null, a
       const bNameStr = normalizeName(item.productName || item.bottleName);
       if (bIdStr) addEntry(byPlanAndBottle, `${pIdStr}::id::${bIdStr}`, parsed);
       if (bNameStr) addEntry(byPlanAndBottle, `${pIdStr}::name::${bNameStr}`, parsed);
+      if (!bIdStr && !bNameStr) addUnassignedEntry(pIdStr, parsed);
       addEntry(byPlan, pIdStr, parsed);
     }
   }
 
-  return { byPlanAndBottle, byPlan };
+  return { byPlanAndBottle, byPlan, byPlanUnassigned };
+}
+
+function hasManualSoldPendingFields(plan) {
+  return [
+    plan.manualSoldQty,
+    plan.manualPendingQty,
+    plan.manualBaseReadyQty,
+    plan.manualSource
+  ].some(value => value !== undefined && value !== null) ||
+    (Array.isArray(plan.manualBaseReadyBreakdown) && plan.manualBaseReadyBreakdown.length > 0);
+}
+
+function getStoredSoldPendingValue(value) {
+  if (value === undefined || value === null || value === "") return { valid: true, value: 0 };
+  const quantity = Number(value);
+  return {
+    valid: Number.isFinite(quantity) && Number.isInteger(quantity) && quantity >= 0,
+    value: quantity
+  };
+}
+
+async function classifyStoredSoldPendingPlans(plans, planType) {
+  const skipped = {
+    hasActiveChallans: 0,
+    hasManualFields: 0,
+    storedEmpty: 0,
+    deleted: 0,
+    invalidStoredValues: 0
+  };
+  const eligiblePlans = [];
+  const byPlanId = new Map();
+  const activePlans = plans.filter(plan => !plan.isDeleted);
+  const activeItems = await getActiveChallanItemsForPlans(activePlans.map(plan => plan._id));
+
+  for (const plan of plans) {
+    const id = plan._id.toString();
+    let reason = "eligible";
+    const storedSold = getStoredSoldPendingValue(plan.soldQty);
+    const storedPending = getStoredSoldPendingValue(plan.dispatchPendingQty);
+
+    if (plan.isDeleted) {
+      reason = "deleted";
+    } else if ((activeItems.byPlan.get(id)?.pieces || 0) > 0) {
+      reason = "hasActiveChallans";
+    } else if (hasManualSoldPendingFields(plan)) {
+      reason = "hasManualFields";
+    } else if (!storedSold.valid || !storedPending.valid) {
+      reason = "invalidStoredValues";
+    } else if (storedSold.value <= 0 && storedPending.value <= 0) {
+      reason = "storedEmpty";
+    }
+
+    if (reason !== "eligible") skipped[reason] += 1;
+    else eligiblePlans.push(plan);
+    byPlanId.set(id, {
+      reason,
+      storedSold,
+      storedPending,
+      activePieces: activeItems.byPlan.get(id)?.pieces || 0
+    });
+  }
+
+  return { eligiblePlans, skipped, byPlanId };
+}
+
+function getAutoAdoptionCandidateFilter(planIds = null) {
+  return {
+    ...(planIds ? { _id: { $in: planIds } } : {}),
+    isDeleted: { $ne: true },
+    $or: [{ soldQty: { $gt: 0 } }, { dispatchPendingQty: { $gt: 0 } }],
+    manualSoldQty: { $in: [null] },
+    manualPendingQty: { $in: [null] },
+    manualBaseReadyQty: { $in: [null] },
+    manualBaseReadyBreakdown: { $in: [null, []] },
+    manualSource: { $in: [null] }
+  };
+}
+
+function isStoredSoldPendingAutoAdoptionEnabled() {
+  return String(process.env.AUTO_ADOPT_STORED_SOLD_PENDING || "true").trim().toLowerCase() !== "false";
+}
+
+function createAutoAdoptionReadyLines(plan, breakdown, readyQty) {
+  let lines = (breakdown?.bottleBreakdown || []).map(line => ({
+    bottleId: line.bottleId || null,
+    bottleName: line.bottleName || plan.bottleName || "",
+    readyQty: Math.max(0, Number(line.qty) || 0)
+  }));
+  if (!lines.length) {
+    lines = [{
+      bottleId: plan.plainBottleId || plan.bottleId || null,
+      bottleName: plan.plainBottleName || plan.plainBottle || plan.bottleName || "",
+      readyQty: Math.max(0, Number(readyQty) || 0)
+    }];
+  }
+
+  const lineTotal = lines.reduce((sum, line) => sum + line.readyQty, 0);
+  if (lineTotal < readyQty) {
+    const shares = splitManualQtyAcrossBottleLines(readyQty - lineTotal, lines, plan);
+    lines.forEach((line, index) => {
+      line.readyQty += shares[index];
+    });
+  } else if (lineTotal > readyQty) {
+    let remaining = lineTotal - readyQty;
+    const removals = splitManualQtyAcrossBottleLines(remaining, lines, plan);
+    for (let index = 0; index < lines.length && remaining > 0; index += 1) {
+      const removed = Math.min(lines[index].readyQty, removals[index]);
+      lines[index].readyQty -= removed;
+      remaining -= removed;
+    }
+    for (let index = 0; index < lines.length && remaining > 0; index += 1) {
+      const removed = Math.min(lines[index].readyQty, remaining);
+      lines[index].readyQty -= removed;
+      remaining -= removed;
+    }
+    if (remaining > 0) {
+      throw new Error(`Plan ${plan._id || ""} bottle ready quantities do not reconcile.`);
+    }
+  }
+  return lines;
+}
+
+async function buildAutoAdoptionManualValues(plan, planType, sold, pending) {
+  const manualBaseReadyQty = getPlanReadyQty(plan, planType);
+  if (!Number.isFinite(manualBaseReadyQty) || manualBaseReadyQty < 0) {
+    throw new Error(`Plan ${plan._id || ""} has an invalid ready quantity.`);
+  }
+
+  const { computePlanBottleBreakdowns } = require("./stockRecompute");
+  const [computed] = await computePlanBottleBreakdowns([plan], {
+    quantitySelector: row => getPlanReadyQty(row, planType)
+  });
+  const readyLines = createAutoAdoptionReadyLines(plan, computed, manualBaseReadyQty);
+  const normalizeBottleName = value => String(value || "").trim().toUpperCase().replace(/\s+/g, "");
+  const manualBaseReadyBreakdown = readyLines.map(line => {
+    const lineId = (line.bottleId?._id || line.bottleId)?.toString();
+    const lineName = normalizeBottleName(line.bottleName);
+    const split = (plan.bottleSplits || []).find(candidate => {
+      const candidateId = (candidate.bottleId?._id || candidate.bottleId)?.toString();
+      const candidateName = normalizeBottleName(candidate.bottleName);
+      return (lineId && candidateId === lineId) || (lineName && candidateName === lineName);
+    });
+    return {
+      bottleId: line.bottleId,
+      bottleName: line.bottleName,
+      readyQty: line.readyQty,
+      splitQty: Number(split?.qty) || 0
+    };
+  });
+
+  return {
+    manualSoldQty: sold,
+    manualPendingQty: pending > 0 ? pending : null,
+    manualBaseReadyQty,
+    manualBaseReadyBreakdown,
+    manualSource: "auto-stored"
+  };
+}
+
+async function adoptStoredSoldPendingPlans(plans, planType) {
+  if (!isStoredSoldPendingAutoAdoptionEnabled()) {
+    return { adoptedCount: 0, adoptedPlans: [] };
+  }
+
+  const Model = mongoose.model(planType);
+  const planIds = Array.isArray(plans)
+    ? [...new Set(plans
+      .map(plan => (plan?._id || plan)?.toString())
+      .filter(id => id && mongoose.Types.ObjectId.isValid(id)))]
+      .map(id => new mongoose.Types.ObjectId(id))
+    : null;
+  if (Array.isArray(plans) && !planIds.length) {
+    return { adoptedCount: 0, adoptedPlans: [] };
+  }
+
+  const collection = mongoose.connection.db.collection(Model.collection.name);
+  const candidates = await collection
+    .find(getAutoAdoptionCandidateFilter(planIds))
+    .toArray();
+  const { eligiblePlans } = await classifyStoredSoldPendingPlans(candidates, planType);
+  const adoptedPlans = [];
+
+  for (const plan of eligiblePlans) {
+    const storedSold = getStoredSoldPendingValue(plan.soldQty);
+    const storedPending = getStoredSoldPendingValue(plan.dispatchPendingQty);
+    const manualValues = await buildAutoAdoptionManualValues(
+      plan,
+      planType,
+      storedSold.value,
+      storedPending.value
+    );
+    const result = await collection.updateOne(
+      {
+        _id: plan._id,
+        isDeleted: { $ne: true },
+        soldQty: plan.soldQty,
+        dispatchPendingQty: plan.dispatchPendingQty,
+        ...getAutoAdoptionCandidateFilter([plan._id])
+      },
+      { $set: manualValues }
+    );
+    const matchedCount = result.matchedCount !== undefined ? result.matchedCount : result.n;
+    if (matchedCount !== 1) continue;
+
+    adoptedPlans.push({ _id: plan._id, ...manualValues });
+    const inputPlan = Array.isArray(plans)
+      ? plans.find(candidate => (candidate?._id || candidate)?.toString() === plan._id.toString())
+      : null;
+    if (inputPlan && typeof inputPlan === "object" && inputPlan._id) {
+      Object.assign(inputPlan, manualValues);
+    }
+  }
+
+  return { adoptedCount: adoptedPlans.length, adoptedPlans };
+}
+
+async function adoptStoredSoldPendingForPlanItems(items) {
+  const planIds = [...new Set((items || [])
+    .map(item => item?.planId?._id || item?.planId)
+    .filter(id => id && mongoose.Types.ObjectId.isValid(id.toString()))
+    .map(id => id.toString()))]
+    .map(id => new mongoose.Types.ObjectId(id));
+  if (!planIds.length) return 0;
+
+  let adoptedCount = 0;
+  for (const planType of ["PrintingPlan", "LacquerPlan"]) {
+    const { adoptedCount: count } = await adoptStoredSoldPendingPlans(planIds, planType);
+    adoptedCount += count;
+  }
+  return adoptedCount;
+}
+
+async function autoAdoptStoredSoldPendingAtStartup() {
+  let adoptedCount = 0;
+  for (const planType of ["PrintingPlan", "LacquerPlan"]) {
+    const { adoptedCount: count } = await adoptStoredSoldPendingPlans(null, planType);
+    adoptedCount += count;
+  }
+  return adoptedCount;
 }
 
 /**
  * Get sold stats for a specific plan and bottle
  */
-function getSoldStats(soldMaps, planId, bottleId, bottleName) {
+function getSoldStats(soldMaps, planId, bottleId, bottleName, allowUnassigned = false) {
   const pIdStr = (planId?._id || planId)?.toString();
   if (!pIdStr) return { pieces: 0, boxes: 0, loose: 0 };
   const bIdStr = (bottleId?._id || bottleId)?.toString();
@@ -222,14 +474,14 @@ function getSoldStats(soldMaps, planId, bottleId, bottleName) {
       return soldMaps.byPlanAndBottle.get(keyName);
     }
   }
-  if (soldMaps.byPlan && soldMaps.byPlan.has(pIdStr)) {
-    return soldMaps.byPlan.get(pIdStr);
+  if (allowUnassigned && soldMaps.byPlanUnassigned?.has(pIdStr)) {
+    return soldMaps.byPlanUnassigned.get(pIdStr);
   }
   return { pieces: 0, boxes: 0, loose: 0 };
 }
 
-function getSoldPieces(soldMaps, planId, bottleId, bottleName) {
-  return getSoldStats(soldMaps, planId, bottleId, bottleName).pieces;
+function getSoldPieces(soldMaps, planId, bottleId, bottleName, allowUnassigned = false) {
+  return getSoldStats(soldMaps, planId, bottleId, bottleName, allowUnassigned).pieces;
 }
 
 /**
@@ -413,10 +665,11 @@ async function buildPairedPlanChainMap(plans, planType, chainIdsByPlan) {
  * - LacquerPlan: process C only (other processes get 0).
  * - PrintingPlan: all rows (plain and non-plain).
  */
-async function attachChallanSoldAndPending(plans, planType = "LacquerPlan", excludeChallanId = null, asOfDate = null) {
+async function attachChallanSoldAndPending(plans, planType = "LacquerPlan", excludeChallanId = null, asOfDate = null, options = {}) {
   if (!plans) return plans;
   const list = Array.isArray(plans) ? plans : [plans];
   if (!list.length) return plans;
+  const includeManual = options.includeManual !== false;
 
   const { allChainIds, chainIdsByPlan } = await buildImportedChainMap(list, planType);
   const { pairedChainIdsByPlan, allPairedChainIds } = await buildPairedPlanChainMap(list, planType, chainIdsByPlan);
@@ -491,7 +744,11 @@ async function attachChallanSoldAndPending(plans, planType = "LacquerPlan", excl
   for (const p of list) {
     const isLacquer = planType === "LacquerPlan";
     const proc = String(p.process || "").trim().toUpperCase();
-    const isEligible = isLacquer ? proc === "C" : true;
+    const manualFields = [p.manualSoldQty, p.manualPendingQty, p.manualBaseReadyQty];
+    const hasManualFields = manualFields.some(value => value !== undefined && value !== null);
+    const isEligible = isLacquer
+      ? proc === "C" || (includeManual && hasManualFields)
+      : true;
 
     if (!isEligible) {
       p.soldQty = 0;
@@ -500,6 +757,8 @@ async function attachChallanSoldAndPending(plans, planType = "LacquerPlan", excl
       p.pendingBreakdown = [];
       continue;
     }
+
+    const useManualValues = includeManual && hasManualFields;
 
     // Determine bottles & ready pieces
     let bottles = [];
@@ -552,9 +811,11 @@ async function attachChallanSoldAndPending(plans, planType = "LacquerPlan", excl
     }
     // Case 3: single bottle
     else {
-      let readyPieces = isLacquer
-        ? Number(p.coatedQty !== undefined && p.coatedQty !== null ? p.coatedQty : p.coatingCompletedQty) || 0
-        : Number(p.producedQty !== undefined && p.producedQty !== null ? p.producedQty : p.printedQty) || 0;
+      let readyPieces = useManualValues
+        ? getPlanReadyQty(p, planType)
+        : isLacquer
+          ? Number(p.coatedQty !== undefined && p.coatedQty !== null ? p.coatedQty : p.coatingCompletedQty) || 0
+          : Number(p.producedQty !== undefined && p.producedQty !== null ? p.producedQty : p.printedQty) || 0;
       
       const bName = p.plainBottleName || p.plainBottle || p.bottleName || "";
       const bId = p.plainBottleId || p.bottleId || null;
@@ -577,30 +838,222 @@ async function attachChallanSoldAndPending(plans, planType = "LacquerPlan", excl
       ];
     }
 
+    if (
+      useManualValues &&
+      planType === "LacquerPlan" &&
+      Array.isArray(p.manualBaseReadyBreakdown) &&
+      p.manualBaseReadyBreakdown.length > 0 &&
+      Array.isArray(p.bottleSplits) &&
+      p.bottleSplits.length > 0
+    ) {
+      const matchesBottle = (left, right) => {
+        const leftId = (left.bottleId?._id || left.bottleId)?.toString();
+        const rightId = (right.bottleId?._id || right.bottleId)?.toString();
+        if (leftId && rightId && leftId === rightId) return true;
+        return Boolean(left.bottleName && right.bottleName &&
+          normalizeName(left.bottleName) === normalizeName(right.bottleName));
+      };
+      const splitLines = p.bottleSplits;
+      const currentReadyQty = getPlanReadyQty(p, planType);
+      const currentSplitTotal = splitLines.reduce((sum, line) => sum + (Number(line.qty) || 0), 0);
+      const hasSplitQtySnapshot = p.manualBaseReadyBreakdown.every(
+        line => line.splitQty !== undefined && line.splitQty !== null
+      );
+      const legacySplitsStoreFullReadyQty = !hasSplitQtySnapshot &&
+        currentSplitTotal === currentReadyQty;
+      const adjustedLines = p.manualBaseReadyBreakdown.map(baseline => {
+        const split = splitLines.find(line => matchesBottle(line, baseline));
+        const bottleId = split?.bottleId || baseline.bottleId || null;
+        const bottleName = split?.bottleName || baseline.bottleName || p.bottleName || "";
+        const bottlePerBox = getBpb(bottleId, bottleName, split?.bottlePerBox || p.boxQty, p, useRowBpb);
+        const baselineSplitQty = hasSplitQtySnapshot
+          ? Number(baseline.splitQty) || 0
+          : legacySplitsStoreFullReadyQty
+            ? Number(baseline.readyQty) || 0
+            : 0;
+        const readyPieces = Math.max(
+          0,
+          (Number(baseline.readyQty) || 0) +
+            (Number(split?.qty) || 0) -
+            baselineSplitQty
+        );
+        return {
+          bottleId,
+          bottleName,
+          bottlePerBox,
+          readyPieces,
+          readyBoxes: bottlePerBox > 0 ? Math.floor(readyPieces / bottlePerBox) : 0,
+          readyLoose: bottlePerBox > 0 ? readyPieces % bottlePerBox : readyPieces
+        };
+      });
+      splitLines.forEach(split => {
+        if (p.manualBaseReadyBreakdown.some(baseline => matchesBottle(split, baseline))) return;
+        const bottleId = split.bottleId || null;
+        const bottleName = split.bottleName || p.bottleName || "";
+        const bottlePerBox = getBpb(bottleId, bottleName, split.bottlePerBox || p.boxQty, p, useRowBpb);
+        const readyPieces = Math.max(0, Number(split.qty) || 0);
+        adjustedLines.push({
+          bottleId,
+          bottleName,
+          bottlePerBox,
+          readyPieces,
+          readyBoxes: bottlePerBox > 0 ? Math.floor(readyPieces / bottlePerBox) : 0,
+          readyLoose: bottlePerBox > 0 ? readyPieces % bottlePerBox : readyPieces
+        });
+      });
+
+      let difference = currentReadyQty - adjustedLines.reduce((sum, line) => sum + line.readyPieces, 0);
+      const primaryIndex = adjustedLines.findIndex(line =>
+        matchesBottle(line, {
+          bottleId: p.plainBottleId || p.bottleId,
+          bottleName: p.plainBottleName || p.plainBottle || p.bottleName
+        })
+      );
+      const adjustmentIndex = primaryIndex >= 0 ? primaryIndex : 0;
+      if (difference >= 0 && adjustedLines[adjustmentIndex]) {
+        adjustedLines[adjustmentIndex].readyPieces += difference;
+      } else {
+        for (const index of [adjustmentIndex, ...adjustedLines.map((_, i) => i).filter(i => i !== adjustmentIndex)]) {
+          if (difference >= 0) break;
+          const removed = Math.min(adjustedLines[index].readyPieces, -difference);
+          adjustedLines[index].readyPieces -= removed;
+          difference += removed;
+        }
+      }
+      adjustedLines.forEach(line => {
+        line.readyBoxes = line.bottlePerBox > 0 ? Math.floor(line.readyPieces / line.bottlePerBox) : 0;
+        line.readyLoose = line.bottlePerBox > 0 ? line.readyPieces % line.bottlePerBox : line.readyPieces;
+      });
+      bottles = adjustedLines;
+    }
+
+    let manualSoldByBottle = bottles.map(() => 0);
+    let manualPendingByBottle = bottles.map(() => 0);
+    let manualBaseReadyByBottle = bottles.map(() => 0);
+
+    if (useManualValues) {
+      if (
+        p.manualSoldQty === undefined ||
+        p.manualSoldQty === null ||
+        !Number.isFinite(Number(p.manualSoldQty)) ||
+        (p.manualPendingQty !== undefined && p.manualPendingQty !== null &&
+          !Number.isFinite(Number(p.manualPendingQty))) ||
+        p.manualBaseReadyQty === undefined ||
+        p.manualBaseReadyQty === null ||
+        !Number.isFinite(Number(p.manualBaseReadyQty))
+      ) {
+        throw new TypeError(`Plan ${p._id || ""} has incomplete manual sold/pending values.`);
+      }
+
+      const currentLines = bottles.map(b => ({
+        bottleId: b.bottleId,
+        bottleName: b.bottleName,
+        readyQty: Math.max(0, Number(b.readyPieces) || 0)
+      }));
+      const snapshot = Array.isArray(p.manualBaseReadyBreakdown)
+        ? p.manualBaseReadyBreakdown
+          .filter(line => Number.isFinite(Number(line.readyQty)) && Number(line.readyQty) >= 0)
+          .map(line => ({
+            bottleId: line.bottleId?._id || line.bottleId || null,
+            bottleName: line.bottleName || "",
+            readyQty: Number(line.readyQty),
+            splitQty: Number(line.splitQty) || 0
+          }))
+        : [];
+      const allocationLines = snapshot.length ? snapshot : currentLines;
+      const soldShares = splitManualQtyAcrossBottleLines(Number(p.manualSoldQty), allocationLines, p);
+      const pendingShares = p.manualPendingQty === undefined || p.manualPendingQty === null
+        ? allocationLines.map(() => 0)
+        : splitManualQtyAcrossBottleLines(Number(p.manualPendingQty), allocationLines, p);
+      const baselineShares = snapshot.length
+        ? snapshot.map(line => line.readyQty)
+        : splitManualQtyAcrossBottleLines(Number(p.manualBaseReadyQty), currentLines, p);
+
+      const getBottleIndex = (line, lines) => {
+        const lineId = (line.bottleId?._id || line.bottleId)?.toString();
+        let index = lines.findIndex(candidate => {
+          const candidateId = (candidate.bottleId?._id || candidate.bottleId)?.toString();
+          return lineId && candidateId === lineId;
+        });
+        if (index < 0 && line.bottleName) {
+          index = lines.findIndex(candidate => normalizeName(candidate.bottleName) === normalizeName(line.bottleName));
+        }
+        return index;
+      };
+      const primaryBottleIndex = getBottleIndex({
+        bottleId: p.plainBottleId || p.bottleId,
+        bottleName: p.plainBottleName || p.plainBottle || p.bottleName
+      }, currentLines);
+      const fallbackBottleIndex = primaryBottleIndex >= 0 ? primaryBottleIndex : 0;
+
+      allocationLines.forEach((line, index) => {
+        const bottleIndex = getBottleIndex(line, currentLines);
+        const targetIndex = bottleIndex >= 0 ? bottleIndex : fallbackBottleIndex;
+        manualSoldByBottle[targetIndex] += Number(soldShares[index]) || 0;
+        manualPendingByBottle[targetIndex] += Number(pendingShares[index]) || 0;
+        if (snapshot.length && bottleIndex >= 0) {
+          manualBaseReadyByBottle[targetIndex] += Number(baselineShares[index]) || 0;
+        }
+      });
+
+      if (!snapshot.length) {
+        manualBaseReadyByBottle = baselineShares;
+      } else {
+        const baselineTotal = manualBaseReadyByBottle.reduce((sum, qty) => sum + qty, 0);
+        manualBaseReadyByBottle[fallbackBottleIndex] += Number(p.manualBaseReadyQty) - baselineTotal;
+      }
+    }
+
+    const primaryBottleId = (p.plainBottleId?._id || p.plainBottleId || p.bottleId?._id || p.bottleId)?.toString();
+    const primaryBottleName = p.plainBottleName || p.plainBottle || p.bottleName;
+    let unassignedPrimaryBottleIndex = bottles.findIndex(b => {
+      const bottleId = (b.bottleId?._id || b.bottleId)?.toString();
+      return primaryBottleId && bottleId === primaryBottleId;
+    });
+    if (unassignedPrimaryBottleIndex < 0 && primaryBottleName) {
+      unassignedPrimaryBottleIndex = bottles.findIndex(
+        b => normalizeName(b.bottleName) === normalizeName(primaryBottleName)
+      );
+    }
+    if (unassignedPrimaryBottleIndex < 0) unassignedPrimaryBottleIndex = 0;
+
     let totalSoldPieces = 0;
     let totalPendingPieces = 0;
     const soldBreakdown = [];
     const pendingBreakdown = [];
 
     for (const b of bottles) {
+      const bottleIndex = bottles.indexOf(b);
       const chainIds = chainIdsByPlan.get(p._id?.toString()) || [p._id?.toString()].filter(Boolean);
       const pairedChainIds = pairedChainIdsByPlan.get(p._id?.toString()) || [];
       const bpbMaster = b.bottlePerBox > 0 ? b.bottlePerBox : 0;
       const getChainSoldPieces = (ids) => ids.reduce((total, cid) => {
-        const soldData = getSoldStats(soldMaps, cid, b.bottleId, b.bottleName);
+        const soldData = getSoldStats(
+          soldMaps,
+          cid,
+          b.bottleId,
+          b.bottleName,
+          bottleIndex === unassignedPrimaryBottleIndex
+        );
         const unit = bpbMaster > 0 ? bpbMaster : 1;
         return total + (soldData.pieces > 0 ? soldData.pieces : (soldData.boxes * unit + soldData.loose));
       }, 0);
       const directSoldPieces = getChainSoldPieces(chainIds);
       const pairedSoldPieces = getChainSoldPieces(pairedChainIds);
-      const soldPieces = planType === "LacquerPlan"
+      const challanSoldPieces = planType === "LacquerPlan"
         ? (pairedSoldPieces > 0 ? pairedSoldPieces : directSoldPieces)
         : (directSoldPieces > 0 ? directSoldPieces : pairedSoldPieces);
+      const soldPieces = challanSoldPieces + (useManualValues ? manualSoldByBottle[bottles.indexOf(b)] : 0);
 
       const soldBoxes = bpbMaster > 0 ? Math.floor(soldPieces / bpbMaster) : 0;
       const soldLoose = bpbMaster > 0 ? (soldPieces % bpbMaster) : soldPieces;
 
-      const pendingPieces = Math.max(0, b.readyPieces - soldPieces);
+      const pendingPieces = useManualValues
+        ? p.manualPendingQty === undefined || p.manualPendingQty === null
+          ? Math.max(0, b.readyPieces - (manualSoldByBottle[bottleIndex] + challanSoldPieces))
+          : Math.max(0, manualPendingByBottle[bottleIndex] +
+            (b.readyPieces - manualBaseReadyByBottle[bottleIndex]) - challanSoldPieces)
+        : Math.max(0, b.readyPieces - challanSoldPieces);
       const pendingBoxes = bpbMaster > 0 ? Math.floor(pendingPieces / bpbMaster) : 0;
       const pendingLoose = bpbMaster > 0 ? (pendingPieces % bpbMaster) : pendingPieces;
 
@@ -629,7 +1082,13 @@ async function attachChallanSoldAndPending(plans, planType = "LacquerPlan", excl
     p.availablePieces = totalPendingPieces;
     p.availableBreakdown = pendingBreakdown;
 
-    if (totalSoldPieces > 0) {
+    if (useManualValues) {
+      p.soldQty = totalSoldPieces;
+      p.dispatchPendingQty = totalPendingPieces;
+      p.dispatchBalance = totalPendingPieces;
+      p.soldBreakdown = soldBreakdown;
+      p.pendingBreakdown = pendingBreakdown;
+    } else if (totalSoldPieces > 0) {
       p.soldQty = totalSoldPieces;
       p.dispatchPendingQty = totalPendingPieces;
       p.dispatchBalance = totalPendingPieces;
@@ -649,7 +1108,7 @@ async function attachChallanSoldAndPending(plans, planType = "LacquerPlan", excl
 
 /**
  * Get ready plan rows for a company to populate the Delivery Challan item picker.
- * LacquerPlan: process C only.
+ * LacquerPlan: process C, plus rows with manual or stored Sold/Pending values.
  * PrintingPlan: all rows (plain and non-plain).
  */
 async function getReadyPlanRowsForCompany(companyId, excludeChallanId = null) {
@@ -663,7 +1122,14 @@ async function getReadyPlanRowsForCompany(companyId, excludeChallanId = null) {
     LacquerPlan.find({
       companyId: cid,
       isDeleted: { $ne: true },
-      process: "C",
+      $or: [
+        { process: "C" },
+        { manualSoldQty: { $exists: true } },
+        { manualPendingQty: { $exists: true } },
+        { manualBaseReadyQty: { $exists: true } },
+        { soldQty: { $gt: 0 } },
+        { dispatchPendingQty: { $gt: 0 } }
+      ],
     })
       .populate("brandId", "name")
       .populate("variantId", "variantName")
@@ -684,6 +1150,8 @@ async function getReadyPlanRowsForCompany(companyId, excludeChallanId = null) {
   const lacquerRows = allLacquerRows.filter((p) => !lacquerImportedIds.has(p._id.toString()));
   const printingRows = allPrintingRows.filter((p) => !printingImportedIds.has(p._id.toString()));
 
+  await adoptStoredSoldPendingPlans(lacquerRows, "LacquerPlan");
+  await adoptStoredSoldPendingPlans(printingRows, "PrintingPlan");
   await attachChallanSoldAndPending(lacquerRows, "LacquerPlan", excludeChallanId);
   await attachChallanSoldAndPending(printingRows, "PrintingPlan", excludeChallanId);
 
@@ -788,7 +1256,11 @@ async function validateChallanPlanLines(items, excludeChallanId = null) {
       return `Linked plan row ${pIdStr} was not found or is deleted.`;
     }
 
-    if (plan._type === "LacquerPlan" && String(plan.process || "").trim().toUpperCase() !== "C") {
+    if (
+      plan._type === "LacquerPlan" &&
+      String(plan.process || "").trim().toUpperCase() !== "C" &&
+      !hasManualSoldPendingFields(plan)
+    ) {
       return `Delivery Challans can only dispatch finished goods from Lacquer Plan process C rows.`;
     }
 
@@ -882,8 +1354,8 @@ async function checkPlanQuantityNotBelowSold(planId, planType, proposedBottleQua
 
   // proposedBottleQuantities: array of { bottleId, bottleName, qty } or single total
   if (Array.isArray(proposedBottleQuantities)) {
-    for (const b of proposedBottleQuantities) {
-      const bSold = getSoldPieces(soldMaps, planId, b.bottleId, b.bottleName);
+    for (const [index, b] of proposedBottleQuantities.entries()) {
+      const bSold = getSoldPieces(soldMaps, planId, b.bottleId, b.bottleName, index === 0);
       if (bSold > 0 && Number(b.qty) < bSold) {
         return `Cannot reduce ${planType === "LacquerPlan" ? "coated" : "printed"} quantity below already sold quantity (${bSold} pcs sold for ${b.bottleName})`;
       }
@@ -1640,7 +2112,7 @@ async function updatePlanSoldAndPending(planIds, planType = "PrintingPlan", upda
   const plans = await PlanModel.find({ _id: { $in: validIds }, isDeleted: { $ne: true } }).lean();
 
   // Compute sold and pending for each plan
-  await attachChallanSoldAndPending(plans, planType);
+  await attachChallanSoldAndPending(plans, planType, null, null, { includeManual: false });
 
   // Persist the values back to database
   for (const plan of plans) {
@@ -1692,6 +2164,11 @@ async function updatePlanSoldAndPending(planIds, planType = "PrintingPlan", upda
 
 module.exports = {
   getActiveChallanItemsForPlans,
+  hasManualSoldPendingFields,
+  classifyStoredSoldPendingPlans,
+  adoptStoredSoldPendingPlans,
+  adoptStoredSoldPendingForPlanItems,
+  autoAdoptStoredSoldPendingAtStartup,
   getSoldStats,
   getSoldPieces,
   attachChallanSoldAndPending,

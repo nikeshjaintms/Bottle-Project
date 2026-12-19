@@ -1,0 +1,34 @@
+{
+  "id": "FEAT-002",
+  "type": "test",
+  "description": "Reproduce the bug on real data in a cloned test database using real browser with Playwright. For each row type (A, B, C), set manual stock M=10000 in Edit page, then enter printed qty 1000, rejected 100, subtract 500 via popups. Verify stock does NOT go down on list view, Edit page, or popup available field. Capture database state and screenshots before/after each step. Identify which row type(s) fail and confirm the adjustment is stored but not applied during popup entry.",
+  "status": "pending",
+  "steps": [
+    "Start Backend on free port with DATABASE_URL pointing to cloned test database (clone from shayona-production, name it shayona-test). Verify connection and that test data exists.",
+    "Launch admin panel at http://localhost:3000 (or current dev port). Login with test user (admin role, ObjectId 6a157db97b06f31e23fd0eb1 or create equivalent in clone).",
+    "Find or create one test row of type A (non-PLAIN shade with no existing stockAdjustmentQty). Open Edit page. Enter stockAdjustmentQty = 10000. Save. Take screenshot of Edit page showing coatedStockAvailable=10000. Verify backend stored stockAdjustmentQty=10000 by checking printed response.",
+    "On list view, click popup (Add Ready Printed) for the row. Note initial available = 10000. Take screenshot. Add printed qty = 1000. Save. Close popup. Take screenshot of list showing stock (should be 9000, may be wrong). Open popup again: check available field (should show 9000). Take screenshot. Query database: check producedQty increased to 1000.",
+    "In Edit page for same row, reload. Check displayed stock (should be 9000, may be wrong). Take screenshot.",
+    "In popup, add rejected qty = 100. Save. Close. Take screenshots of list (expect 8900), popup available after reopen (expect 8900), Edit page after reload (expect 8900).",
+    "In popup, enter negative qty = -500 (subtract). Save. Close. Take screenshots of list (expect 9400), popup available (expect 9400), Edit page (expect 9400).",
+    "Repeat steps 3-7 for one row of type B (with importedStock, no stockAdjustmentQty) and one of type C (neither). Document if behavior differs.",
+    "Query database: for each row, print (1) stockAdjustmentQty, (2) importedStock, (3) producedQty, (4) qtyEntries.length, (5) lacquerCoatingCompletedQty before and after all entries. Confirm values changed.",
+    "Identify which row type(s) fail to reflect stock correctly. Write one-sentence root cause hypothesis.",
+    "Provide real example: company name, bottle name, variant (printing), coatingShade, M value entered, actual result in popup after entry. Confirm the adjustment M=10000 was stored but stock display did not go down."
+  ],
+  "acceptance_criteria": [
+    "Screenshots before/after each of 7 steps for each row type showing list, Edit, and popup available",
+    "Database output: stockAdjustmentQty, importedStock, producedQty values before/after for each row",
+    "Clear identification: type A fails / type B fails / type C fails (or combinations)",
+    "One concrete real example: 'Company X, Bottle Y variant Z shade TR.RED: set M=10000, added 1000 printed, available showed 10000 not 9000'",
+    "Root cause: one sentence describing what function did NOT apply the adjustment"
+  ],
+  "verification": [
+    "Run headless Playwright with real browser (Chromium → chrome → msedge) on cloned database",
+    "Take and print screenshot paths from $env:TEMP for all steps",
+    "Verify network tab shows no 500 errors; popup save returns success",
+    "Confirm backend stores stockAdjustmentQty correctly (read database) but frontend display is wrong"
+  ],
+  "blocked_reason": null,
+  "findings": ""
+}

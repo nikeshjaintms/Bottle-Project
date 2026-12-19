@@ -1,0 +1,22 @@
+{
+  "project_type": "Node.js/Express backend + React admin panel; MongoDB database",
+  "language": "JavaScript (Backend), JSX (Frontend)",
+  "build_system": "npm scripts; Backend in /Backend, admin panel in /admin panel",
+  "test_framework": "Vitest available; test files at Backend/src/controllers/*.test.js; real browser testing via Playwright",
+  "build_command": "npm run build (admin panel); Backend has no build, runs directly with node",
+  "test_command": "npm run test or npx vitest for unit tests; real UI testing requires Playwright + headless browser",
+  "verification_instructions": "Trace: read-only code review and line number mapping. Reproduce: manual browser test with real data on cloned database. Fix: code changes to backend only. Test: 9 real browser test cases via Playwright with screenshots.",
+  "snapshot_or_generated_files": null,
+  "environment_constraints": "MongoDB: use shayona-production at mongodb://localhost:27017 as read-only source; clone to fresh DB for testing. Backend: start on free port (never 5000) with shell variables passed. PowerShell 5.1: no && operator, no head/grep/native commands; use Get-Content, Where-Object, etc. No git commands allowed. Scripts must run from $env:TEMP only. Never print MONGO_URI or Backend/.env.",
+  "contribution_requirements": "Copy files to $env:TEMP\\backup-popup-stock\\ with same folder structure before editing. No other logic to touch: keep stockCoatedQty snapshot, delta rule, re-link rules, additive order qty, sold/pending, delete behaviour. Mark anything not run as NOT TESTED.",
+  "key_patterns": "Stock calculation split: (1) lacquer-driven base from getLivePrintingStock, (2) manual adjustment via getPrintingStockAdjustmentQty, (3) printed/rejected deduction via producedQty and qtyEntries. Functions getPrintingStockWithAdjustment and calculateCoatedStock are the key helpers. Field stockAdjustmentQty is null when no manual adjustment; importedStock is legacy for Excel rows.",
+  "relevant_files": [
+    "Backend/src/controllers/printingPlan.controller.js (main logic)",
+    "Backend/src/utils/printingPlanStockDisplay.js (display helpers)",
+    "Backend/src/models/PrintingPlan.js (schema)",
+    "admin panel/src/components/PrintingQuantityModals.jsx (popup UI)",
+    "admin panel/src/pages/PrintingPlan/EditPrintingPlan.jsx (edit page)",
+    "Backend/scripts/convertManualStockToAdjustment.js (legacy conversion)"
+  ],
+  "directory_structure": "Backend/src/: controllers (endpoints), models (schema), utils (helpers), routes, scripts. admin panel/src/: components, pages (PrintingPlan/), utils, redux/slices. Database: MongoDB collections PrintingPlan, LacquerPlan, Company, Brand, BottlePerBox, SummaryStockEntry."
+}

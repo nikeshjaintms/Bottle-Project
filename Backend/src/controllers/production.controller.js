@@ -207,19 +207,68 @@ const getAllProduction = async (req, res) => {
     }
 
     // ================= DATABASE QUERY =================
+    if (companyId && !filter.brandId) {
+      const Brand = require("../models/Brand");
+      const companyBrands = await Brand.find({ companyId }).select("_id").lean();
+      filter.brandId = { $in: companyBrands.map((b) => b._id) };
+    }
 
-    let productions =
-      await Production.find(filter)
+    const hasInMemoryFilter = Boolean(search && search.trim() !== "");
 
+    // Fast path: DB-level pagination + .lean() when no in-memory search filter is active
+    if (pagination !== "false" && !hasInMemoryFilter) {
+      const [total, paginatedProductions, availableFYs] = await Promise.all([
+        Production.countDocuments(filter),
+        Production.find(filter)
+          .sort({ createdAt: -1, _id: -1 })
+          .skip(skip)
+          .limit(parsedLimit)
+          .populate("variantId")
+          .populate({ path: "brandId", populate: { path: "companyId" } })
+          .populate({
+            path: "bottleSpecId",
+            populate: ["brandId", "printingTypeId", "printingColorId"],
+          })
+          .lean(),
+        getAvailableFinancialYears("productions"),
+      ]);
+
+      return res.json({
+        success: true,
+        data: paginatedProductions,
+        page: parsedPage,
+        totalPages: Math.ceil(total / parsedLimit),
+        total,
+        financialYear: activeFY,
+        availableFinancialYears: availableFYs,
+      });
+    }
+
+    const isExport = req.query.export === "true";
+
+    let query = Production.find(filter);
+    if (isExport) {
+      query = query
+        .select("date totalPrinted bottlePerBox totalBoxes remainingBottles brandId bottleSpecId variantId")
+        .populate("variantId", "variantName productName coatingShade detectedTextColor")
+        .populate({
+          path: "brandId",
+          select: "name companyId",
+          populate: {
+            path: "companyId",
+            select: "name",
+          },
+        })
+        .populate("bottleSpecId", "bottleName");
+    } else {
+      query = query
         .populate("variantId")
-
         .populate({
           path: "brandId",
           populate: {
             path: "companyId",
           },
         })
-
         .populate({
           path: "bottleSpecId",
           populate: [
@@ -227,9 +276,12 @@ const getAllProduction = async (req, res) => {
             "printingTypeId",
             "printingColorId",
           ],
-        })
-        .sort({ createdAt: -1 })
-        ;
+        });
+    }
+
+    let productions = await query
+      .sort({ createdAt: -1, _id: -1 })
+      .lean();
 
     // ================= COMPANY FILTER =================
 

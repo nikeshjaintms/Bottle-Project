@@ -44,6 +44,10 @@ function normalizeName(str) {
  *   - primaryBottle: BottlePerBox doc or null
  *   - connectionName: string
  */
+const { getMasterVersion } = require("./erpCache");
+const _connInfoCache = new Map();
+let _connInfoCacheVersion = -1;
+
 async function getConnectedBottleInfo(companyId, bottleRef, session = null) {
   if (!bottleRef || bottleRef === "all") {
     return {
@@ -58,6 +62,26 @@ async function getConnectedBottleInfo(companyId, bottleRef, session = null) {
       connectionName: ""
     };
   }
+
+  if (!session && (typeof bottleRef === "string" || typeof bottleRef === "number" || mongoose.isValidObjectId(bottleRef))) {
+    const ver = getMasterVersion();
+    if (_connInfoCacheVersion !== ver) {
+      _connInfoCache.clear();
+      _connInfoCacheVersion = ver;
+    }
+    const cacheKey = `${companyId ? String(companyId) : ""}|${String(bottleRef).trim()}`;
+    const cached = _connInfoCache.get(cacheKey);
+    if (cached !== undefined) return cached;
+    const res = await _getConnectedBottleInfoUncached(companyId, bottleRef, null);
+    if (_connInfoCache.size < 2000) {
+      _connInfoCache.set(cacheKey, res);
+    }
+    return res;
+  }
+  return _getConnectedBottleInfoUncached(companyId, bottleRef, session);
+}
+
+async function _getConnectedBottleInfoUncached(companyId, bottleRef, session = null) {
 
   // 1. Check if bottleRef is already a connection ID (e.g. conn_<id> or BottleConnection._id)
   let directConnId = null;

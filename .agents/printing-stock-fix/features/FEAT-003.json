@@ -1,0 +1,28 @@
+{
+  "id": "FEAT-003",
+  "type": "fix",
+  "description": "Fix the addPrintingQtyEntry function to apply stockAdjustmentQty when validating popup quantity entries and when computing available stock in the response. The bug is that when checking if the user's printed qty fits within available stock (line ~1680), the function calls calculateCoatedStock WITHOUT wrapping the result with getPrintingStockWithAdjustment. Same for rejection qty validation. After entry save, the response must include the adjusted available stock.",
+  "status": "pending",
+  "steps": [
+    "Backup Backend/src/controllers/printingPlan.controller.js to $env:TEMP\\backup-popup-stock\\src\\controllers\\",
+    "In printingPlan.controller.js at line ~1680 (in addPrintingQtyEntry, non-multiline path), find: `const availableWithoutPlan = await calculateCoatedStock(plan, plan._id);` Wrap this calculation with getPrintingStockWithAdjustment: change to `const coatedRes = await calculateCoatedStock(plan, plan._id); const adjustedRes = getPrintingStockWithAdjustment(plan, { lines: coatedRes.lines || [], available: coatedRes }); const availableWithoutPlan = Number(adjustedRes.selectedAvailable) || 0;` (or similar pattern that applies the adjustment)",
+    "Find the rejection qty validation immediately after (line ~1690) which checks if rejection exceeds available. This must use the adjusted available from step 2, not the raw calculateCoatedStock result.",
+    "In the response serialization (after save, before sending back to client), verify that serializePrintingPlan includes the adjusted coatedStockAvailable. If the response shows raw stock without adjustment, add getPrintingStockWithAdjustment call before serialization.",
+    "Run npm run build (or build command for admin panel) to ensure no syntax errors. Run Backend unit tests if they exist: npm run test Backend/src/controllers/printingPlan.controller.test.js or equivalent.",
+    "Verify no other functions in addPrintingQtyEntry need the adjustment applied (e.g., plain PLAIN shade should NOT be affected; only colored non-PLAIN rows)."
+  ],
+  "acceptance_criteria": [
+    "Line 1680 area: calculateCoatedStock result wrapped with getPrintingStockWithAdjustment before validation",
+    "Rejection qty validation uses adjusted available, not raw calculated",
+    "Response body includes adjusted coatedStockAvailable reflecting the manual adjustment",
+    "No syntax errors; npm run build succeeds",
+    "Colored (non-PLAIN) rows with stockAdjustmentQty now properly limit entry validation to available = live stock + adjustment - printed - rejected"
+  ],
+  "verification": [
+    "npm run build succeeds with no errors",
+    "If unit tests exist: npm run test printingPlan.controller.test.js passes",
+    "Code review: grep -n 'getPrintingStockWithAdjustment' printingPlan.controller.js shows the fix location"
+  ],
+  "blocked_reason": null,
+  "findings": ""
+}

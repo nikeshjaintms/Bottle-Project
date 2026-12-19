@@ -7,8 +7,12 @@ exports.login = async (req, res) => {
 
     const { email, password } = req.body;
 
+    if (!email || !password || typeof email !== "string" || typeof password !== "string") {
+      return res.status(400).json({ message: "Email and password are required" });
+    }
+
     const user = await User.findOne({
-      email: email.toLowerCase()
+      email: email.trim().toLowerCase()
     }).populate({
       path: "role",
       populate: {
@@ -17,13 +21,13 @@ exports.login = async (req, res) => {
     });
 
     if (!user) {
-      return res.status(400).json({ message: "User not found" });
+      return res.status(401).json({ message: "Invalid email or password" });
     }
 
     const isMatch = await bcrypt.compare(password, user.password);
 
     if (!isMatch) {
-      return res.status(400).json({ message: "Wrong password" });
+      return res.status(401).json({ message: "Invalid email or password" });
     }
 
     if (user.status === "inactive") {

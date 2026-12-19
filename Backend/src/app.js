@@ -119,7 +119,12 @@ app.use((req, res, next) => {
           p.startsWith('/api/bottle-group') ||
           p.startsWith('/api/variant') ||
           p.startsWith('/api/shayona-use') ||
-          p.startsWith('/api/summary-stock-entry')
+          p.startsWith('/api/summary-stock-entry') ||
+          p.startsWith('/api/bottle-spec') ||
+          p.startsWith('/api/formula') ||
+          p.startsWith('/api/sg-label') ||
+          p.startsWith('/api/stock-entry') ||
+          p.startsWith('/api/raw-material')
         ) {
           invalidateStockCache();
         }
@@ -179,6 +184,7 @@ app.use("/api/summary", require("./routes/summary.routes"));
 app.use("/api/shayona-use", require("./routes/shayonaUse.routes"));
 app.use("/api/summary-stock-entry", require("./routes/summaryStockEntry.routes"));
 app.use("/api/financial-years", require("./routes/financialYear.routes"));
+app.use("/api/dashboard", require("./routes/dashboard.routes"));
 
 // Added testing routes for the browser
 app.get("/", (req, res) => {

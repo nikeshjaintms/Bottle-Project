@@ -1,4 +1,7 @@
 const BottleSpec = require("../models/Bottlespecs");
+const BottlePerBox = require("../models/BottlePerBox");
+const LacquerPlan = require("../models/LacquerPlan");
+const PrintingPlan = require("../models/PrintingPlan");
 const Variant = require("../models/Variant");
 const Brand = require("../models/Brand");
 const Company = require("../models/Company");
@@ -317,6 +320,9 @@ exports.getSpecs = async (req, res) => {
 // UPDATE
 exports.updateSpec = async (req, res) => {
   try {
+    const existingSpec = await BottleSpec.findById(req.params.id).lean();
+    const oldBottleName = existingSpec?.bottleName ? existingSpec.bottleName.trim() : "";
+
     const body = { ...req.body };
     if (typeof body.status === 'string') {
       body.status = body.status === 'active';
@@ -335,6 +341,42 @@ exports.updateSpec = async (req, res) => {
       .populate("companyId")
       .populate("printingTypeId")
       .populate("printingColorId");
+
+    const newBottleName = spec?.bottleName ? spec.bottleName.trim() : "";
+    if (oldBottleName && newBottleName && oldBottleName !== newBottleName) {
+      const escapedOld = oldBottleName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const oldNameRegex = new RegExp(`^${escapedOld}$`, "i");
+
+      // 1. Sync BottlePerBox
+      await BottlePerBox.updateMany(
+        { bottleName: oldNameRegex },
+        { $set: { bottleName: newBottleName } }
+      );
+      const bpbWithArray = await BottlePerBox.find({ bottleNames: oldNameRegex });
+      for (const bpb of bpbWithArray) {
+        bpb.bottleNames = (bpb.bottleNames || []).map(n =>
+          oldNameRegex.test(String(n || "").trim()) ? newBottleName : n
+        );
+        await bpb.save();
+      }
+
+      // 2. Sync LacquerPlan
+      await LacquerPlan.updateMany(
+        { $or: [{ bottleId: spec._id }, { bottleName: oldNameRegex }] },
+        { $set: { bottleName: newBottleName } }
+      );
+      await LacquerPlan.updateMany(
+        { plainBottle: oldNameRegex },
+        { $set: { plainBottle: newBottleName } }
+      );
+
+      // 3. Sync PrintingPlan
+      await PrintingPlan.updateMany(
+        { $or: [{ bottleId: spec._id }, { bottleName: oldNameRegex }] },
+        { $set: { bottleName: newBottleName } }
+      );
+    }
+
     invalidateMasterCache("summary_bottle_master_v1");
     res.json(spec);
   } catch (err) {

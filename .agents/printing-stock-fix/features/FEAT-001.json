@@ -1,0 +1,27 @@
+{
+  "id": "FEAT-001",
+  "type": "test",
+  "description": "Investigate and document the printing stock calculation bug. Read all functions that compute or display colored stock (stockAdjustmentQty, importedStock, producedQty, qtyEntries). Identify which functions apply the manual adjustment and which do not. Map field dependencies and find row types in production database (type A with stockAdjustmentQty, type B with legacy importedStock, type C with neither). Print code locations with line numbers and function names. No code changes.",
+  "status": "pending",
+  "steps": [
+    "Read Backend/src/controllers/printingPlan.controller.js: identify all functions that compute printing colored stock: getLivePrintingStock (line 2925), calculateCoatedStockLines (line 2109), calculateCoatedStock (line 2760), getPrintingStockWithAdjustment (line 2842), getPrintingStockAdjustmentQty (line 2834), serializePrintingPlan (search for 'export', find serializer), getPlans (line 3800), addPrintingQtyEntry (line 1204), updateColoredStock (line 7217). Print line numbers and document which of these apply stockAdjustmentQty adjustment.",
+    "Read Backend/src/utils/printingPlanStockDisplay.js and Backend/src/models/PrintingPlan.js: document schema fields (stockAdjustmentQty, importedStock, plainBottleStock, lacquerCoatingCompletedQty, producedQty, qtyEntries, rejected). Note which are used for adjustment calculation.",
+    "Read admin panel/src/components/PrintingQuantityModals.jsx (all): identify where available stock is displayed (readyStockAvailable variable) and how it is obtained from the response object.",
+    "Read admin panel/src/pages/PrintingPlan/EditPrintingPlan.jsx: find saveColoredStock function (line 1726) and updateColoredStockDraft. Document what is sent to backend API PUT /printing-plan/:id/colored-stock.",
+    "Query production database (read-only clone): run queries to find actual printing plan rows of each type: (a) with stockAdjustmentQty !== null, (b) with importedStock !== null and stockAdjustmentQty === null, (c) with neither. Print one example row _id for each type found, with bottleName, coatingShade, companyId, stockAdjustmentQty, importedStock, producedQty, coatingShade values.",
+    "Create detailed trace table: columns=[Function Name, File, Line, Applies stockAdjustmentQty?, Fields Read (lacquer/importedStock/producedQty/rejected), Used in Popup Validation?]. Rows=[getLivePrintingStock, calculateCoatedStockLines, calculateCoatedStock, getPrintingStockWithAdjustment, getPrintingStockAdjustmentQty, getPlans, addPrintingQtyEntry, updateColoredStock, serializePrintingPlan]. Mark functions that DON'T apply adjustment with ✗.",
+    "Print the trace table to output. Identify the gap: which function in the addPrintingQtyEntry flow skips applying the adjustment."
+  ],
+  "acceptance_criteria": [
+    "Trace table shows all 9 functions with line numbers and which apply stockAdjustmentQty",
+    "One example row of each type (a, b, c) printed with _id and field values",
+    "Line numbers point to exact code locations (functions, loops, variable assignments)",
+    "Gap clearly identified: specifically which validation in addPrintingQtyEntry does NOT use getPrintingStockWithAdjustment"
+  ],
+  "verification": [
+    "No build/test needed; output trace table with 9 functions and type examples",
+    "Review function names, line numbers, and field dependencies against actual codebase"
+  ],
+  "blocked_reason": null,
+  "findings": ""
+}

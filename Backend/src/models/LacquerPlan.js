@@ -81,6 +81,34 @@ const lacquerPlanSchema = new mongoose.Schema({
     type: Number,
     default: 0
   },
+  manualSoldQty: {
+    type: Number
+  },
+  manualPendingQty: {
+    type: Number
+  },
+  manualBaseReadyQty: {
+    type: Number
+  },
+  manualBaseReadyBreakdown: [{
+    bottleId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "BottlePerBox",
+      default: null
+    },
+    bottleName: {
+      type: String,
+      trim: true
+    },
+    readyQty: {
+      type: Number,
+      default: 0
+    },
+    splitQty: {
+      type: Number,
+      default: 0
+    }
+  }],
   boxQty: {
     type: Number
   },

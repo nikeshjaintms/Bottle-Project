@@ -942,8 +942,37 @@ async function getBottlePerBoxIndex() {
 /**
  * Resolves a BottlePerBox document from an ID, name, or object.
  */
+const { getMasterVersion } = require("./erpCache");
+const _bpbDocCache = new Map();
+let _bpbDocCacheVersion = -1;
+
 async function resolveBottlePerBoxDoc(bottleIdOrName, session = null) {
   if (!bottleIdOrName) return null;
+  if (typeof bottleIdOrName === 'object' && bottleIdOrName._id) {
+    if (bottleIdOrName.bottleName || bottleIdOrName.plainBottleName) {
+      return bottleIdOrName;
+    }
+  }
+  if (!session && (typeof bottleIdOrName === 'string' || typeof bottleIdOrName === 'number' || mongoose.isValidObjectId(bottleIdOrName))) {
+    const ver = getMasterVersion();
+    if (_bpbDocCacheVersion !== ver) {
+      _bpbDocCache.clear();
+      _bpbDocCacheVersion = ver;
+    }
+    const cacheKey = String(bottleIdOrName).trim().toLowerCase();
+    if (_bpbDocCache.has(cacheKey)) {
+      return _bpbDocCache.get(cacheKey);
+    }
+    const res = await _resolveBottlePerBoxDocUncached(bottleIdOrName, null);
+    if (_bpbDocCache.size < 2000) {
+      _bpbDocCache.set(cacheKey, res);
+    }
+    return res;
+  }
+  return _resolveBottlePerBoxDocUncached(bottleIdOrName, session);
+}
+
+async function _resolveBottlePerBoxDocUncached(bottleIdOrName, session = null) {
   if (typeof bottleIdOrName === 'string' && bottleIdOrName.startsWith('conn_')) {
     const { getConnectedBottleInfo } = require("./connectedBottlesHelper");
     const info = await getConnectedBottleInfo(null, bottleIdOrName, session);

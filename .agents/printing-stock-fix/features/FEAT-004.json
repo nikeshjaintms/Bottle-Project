@@ -1,0 +1,40 @@
+{
+  "id": "FEAT-004",
+  "type": "test",
+  "description": "Test all 9 test cases on the fixed code using real browser with Playwright. Verify that after the fix, stock correctly decreases/increases with printed/rejected/subtracted quantities across all three views (list, Edit, popup). Test row types A, B, C, plus lacquer additions and boundary conditions. Verify no regressions on existing rows. Take screenshots and database snapshots for all test cases.",
+  "status": "pending",
+  "steps": [
+    "Start Backend and admin panel pointing to cloned test database on fresh instance.",
+    "T1 - Type A row: Set M=10000, add 1000 printed (expect 9000 on all views), add 100 rejected (expect 8900), subtract 500 (expect 9400). Screenshot each state. Verify database: producedQty=1500, readyRejectionQty=100.",
+    "T2 - Type B row (legacy importedStock): If conversion script exists, run Backend/scripts/convertManualStockToAdjustment.js on this row to convert importedStock to stockAdjustmentQty. Then repeat T1 steps. Document before/after behavior.",
+    "T3 - Type C row (no manual adjustment, pure lacquer): Add printed qty; stock should decrease normally. Confirm no regression.",
+    "T4 - After T1 step 3 above, add printed qty to lacquer connection (if any). Open lacquer popup or use related row. Add lacquer qty +1000. Verify printed stock on T1 row increases by 1000 on top (goes from 9400 to 10400). Screenshot.",
+    "T5 - In popup for type A row (after T1), try to enter printed qty = available + 1 (should be 9400+1=9401 after T1 step 3). Expect error: 'exceeds available stock'. Confirm popup shows max allowed and prevents overshooting. Screenshot error.",
+    "T6 - After T1 all steps complete, reload the Edit page (F5). Verify all numbers persist (M=10000, displayed=9400, produced=1500, rejected=100). Restart Backend. Reload again. Verify numbers unchanged. Screenshot both reloads.",
+    "T7 - Find a sibling variant row (same bottle, same shade, different variant printing). Verify its stock was NOT affected by T1 edits. Take screenshot of list showing both T1 and T7 rows; T7 stock should be independent.",
+    "T8 - Query database for 10 random existing printing plan rows (non-PLAIN). For each: before FEAT-003 fix deployed, record (bottleName, coatingShade, stockAdjustmentQty, coatedStockAvailable as displayed, producedQty). After fix deployed, re-query: record same fields. Compare: expect 0 differences if rows had no stockAdjustmentQty set. If some rows have adjustment, verify they now show correct available. Print difference count (expect 0 for unchanged rows).",
+    "T9 - Monitor network tab during all tests. Confirm no HTTP 400 or 500 errors. All POST /printing-plan/:id/add-ready-qty and PUT /printing-plan/:id/colored-stock requests return status 200. Screenshot network tab if any error appears.",
+    "Create test results table: columns=[Test, Status (PASS/FAIL), Notes]. Rows=T1-T9. Mark any NOT TESTED."
+  ],
+  "acceptance_criteria": [
+    "T1: stock 9000 → 8900 → 9400 on all three views (list, Edit, popup)",
+    "T2: type B row conversion and re-test matches T1 behavior",
+    "T3: type C row unaffected; regression test passed",
+    "T4: lacquer addition correctly adds on top of adjustment",
+    "T5: popup rejects overage and shows error",
+    "T6: reload and restart preserve numbers",
+    "T7: sibling row unaffected",
+    "T8: 10 existing rows show 0 unintended changes; adjusted rows show correct available",
+    "T9: no HTTP errors",
+    "All screenshots and database snapshots saved"
+  ],
+  "verification": [
+    "Run headless Playwright with real browser for each of T1-T9",
+    "Take and print screenshot paths from $env:TEMP for each test state",
+    "Query database before and after each test; print results",
+    "Network tab monitoring via Playwright CDP or browser DevTools capture",
+    "Final summary: 9/9 tests PASS or specific failures documented with NOT TESTED marks"
+  ],
+  "blocked_reason": null,
+  "findings": ""
+}

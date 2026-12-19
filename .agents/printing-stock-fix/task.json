@@ -1,0 +1,7 @@
+{
+  "task_id": "printing-stock-fix",
+  "task_description": "Fix printing stock calculation: when stockAdjustmentQty is set via Edit page, popup quantity entries must reduce stock correctly. Stock = live lacquer + manual adjustment - printed - rejected, never below 0.",
+  "status": "pending",
+  "feature_order": ["FEAT-001", "FEAT-002", "FEAT-003", "FEAT-004"],
+  "blocked_reason": null
+}

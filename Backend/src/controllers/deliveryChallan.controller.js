@@ -17,6 +17,7 @@ const {
   getAvailableQuantityForChallanLine,
   linkChallanItemsToPlans,
   updatePlanSoldAndPending,
+  adoptStoredSoldPendingForPlanItems,
 } = require("../utils/planChallanSync");
 
 const challanMutexLocks = new Map();
@@ -403,6 +404,7 @@ exports.createChallan = async (req, res) => {
 
       let itemsToProcess = items;
       try {
+        await adoptStoredSoldPendingForPlanItems(items);
         const linkRes = await linkChallanItemsToPlans(items, targetCompanyId, null, challanDate);
         itemsToProcess = linkRes.items;
         items = linkRes.items;
@@ -431,6 +433,18 @@ exports.createChallan = async (req, res) => {
       (comp && comp.name && comp.name.toLowerCase().includes("sherno"));
 
     const finalChallanType = isMcnoreChallan ? "mcnore" : (isShernoChallan ? "sherno" : (challanType || "shayona"));
+    const effectivePoMode = poMode || (isMcnoreChallan ? "with_po" : "without_po");
+    if (isMcnoreChallan && effectivePoMode === "with_po") {
+      const missingMaterialCode = (itemsToProcess || []).findIndex(
+        (item) => !String(item.materialCode || "").trim()
+      );
+      if (missingMaterialCode >= 0) {
+        return res.status(400).json({
+          success: false,
+          message: `Material Code is required for Mcnore item ${missingMaterialCode + 1}.`,
+        });
+      }
+    }
 
     // Check duplicate challanNo for this challanType
     const existing = await DeliveryChallan.findOne({
@@ -538,7 +552,7 @@ exports.createChallan = async (req, res) => {
 
     const challan = new DeliveryChallan({
       challanType: finalChallanType,
-      poMode: poMode || (isMcnoreChallan ? "with_po" : "without_po"),
+      poMode: effectivePoMode,
       taxInvoiceNo: taxInvoiceNo || "",
       taxInvoiceDate: taxInvoiceDate || "",
       poNo: poNo || "",
@@ -796,6 +810,7 @@ exports.updateChallan = async (req, res) => {
       const submittedItems = body.items || currentChallan.items;
       let itemsToProcess = submittedItems;
       try {
+        await adoptStoredSoldPendingForPlanItems(submittedItems);
         const linkRes = await linkChallanItemsToPlans(
           submittedItems,
           targetCompanyId,
@@ -1089,6 +1104,7 @@ exports.deleteChallan = async (req, res) => {
       return res.status(404).json({ success: false, message: "Delivery Challan not found" });
     }
 
+    await adoptStoredSoldPendingForPlanItems(challan.items || []);
     const deleted = await DeliveryChallan.findByIdAndUpdate(
       req.params.id,
       { isDeleted: true },

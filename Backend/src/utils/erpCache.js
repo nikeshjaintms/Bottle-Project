@@ -13,6 +13,10 @@ const masterCache = new Map(); // key -> { value, expiresAt, version }
 const stockCache = new Map();  // key -> { value, expiresAt, version }
 const inFlight = new Map();    // key -> Promise
 
+function getMasterVersion() {
+  return masterVersion;
+}
+
 function getStockVersion() {
   return stockVersion;
 }
@@ -98,6 +102,7 @@ async function getOrLoadStock(key, loader, ttlMs = STOCK_TTL_MS) {
 }
 
 module.exports = {
+  getMasterVersion,
   getStockVersion,
   invalidateStockCache,
   invalidateMasterCache,

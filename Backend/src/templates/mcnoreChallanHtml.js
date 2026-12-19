@@ -262,10 +262,29 @@ function formatMaterialCode(code) {
   return `MATERIAL CODE -${clean}`;
 }
 
+function formatBottleLinesValue(item, field) {
+  if (!Array.isArray(item.bottleLines) || item.bottleLines.length <= 1) return '';
+  return item.bottleLines.map((bl) => {
+    if (field === 'box') {
+      const boxes = Number(bl.boxes) || 0;
+      const loose = Number(bl.loose) || 0;
+      return loose > 0 ? `${boxes} + (1*${loose})` : String(boxes);
+    }
+    if (field === 'unit') return String(bl.bottlePerBox || '');
+    if (field === 'total') {
+      const total = bl.total !== undefined
+        ? Number(bl.total)
+        : ((Number(bl.boxes) || 0) * (Number(bl.bottlePerBox) || 0) + (Number(bl.loose) || 0));
+      return total ? total.toLocaleString('en-IN') : '';
+    }
+    return '';
+  }).join('<br>');
+}
+
 function generateMcnoreChallanHtml(challan) {
   const c = challan || {};
-  const isWithPo = c.poMode === 'with_po';
   const items = c.items || [];
+  const isWithPo = c.poMode === 'with_po' || !!c.poNo || items.some((it) => !!String(it.materialCode || '').trim());
   const pages = paginateMcnoreItems(items);
   const totalPages = pages.length;
 
@@ -296,12 +315,12 @@ function generateMcnoreChallanHtml(challan) {
           <tr class="item-row item-mat-row">
             <td class="col-sr fw-bold" style="border-bottom: none; vertical-align: top; padding-top: 5px;">${sr1}</td>
             <td class="col-desc fw-bold" style="border-bottom: none; vertical-align: top; padding-top: 5px;">${escapeHtml(matCodeLabel)}</td>
-            <td class="col-hsn" style="border-bottom: none; vertical-align: top; padding-top: 5px;">${escapeHtml(it.hsn || '70109000')}</td>
-            <td class="col-box fw-bold" style="border-bottom: none; vertical-align: top; padding-top: 5px;">${escapeHtml(it.box || '')}</td>
-            <td class="col-unit" style="border-bottom: none; vertical-align: top; padding-top: 5px;">${escapeHtml(it.unit || '')}</td>
-            <td class="col-qty fw-bold" style="border-bottom: none; vertical-align: top; padding-top: 5px;">${it.total ? Number(it.total).toLocaleString('en-IN') : ''}</td>
-            <td class="col-rate" style="border-bottom: none; vertical-align: top; padding-top: 5px;">${rateStr}</td>
-            <td class="col-taxval" style="border-bottom: none; vertical-align: top; padding-top: 5px;">${taxValStr}</td>
+            <td class="col-hsn" style="border-bottom: none;">&nbsp;</td>
+            <td class="col-box fw-bold" style="border-bottom: none;">&nbsp;</td>
+            <td class="col-unit" style="border-bottom: none;">&nbsp;</td>
+            <td class="col-qty fw-bold" style="border-bottom: none;">&nbsp;</td>
+            <td class="col-rate" style="border-bottom: none;">&nbsp;</td>
+            <td class="col-taxval" style="border-bottom: none;">&nbsp;</td>
           </tr>
           <tr class="item-row item-spec-row">
             <td class="col-sr fw-bold" style="border-top: none; border-bottom: 1px solid #000; vertical-align: top; padding-top: 2px;">${sr2}</td>
@@ -310,12 +329,12 @@ function generateMcnoreChallanHtml(challan) {
               ${it.title ? `<div class="spec-name">${escapeHtml(it.title)}</div>` : ''}
               ${it.description ? `<div class="spec-desc">${escapeHtml(it.description)}</div>` : ''}
             </td>
-            <td class="col-hsn" style="border-top: none; border-bottom: 1px solid #000;">&nbsp;</td>
-            <td class="col-box" style="border-top: none; border-bottom: 1px solid #000;">&nbsp;</td>
-            <td class="col-unit" style="border-top: none; border-bottom: 1px solid #000;">&nbsp;</td>
-            <td class="col-qty" style="border-top: none; border-bottom: 1px solid #000;">&nbsp;</td>
-            <td class="col-rate" style="border-top: none; border-bottom: 1px solid #000;">&nbsp;</td>
-            <td class="col-taxval" style="border-top: none; border-bottom: 1px solid #000;">&nbsp;</td>
+            <td class="col-hsn" style="border-top: none; border-bottom: 1px solid #000;">${escapeHtml(it.hsn || '70109000')}</td>
+            <td class="col-box fw-bold" style="border-top: none; border-bottom: 1px solid #000;">${formatBottleLinesValue(it, 'box') || escapeHtml(it.box || '')}</td>
+            <td class="col-unit" style="border-top: none; border-bottom: 1px solid #000;">${formatBottleLinesValue(it, 'unit') || escapeHtml(it.unit || '')}</td>
+            <td class="col-qty fw-bold" style="border-top: none; border-bottom: 1px solid #000;">${formatBottleLinesValue(it, 'total') || (it.total ? Number(it.total).toLocaleString('en-IN') : '')}</td>
+            <td class="col-rate" style="border-top: none; border-bottom: 1px solid #000;">${rateStr}</td>
+            <td class="col-taxval" style="border-top: none; border-bottom: 1px solid #000;">${taxValStr}</td>
           </tr>
         `;
       } else {
